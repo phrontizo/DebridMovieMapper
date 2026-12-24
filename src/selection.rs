@@ -5503,6 +5503,201 @@ mod tests {
         }
     }
 
+    /// What was read of a file with one sound track in English of this format and these channels.
+    fn heard(format: crate::points::Sound, channels: u32) -> Reading {
+        let mut read = english();
+        (read.tracks[0].format, read.tracks[0].channels) = (Some(format), Some(channels));
+        read
+    }
+
+    /// Where the film's slot on the first of `copies` moves under `prefs`. Each copy has its path,
+    /// the kinds its names give and what was read of it.
+    fn slot_moves_to(
+        copies: &[(&str, String, QualitySummary, Option<Reading>)],
+        prefs: &crate::config::QualityPrefs,
+    ) -> Option<String> {
+        let (mut records, mut listing) = (Vec::new(), Vec::new());
+        let mut read = Readings::new();
+        for (hash, path, quality, reading) in copies {
+            let title = in_english(film(FILM, "Skyfall", "2012"));
+            let file = rated(film_file(path, 9, FILM), Some(quality.clone()));
+            let (record, torrent) = read_torrent(hash, vec![title], vec![file]);
+            records.push(record);
+            listing.push(torrent);
+            if let Some(reading) = reading {
+                let rows = read.entry(hash.to_string()).or_default();
+                rows.insert(path.clone(), Some(reading.clone()));
+            }
+        }
+        let tables = DecidedTables {
+            judged: Judged::of(&records, &read, &Keeps::new(), prefs),
+            ..Default::default()
+        };
+        let plan = plan_selection_repoints(
+            &records,
+            &[(movie_slot(FILM), sel(copies[0].0, &copies[0].1))],
+            &listing.iter().collect::<Vec<_>>(),
+            prefs,
+            tables.decided(),
+        );
+        plan.into_iter().next().map(|repoint| repoint.to.hash)
+    }
+
+    /// Rules 38 and 40 of the points design, as a slot moves by them: to the copy whose wanted track
+    /// has more points, once both files were read for their sound, and off a copy whose every wanted
+    /// track is on "Never".
+    #[test]
+    fn a_slot_moves_for_the_sound_that_was_read() {
+        use crate::points::Sound::{Dd, Dts, TrueHd};
+        let with = |set: &dyn Fn(&mut crate::points::Points)| {
+            let mut prefs = crate::languages::fixtures::prefs();
+            set(&mut prefs.points);
+            prefs
+        };
+        let truehd = with(&|p| p.truehd.points = 5);
+        let no_dts = with(&|p| p.dts.never = true);
+        let at_0 = with(&|_| {});
+        let copy = |hash: &'static str, name: &str, read: Option<Reading>| {
+            (
+                hash,
+                format!("{hash}/{name}"),
+                q(1080, 6_000).unwrap(),
+                read,
+            )
+        };
+        let by_99f926c = || Reading {
+            sound_read: false,
+            ..english()
+        };
+        let mut dubbed = heard(Dd, 2);
+        dubbed.tracks.push(crate::probe::Track {
+            language: Some("rus".into()),
+            ..heard(TrueHd, 8).tracks[0].clone()
+        });
+        let on = || copy("on", "Film.mkv", Some(heard(Dd, 2)));
+        for (case, first, other, prefs, moves) in [
+            (
+                "better",
+                on(),
+                copy("to", "F.mkv", Some(heard(TrueHd, 8))),
+                &truehd,
+                true,
+            ),
+            (
+                "at 0",
+                on(),
+                copy("to", "F.mkv", Some(heard(TrueHd, 8))),
+                &at_0,
+                false,
+            ),
+            (
+                "a dub",
+                on(),
+                copy("to", "F.mkv", Some(dubbed)),
+                &truehd,
+                false,
+            ),
+            (
+                "by its name",
+                on(),
+                copy("to", "F.TrueHD.7.1.mkv", None),
+                &truehd,
+                false,
+            ),
+            (
+                "read by 99f926c",
+                on(),
+                copy("to", "F.TrueHD.7.1.mkv", Some(by_99f926c())),
+                &truehd,
+                false,
+            ),
+            (
+                "off one read by 99f926c",
+                copy("on", "Film.mkv", Some(by_99f926c())),
+                copy("to", "F.mkv", Some(heard(TrueHd, 8))),
+                &truehd,
+                false,
+            ),
+            (
+                "off one ruled out",
+                copy("on", "Film.mkv", Some(heard(Dts, 6))),
+                copy("to", "F.mkv", Some(heard(Dd, 1))),
+                &no_dts,
+                true,
+            ),
+            (
+                "onto one ruled out",
+                on(),
+                copy("to", "F.mkv", Some(heard(Dts, 6))),
+                &no_dts,
+                false,
+            ),
+        ] {
+            let to = slot_moves_to(&[first, other], prefs);
+            assert_eq!(to.as_deref(), moves.then_some("to"), "{case}");
+        }
+    }
+
+    /// The third global constraint of the plan for sound and channels, at the slot's planner: with
+    /// every new kind at 0 a slot moves as it did, whatever is known of the sound of either copy, for
+    /// the kinds that existed before.
+    #[test]
+    fn a_sound_at_0_moves_no_slot() {
+        use crate::points::{Codec, Picture, Points, Resolution, Sound, Source};
+        let mut prefs = crate::languages::fixtures::prefs();
+        prefs.points = Points::seeded(true, true, crate::config::MaxResolution::P2160);
+        prefs.points.av1.never = true;
+        prefs.points.hlg.points = -60;
+        let mut kinds = Vec::new();
+        for resolution in Resolution::ALL {
+            for source in Source::ALL {
+                for codec in Codec::ALL {
+                    for picture in Picture::ALL {
+                        kinds.push((resolution, source, codec, picture));
+                    }
+                }
+            }
+        }
+        let mut moved = 0;
+        for (i, held) in kinds.iter().enumerate() {
+            for other in kinds.iter().skip(i % 57).step_by(57) {
+                // What the name and the file of each copy say of its sound.
+                let plan = |sounds: [(&str, Option<Sound>); 2]| {
+                    let copies = [("on", held), ("to", other)].into_iter().zip(sounds);
+                    let copies: Vec<_> = copies
+                        .map(
+                            |((hash, (resolution, source, codec, picture)), (name, sound))| {
+                                let quality = q(resolution.height(), source.tier()).unwrap();
+                                let reading = Reading {
+                                    video: Some(crate::probe::Video {
+                                        codec: Some(*codec),
+                                        picture: Some(*picture),
+                                        ..Default::default()
+                                    }),
+                                    sound_read: sound.is_some(),
+                                    ..sound.map_or_else(english, |sound| heard(sound, 8))
+                                };
+                                (hash, format!("{hash}/F.{name}mkv"), quality, Some(reading))
+                            },
+                        )
+                        .collect();
+                    slot_moves_to(&copies, &prefs)
+                };
+                let before = plan([("", None); 2]);
+                moved += usize::from(before.is_some());
+                let (dts, aac) = (("", Some(Sound::Dts)), ("", Some(Sound::Aac)));
+                for sounds in [
+                    [("DTS.5.1.", None), ("", None)],
+                    [dts, aac],
+                    [("", None), dts],
+                ] {
+                    assert_eq!(plan(sounds), before, "{held:?} {other:?} {sounds:?}");
+                }
+            }
+        }
+        assert!(moved > 1_500, "{moved}");
+    }
+
     /// With 1080p worth more than 2160p, a slot on a 2160p copy moves onto a 1080p file of a pack
     /// recorded at 2160p, whose name shows less than the pack's own quality. No comparison of the
     /// recorded qualities may leave such a pack out, since the recorded one ranks below its file.

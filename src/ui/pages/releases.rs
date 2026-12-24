@@ -11,9 +11,9 @@
 use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
-use crate::languages::KindsFrom;
+use crate::languages::{KindsFrom, SaidBy};
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points};
+use crate::points::{kind_words, part_words, AKind, Codec, Parts, Picture, Points, Sound};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -700,7 +700,7 @@ impl Drawn<'_> {
         }
     }
 
-    /// "How it scored" (rule 31 of the points design): the four kinds with their points, one marked
+    /// "How it scored" (rule 31 of the points design): the six kinds with their points, one marked
     /// "Never" saying so, and the total; then what the points come from and what comes before them
     /// ([`notes`]).
     fn how_it_scored(&self) -> Markup {
@@ -836,10 +836,10 @@ fn scope_value(
 }
 
 /// What a line holds and is: for a show, what the release holds; then its resolution, its source,
-/// its codec, its picture unless that is SDR, its size and its sound's languages, each that it has.
-/// The four kinds are those its points are counted from, in the same words, and one DMM does not know
-/// is left out. A camera recording is of none of the sources that have points, and says that it is
-/// one.
+/// its codec, its picture unless that is SDR, the format and the channels of its sound, its size and
+/// its sound's languages, each that it has. The six kinds are those its points are counted from, in
+/// the same words, and one DMM does not know is left out. A camera recording is of none of the
+/// sources that have points, and says that it is one.
 fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
@@ -853,12 +853,15 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let words = |kind: Option<AKind>| kind.map(kind_words);
     let codec = kinds.codec.filter(|codec| *codec != Codec::Another);
     let picture = kinds.picture.filter(|picture| *picture != Picture::Sdr);
+    let sound = kinds.sound.filter(|sound| *sound != Sound::Another);
     let named = [
         words(kinds.resolution.map(AKind::Resolution)),
         words(kinds.source.map(AKind::Source))
             .or_else(|| (info.source == Source::Cam).then_some("Camera")),
         words(codec.map(AKind::Codec)),
         words(picture.map(AKind::Picture)),
+        words(sound.map(AKind::Sound)),
+        words(kinds.channels.map(AKind::Channels)),
     ];
     parts.extend(named.into_iter().flatten().map(str::to_string));
     if let Some(bytes) = info.size_bytes {
@@ -1023,19 +1026,75 @@ fn replaced_when(pick: Pick, engine_on: bool) -> Option<&'static str> {
     }
 }
 
-/// What of a file read as HDR10 only its name says, where that says HDR10+ (rule 14 of the points
-/// design): the plus, and, `with_its_codec`, the codec too.
-pub(super) fn plus_by_name(with_its_codec: bool) -> &'static str {
-    if with_its_codec {
-        "From the file itself, but its codec and the plus of HDR10+ from its name only."
-    } else {
-        "From the file itself, but the plus of HDR10+ from its name only."
+/// Which of its kinds a file whose `sound` counts has from its name only, though DMM read something
+/// of it (rules 33 and 42 of the points design): "codec, sound and channels". Then what a name
+/// adds to a kind the file states in part: "the plus of HDR10+", "the Atmos of its sound". Each is
+/// `None` where there is none of it.
+pub(super) fn by_name_only(
+    from: &KindsFrom,
+    sound: Option<Sound>,
+) -> (Option<String>, Vec<&'static str>) {
+    let rows = [
+        (from.codec, "codec"),
+        (from.picture, "picture"),
+        (from.sound, "sound"),
+        (from.channels, "channels"),
+    ];
+    let whole = rows
+        .into_iter()
+        .filter(|(said, _)| *said == SaidBy::TheName);
+    let whole: Vec<&str> = whole.map(|(_, row)| row).collect();
+    let mut in_part = Vec::new();
+    if from.picture == SaidBy::TheFileInPart {
+        in_part.push("the plus of HDR10+");
     }
+    if from.sound == SaidBy::TheFileInPart {
+        in_part.push(match sound {
+            Some(Sound::DtsX) => "the X of DTS:X",
+            Some(Sound::DtsHdMa) => "the HD MA of DTS-HD MA",
+            _ => "the Atmos of its sound",
+        });
+    }
+    let whole = (!whole.is_empty()).then(|| listed(&whole));
+    (whole, in_part)
+}
+
+/// "codec", "codec and sound", "codec, sound and channels".
+fn listed(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
+/// The sentence that says the kinds of a release or a file come from the file, with what of them
+/// only its name says ([`by_name_only`]). `None` where nothing of the file itself counts.
+pub(super) fn from_the_file(from: &KindsFrom, sound: Option<Sound>) -> Option<String> {
+    if !from.has_the_file() {
+        return None;
+    }
+    let (whole, in_part) = by_name_only(from, sound);
+    // "its codec and sound, and the plus of HDR10+": the plus is none of the kinds in the list.
+    let several = whole
+        .as_deref()
+        .is_some_and(|whole| whole.contains(" and "));
+    let in_part = listed(&in_part);
+    let by_name = match whole {
+        None if in_part.is_empty() => return Some("From the file itself.".to_string()),
+        None => in_part,
+        Some(whole) if in_part.is_empty() => format!("its {whole}"),
+        Some(whole) if several => format!("its {whole}, and {in_part}"),
+        Some(whole) => format!("its {whole} and {in_part}"),
+    };
+    Some(format!(
+        "From the file itself, but {by_name} from its name only."
+    ))
 }
 
 /// The sentences under a line's points (rule 31 of the points design). First, of the points: that
 /// its kinds come from its file, with what of them only its name says (rule 33), and that a name
-/// without a source or a resolution costs the codec and the picture their points (rule 7). Then of
+/// without a source or a resolution costs the other kinds their points (rule 7). Then of
 /// what DMM asks before the points: that it is ready, and why it comes after every other release as
 /// ready (`release::comes_last`).
 fn notes(line: &Line) -> Vec<String> {
@@ -1047,25 +1106,12 @@ fn notes(line: &Line) -> Vec<String> {
         (None, None) => Some("resolution and source are"),
     };
     let said = |when: bool, words: &str| when.then(|| words.to_string());
-    let from_the_file = match line.kinds_from {
-        KindsFrom::TheFile => Some("From the file itself."),
-        KindsFrom::ButTheCodec => Some("From the file itself, but its codec from its name only."),
-        KindsFrom::ButThePicture => {
-            Some("From the file itself, but its picture from its name only.")
-        }
-        KindsFrom::ButBoth => {
-            Some("From the file itself, but its codec and picture from its name only.")
-        }
-        KindsFrom::ButThePlus => Some(plus_by_name(false)),
-        KindsFrom::ButTheCodecAndThePlus => Some(plus_by_name(true)),
-        KindsFrom::TheName => None,
-    };
     [
-        from_the_file.map(str::to_string),
+        from_the_file(&line.kinds_from, line.info.kinds().sound),
         missing.map(|missing| {
             format!(
-                "Its {missing} not known, so its codec and picture get the fewest points any \
-                 codec or picture has."
+                "Its {missing} not known, so its codec, picture, sound and channels each get the \
+                 fewest points any of their kinds has."
             )
         }),
         said(line.info.cached, "Ready now"),
@@ -1083,8 +1129,8 @@ fn notes(line: &Line) -> Vec<String> {
     .collect()
 }
 
-/// The points of a release or a file: the sum of its four kinds'.
-pub(super) fn total(parts: &[(Option<AKind>, i64); 4]) -> i64 {
+/// The points of a release or a file: the sum of its six kinds'.
+pub(super) fn total(parts: &Parts) -> i64 {
     parts.iter().map(|(_, points)| points).sum()
 }
 

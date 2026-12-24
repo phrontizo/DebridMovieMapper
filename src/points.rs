@@ -1,6 +1,6 @@
-//! The kinds a release or a file can be of (its resolution, source, codec and picture), the points
-//! an admin gives each kind, and their sum; and the one place where the quality of two copies is
-//! compared. The rule numbers are those of the design
+//! The kinds a release or a file can be of (its resolution, source, codec, picture, sound and
+//! channels), the points an admin gives each kind, and their sum; and the one place where the
+//! quality of two copies is compared. The rule numbers are those of the design
 //! `docs/superpowers/specs/2026-12-21-points-design.md`. No I/O.
 
 use crate::config::{MaxResolution, QualityPrefs};
@@ -191,7 +191,13 @@ pub enum AKind {
     Source(Source),
     Codec(Codec),
     Picture(Picture),
+    Sound(Sound),
+    Channels(Channels),
 }
+
+/// The six rows of [`Points::parts`], in the order of the Settings page: each one's kind, `None`
+/// where nothing says it, with the points it counts as.
+pub(crate) type Parts = [(Option<AKind>, i64); 6];
 
 /// What a page calls `kind`.
 pub(crate) fn kind_words(kind: AKind) -> &'static str {
@@ -216,16 +222,31 @@ pub(crate) fn kind_words(kind: AKind) -> &'static str {
         AKind::Picture(Picture::Hlg) => "HLG",
         AKind::Picture(Picture::DolbyVisionWithHdr10) => "Dolby Vision with an HDR10 picture",
         AKind::Picture(Picture::DolbyVisionOnly) => "Dolby Vision only",
+        AKind::Sound(Sound::TrueHdAtmos) => "TrueHD Atmos",
+        AKind::Sound(Sound::DdPlusAtmos) => "DD+ Atmos",
+        AKind::Sound(Sound::DtsX) => "DTS:X",
+        AKind::Sound(Sound::TrueHd) => "TrueHD",
+        AKind::Sound(Sound::DtsHdMa) => "DTS-HD MA",
+        AKind::Sound(Sound::Lossless) => "FLAC or PCM",
+        AKind::Sound(Sound::DdPlus) => "DD+",
+        AKind::Sound(Sound::Dts) => "DTS",
+        AKind::Sound(Sound::Dd) => "DD",
+        AKind::Sound(Sound::Aac) => "AAC",
+        AKind::Sound(Sound::Another) => "Another sound format",
+        AKind::Channels(Channels::SevenOne) => "7.1 or more",
+        AKind::Channels(Channels::FiveOne) => "5.1",
+        AKind::Channels(Channels::Stereo) => "Stereo",
+        AKind::Channels(Channels::Mono) => "Mono",
     }
 }
 
-/// What a page calls the four rows of [`Points::parts`]: each kind in its own words
+/// What a page calls the six rows of [`Points::parts`]: each kind in its own words
 /// ([`kind_words`]), a resolution or a source DMM does not know as "not known", since a name can
-/// state a source that is none of the four, and a codec or a picture nothing says as "not stated".
-/// A picture nothing says counts as SDR, and is called so, but not where the resolution or the
+/// state a source that is none of the four, and any other kind nothing says as "not stated". A
+/// picture nothing says counts as SDR, and is called so, but not where the resolution or the
 /// source is not known: every picture then counts as the lowest of its row (rules 6 and 7).
-pub(crate) fn part_words(parts: &[(Option<AKind>, i64); 4]) -> [&'static str; 4] {
-    let [resolution, source, codec, picture] = parts.map(|(kind, _)| kind);
+pub(crate) fn part_words(parts: &Parts) -> [&'static str; 6] {
+    let [resolution, source, codec, picture, sound, channels] = parts.map(|(kind, _)| kind);
     let no_picture = if resolution.is_some() && source.is_some() {
         "SDR (not stated)"
     } else {
@@ -236,6 +257,8 @@ pub(crate) fn part_words(parts: &[(Option<AKind>, i64); 4]) -> [&'static str; 4]
         source.map_or("Source not known", kind_words),
         codec.map_or("Codec not stated", kind_words),
         picture.map_or(no_picture, kind_words),
+        sound.map_or("Sound not stated", kind_words),
+        channels.map_or("Channels not stated", kind_words),
     ]
 }
 
@@ -246,6 +269,9 @@ pub struct Kinds {
     pub source: Option<Source>,
     pub codec: Option<Codec>,
     pub picture: Option<Picture>,
+    /// The format of the sound track that counts for the file (rule 38), and its channels.
+    pub sound: Option<Sound>,
+    pub channels: Option<Channels>,
 }
 
 impl Kinds {
@@ -254,14 +280,25 @@ impl Kinds {
         self.resolution.is_some() && self.source.is_some()
     }
 
-    /// The four kinds in the order of the Settings page.
-    fn stated(&self) -> [Option<AKind>; 4] {
+    /// The six kinds in the order of the Settings page.
+    fn stated(&self) -> [Option<AKind>; 6] {
         [
             self.resolution.map(AKind::Resolution),
             self.source.map(AKind::Source),
             self.codec.map(AKind::Codec),
             self.picture.map(AKind::Picture),
+            self.sound.map(AKind::Sound),
+            self.channels.map(AKind::Channels),
         ]
+    }
+
+    /// These without what they say of the sound.
+    pub(crate) fn but_the_sound(self) -> Kinds {
+        Kinds {
+            sound: None,
+            channels: None,
+            ..self
+        }
     }
 }
 
@@ -306,6 +343,21 @@ pub struct Points {
     pub hlg: Kind,
     pub dolby_vision_with_hdr10: Kind,
     pub dolby_vision_only: Kind,
+    pub truehd_atmos: Kind,
+    pub dd_plus_atmos: Kind,
+    pub dts_x: Kind,
+    pub truehd: Kind,
+    pub dts_hd_ma: Kind,
+    pub lossless: Kind,
+    pub dd_plus: Kind,
+    pub dts: Kind,
+    pub dd: Kind,
+    pub aac: Kind,
+    pub another_sound: Kind,
+    pub seven_one: Kind,
+    pub five_one: Kind,
+    pub stereo: Kind,
+    pub mono: Kind,
     pub step: u32,
 }
 
@@ -330,7 +382,7 @@ macro_rules! kind_fields {
 }
 
 /// Every kind, in the order of the Settings page.
-pub(crate) const KIND_FIELDS: [KindField; 20] = kind_fields![
+pub(crate) const KIND_FIELDS: [KindField; 35] = kind_fields![
     p2160,
     p1440,
     p1080,
@@ -351,7 +403,28 @@ pub(crate) const KIND_FIELDS: [KindField; 20] = kind_fields![
     hlg,
     dolby_vision_with_hdr10,
     dolby_vision_only,
+    truehd_atmos,
+    dd_plus_atmos,
+    dts_x,
+    truehd,
+    dts_hd_ma,
+    lossless,
+    dd_plus,
+    dts,
+    dd,
+    aac,
+    another_sound,
+    seven_one,
+    five_one,
+    stereo,
+    mono,
 ];
+
+/// The kinds of [`KIND_FIELDS`] in the rows "Sound" and "Channels", its last.
+fn sound_fields() -> &'static [KindField] {
+    let every: &'static [KindField] = &KIND_FIELDS;
+    &every[every.len() - Sound::ALL.len() - Channels::ALL.len()..]
+}
 
 impl<'de> Deserialize<'de> for Points {
     /// A record can be edited by hand or written by another build, so a kind that is missing or
@@ -416,6 +489,21 @@ impl Default for Points {
             hlg: of(0),
             dolby_vision_with_hdr10: of(0),
             dolby_vision_only: of(0),
+            truehd_atmos: of(0),
+            dd_plus_atmos: of(0),
+            dts_x: of(0),
+            truehd: of(0),
+            dts_hd_ma: of(0),
+            lossless: of(0),
+            dd_plus: of(0),
+            dts: of(0),
+            dd: of(0),
+            aac: of(0),
+            another_sound: of(0),
+            seven_one: of(0),
+            five_one: of(0),
+            stereo: of(0),
+            mono: of(0),
             step: 20,
         }
     }
@@ -530,7 +618,61 @@ impl Points {
         }
     }
 
-    /// The sum of the points of the four kinds (rules 3, 6 and 7), as [`Points::parts`] counts them.
+    /// Whether the sound can make a difference between two copies: two kinds of the row "Sound" or
+    /// of the row "Channels" have different points, or one is "Never" (rule 40). While it cannot,
+    /// nothing waits for a file to be read for its sound.
+    pub fn sound_matters(&self) -> bool {
+        let sound = Sound::ALL.map(|kind| self.of(AKind::Sound(kind)));
+        let channels = Channels::ALL.map(|kind| self.of(AKind::Channels(kind)));
+        let differs = |row: &[Kind]| {
+            row.iter()
+                .any(|kind| kind.never || kind.points != row[0].points)
+        };
+        differs(&sound) || differs(&channels)
+    }
+
+    /// Whether neither the format nor the channel count of a sound track is "Never", and how many
+    /// points the two have together, for the choice between the tracks of a file (rule 38). What
+    /// the track does not say counts as the lowest of its row, as in [`Points::parts`].
+    pub(crate) fn of_a_track(
+        &self,
+        sound: Option<Sound>,
+        channels: Option<Channels>,
+    ) -> (bool, i64) {
+        let of_them = Kinds {
+            sound,
+            channels,
+            ..Kinds::default()
+        };
+        let points = |kind: AKind| i64::from(self.of(kind).points);
+        let sound = sound.map_or_else(
+            || self.lowest(Sound::ALL.map(AKind::Sound)),
+            |kind| points(AKind::Sound(kind)),
+        );
+        let channels = channels.map_or_else(
+            || self.lowest(Channels::ALL.map(AKind::Channels)),
+            |kind| points(AKind::Channels(kind)),
+        );
+        (self.ruled_out(&of_them).is_none(), sound + channels)
+    }
+
+    /// Give the kinds of the sound and the channels what they have in `kept` (rule 43).
+    pub(crate) fn take_the_sound_of(&mut self, kept: &Points) {
+        let mut kept = kept.clone();
+        for field in sound_fields() {
+            *(field.of)(self) = *(field.of)(&mut kept);
+        }
+    }
+
+    /// Whether `stored`, points as a record holds them, names no kind of the sound or the channels:
+    /// a build without the two rows wrote it (rule 43).
+    pub(crate) fn names_no_sound(stored: &Value) -> bool {
+        sound_fields()
+            .iter()
+            .all(|field| stored.get(field.name).is_none())
+    }
+
+    /// The sum of the points of the six kinds (rules 3, 6 and 7), as [`Points::parts`] counts them.
     pub fn total(&self, kinds: &Kinds) -> i64 {
         self.parts(kinds).iter().map(|(_, points)| points).sum()
     }
@@ -563,18 +705,20 @@ impl Points {
 
     /// Each row's kind, `None` where nothing says it, with the points it counts as.
     ///
-    /// A codec nothing says counts as the lowest of its row, and a picture nothing says as SDR
-    /// (rule 6). Where the resolution or the source is not known, every row counts as its lowest
-    /// but the one of those two that is known, so a stated codec or picture then keeps its name
-    /// here and not its points (rule 7).
-    pub fn parts(&self, kinds: &Kinds) -> [(Option<AKind>, i64); 4] {
+    /// A codec, a sound format or a channel count nothing says counts as the lowest of its row, and
+    /// a picture nothing says as SDR (rules 6 and 36). Where the resolution or the source is not
+    /// known, every row counts as its lowest but the one of those two that is known, so any other
+    /// stated kind then keeps its name here and not its points (rule 7).
+    pub fn parts(&self, kinds: &Kinds) -> Parts {
         let known = kinds.known();
-        let [resolution, source, codec, picture] = kinds.stated();
+        let [resolution, source, codec, picture, sound, channels] = kinds.stated();
         let points = |kind: AKind| i64::from(self.of(kind).points);
         let lowest_resolution = || self.lowest(Resolution::ALL.map(AKind::Resolution));
         let lowest_source = || self.lowest(Source::ALL.map(AKind::Source));
         let lowest_codec = || self.lowest(Codec::ALL.map(AKind::Codec));
         let lowest_picture = || self.lowest(Picture::ALL.map(AKind::Picture));
+        let lowest_sound = || self.lowest(Sound::ALL.map(AKind::Sound));
+        let lowest_channels = || self.lowest(Channels::ALL.map(AKind::Channels));
         let picture_points = if known {
             points(picture.unwrap_or(AKind::Picture(Picture::Sdr)))
         } else {
@@ -591,6 +735,16 @@ impl Points {
                 codec.filter(|_| known).map_or_else(lowest_codec, points),
             ),
             (picture, picture_points),
+            (
+                sound,
+                sound.filter(|_| known).map_or_else(lowest_sound, points),
+            ),
+            (
+                channels,
+                channels
+                    .filter(|_| known)
+                    .map_or_else(lowest_channels, points),
+            ),
         ]
     }
 
@@ -625,6 +779,21 @@ impl Points {
             AKind::Picture(Picture::Hlg) => self.hlg,
             AKind::Picture(Picture::DolbyVisionWithHdr10) => self.dolby_vision_with_hdr10,
             AKind::Picture(Picture::DolbyVisionOnly) => self.dolby_vision_only,
+            AKind::Sound(Sound::TrueHdAtmos) => self.truehd_atmos,
+            AKind::Sound(Sound::DdPlusAtmos) => self.dd_plus_atmos,
+            AKind::Sound(Sound::DtsX) => self.dts_x,
+            AKind::Sound(Sound::TrueHd) => self.truehd,
+            AKind::Sound(Sound::DtsHdMa) => self.dts_hd_ma,
+            AKind::Sound(Sound::Lossless) => self.lossless,
+            AKind::Sound(Sound::DdPlus) => self.dd_plus,
+            AKind::Sound(Sound::Dts) => self.dts,
+            AKind::Sound(Sound::Dd) => self.dd,
+            AKind::Sound(Sound::Aac) => self.aac,
+            AKind::Sound(Sound::Another) => self.another_sound,
+            AKind::Channels(Channels::SevenOne) => self.seven_one,
+            AKind::Channels(Channels::FiveOne) => self.five_one,
+            AKind::Channels(Channels::Stereo) => self.stereo,
+            AKind::Channels(Channels::Mono) => self.mono,
         }
     }
 }
@@ -654,9 +823,9 @@ pub struct Rank {
 }
 
 impl Rank {
-    /// Whether a copy of quality `q` still has to be read for its picture, so that its points must
-    /// not cost or move a copy yet (rule 19). One with no quality has not even been judged by its
-    /// name, and counts as not read.
+    /// Whether a copy of quality `q` still has to be read for its picture, or for its sound while
+    /// that can make a difference, so that its points must not cost or move a copy yet (rules 19
+    /// and 40). One with no quality has not even been judged by its name, and counts as not read.
     pub fn due(q: Option<&QualitySummary>) -> bool {
         q.is_none_or(|q| q.kinds_due)
     }
@@ -682,7 +851,7 @@ pub struct Weight {
     rank: Rank,
     /// The points of its resolution alone.
     of_the_resolution: i64,
-    /// It still has to be read for its picture ([`Rank::due`]).
+    /// It still has to be read ([`Rank::due`]).
     due: bool,
 }
 
@@ -702,7 +871,7 @@ impl Weight {
         Weight { due: false, ..self }
     }
 
-    /// Whether the copy still has to be read for its picture ([`Rank::due`]).
+    /// Whether the copy still has to be read ([`Rank::due`]).
     pub fn is_due(&self) -> bool {
         self.due
     }
@@ -758,10 +927,7 @@ pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
 
 /// The kinds a copy of quality `q` counts as with their points ([`Points::parts`]), and the one of
 /// them that is ruled out, for its page (rule 33). Comparing two copies is for the functions above.
-pub(crate) fn shown_parts(
-    q: &QualitySummary,
-    points: &Points,
-) -> ([(Option<AKind>, i64); 4], Option<AKind>) {
+pub(crate) fn shown_parts(q: &QualitySummary, points: &Points) -> (Parts, Option<AKind>) {
     let kinds = q.kinds();
     (points.parts(&kinds), points.ruled_out(&kinds))
 }
@@ -776,13 +942,18 @@ pub struct Revalued {
     pub points: std::cmp::Ordering,
 }
 
-/// What a change from `old` to `new` does to a copy of quality `q`. Its kinds are those known now,
-/// from the file or, while that waits to be read, from its names ([`Rank::due`] says which).
-pub fn revalued(q: Option<&QualitySummary>, old: &Points, new: &Points) -> Revalued {
-    let kinds = q.map(QualitySummary::kinds).unwrap_or_default();
+/// What a change of the points does to a copy, whose quality and the points it counts under are
+/// given before and after: another points set can have another of its sound tracks count (rule 38).
+/// The kinds are those known now, from the file or, while that waits to be read, from its names
+/// ([`Rank::due`] says which).
+pub fn revalued(
+    (was, old): (Option<&QualitySummary>, &Points),
+    (is, new): (Option<&QualitySummary>, &Points),
+) -> Revalued {
+    let [was, is] = [was, is].map(|q| q.map(QualitySummary::kinds).unwrap_or_default());
     Revalued {
-        ruled_out: new.ruled_out(&kinds).is_some() && old.ruled_out(&kinds).is_none(),
-        points: new.total(&kinds).cmp(&old.total(&kinds)),
+        ruled_out: new.ruled_out(&is).is_some() && old.ruled_out(&was).is_none(),
+        points: new.total(&is).cmp(&old.total(&was)),
     }
 }
 
@@ -964,7 +1135,8 @@ mod tests {
         all.iter().copied().map(Some).chain([None]).collect()
     }
 
-    /// Every combination of the kinds, those with a kind that nothing says among them.
+    /// Every combination of the kinds, those with a kind that nothing says among them, but of a sound
+    /// that nothing says: with those too there would be 60 times as many ([`every_sound`]).
     fn every_kinds() -> Vec<Kinds> {
         let mut every = Vec::new();
         for resolution in or_none(&Resolution::ALL) {
@@ -976,9 +1148,21 @@ mod tests {
                             source,
                             codec,
                             picture,
+                            ..Kinds::default()
                         });
                     }
                 }
+            }
+        }
+        every
+    }
+
+    /// Every format with every channel count, those that nothing says among them.
+    fn every_sound() -> Vec<(Option<Sound>, Option<Channels>)> {
+        let mut every = Vec::new();
+        for sound in or_none(&Sound::ALL) {
+            for channels in or_none(&Channels::ALL) {
+                every.push((sound, channels));
             }
         }
         every
@@ -1037,6 +1221,21 @@ mod tests {
             ("HLG", p.hlg, 0),
             ("Dolby Vision with HDR10", p.dolby_vision_with_hdr10, 0),
             ("Dolby Vision only", p.dolby_vision_only, 0),
+            ("TrueHD Atmos", p.truehd_atmos, 0),
+            ("DD+ Atmos", p.dd_plus_atmos, 0),
+            ("DTS:X", p.dts_x, 0),
+            ("TrueHD", p.truehd, 0),
+            ("DTS-HD MA", p.dts_hd_ma, 0),
+            ("FLAC or PCM", p.lossless, 0),
+            ("DD+", p.dd_plus, 0),
+            ("DTS", p.dts, 0),
+            ("DD", p.dd, 0),
+            ("AAC", p.aac, 0),
+            ("another format", p.another_sound, 0),
+            ("7.1", p.seven_one, 0),
+            ("5.1", p.five_one, 0),
+            ("stereo", p.stereo, 0),
+            ("mono", p.mono, 0),
         ] {
             assert_eq!(kind.points, points, "{name}");
             assert_eq!(kind.never, ["2160p", "1440p"].contains(&name), "{name}");
@@ -1290,7 +1489,7 @@ mod tests {
 
     /// Each kind of a copy reads its own number, and no other.
     #[test]
-    fn a_copy_has_the_points_of_its_four_kinds() {
+    fn a_copy_has_the_points_of_its_kinds() {
         let p = Points {
             p2160: kind(1),
             p1440: kind(2),
@@ -1312,7 +1511,7 @@ mod tests {
             hlg: kind(4_000),
             dolby_vision_with_hdr10: kind(5_000),
             dolby_vision_only: kind(6_000),
-            step: 20,
+            ..Points::default()
         };
         for (r, resolution) in Resolution::ALL.into_iter().enumerate() {
             for (s, source) in Source::ALL.into_iter().enumerate() {
@@ -1323,6 +1522,7 @@ mod tests {
                             source: Some(source),
                             codec: Some(codec),
                             picture: Some(picture),
+                            ..Kinds::default()
                         };
                         let total = (i + 1) * 1_000 + (c + 1) * 100 + (s + 1) * 10 + r + 1;
                         assert_eq!(p.total(&kinds), total as i64, "{kinds:?}");
@@ -1330,6 +1530,163 @@ mod tests {
                 }
             }
         }
+        // The two rows of rule 35, each kind of a copy that is known with a number of its own.
+        let p = Points {
+            truehd_atmos: kind(1),
+            dd_plus_atmos: kind(2),
+            dts_x: kind(3),
+            truehd: kind(4),
+            dts_hd_ma: kind(5),
+            lossless: kind(6),
+            dd_plus: kind(7),
+            dts: kind(8),
+            dd: kind(9),
+            aac: kind(10),
+            another_sound: kind(11),
+            seven_one: kind(100),
+            five_one: kind(200),
+            stereo: kind(300),
+            mono: kind(400),
+            ..Points::default()
+        };
+        for (f, sound) in Sound::ALL.into_iter().enumerate() {
+            for (c, channels) in Channels::ALL.into_iter().enumerate() {
+                let (sound, channels) = (Some(sound), Some(channels));
+                let of_it = Kinds {
+                    sound,
+                    channels,
+                    ..at_1080p(Source::Web, Codec::Hevc).kinds()
+                };
+                let total = (1_080 + 30 + 15 + (c + 1) * 100 + f + 1) as i64;
+                assert_eq!(p.total(&of_it), total, "{of_it:?}");
+                let of_the_track = ((c + 1) * 100 + f + 1) as i64;
+                assert_eq!(p.of_a_track(sound, channels), (true, of_the_track));
+            }
+        }
+    }
+
+    /// Rules 8 and 36: a sound nothing says counts as the lowest of its row and is not ruled out, and
+    /// so do the points of a stated one where the resolution or the source is not known (rule 7).
+    #[test]
+    fn a_name_that_gives_no_sound_counts_as_the_lowest() {
+        let p = Points {
+            aac: kind(-40),
+            dts: never(),
+            mono: never(),
+            stereo: kind(-3),
+            ..all_allowed()
+        };
+        let known = at_1080p(Source::Web, Codec::H264).kinds();
+        assert_eq!(p.total(&known), 1_080 + 30 - 40 - 3);
+        assert_eq!(p.of_a_track(None, None), (true, -43));
+        assert_eq!(p.ruled_out(&known), None);
+        let dts = Kinds {
+            sound: Some(Sound::Dts),
+            channels: Some(Channels::Mono),
+            ..known
+        };
+        assert_eq!(p.total(&dts), 1_080 + 30);
+        assert_eq!(p.ruled_out(&dts), Some(AKind::Sound(Sound::Dts)));
+        assert_eq!(p.of_a_track(dts.sound, dts.channels), (false, 0));
+        let mono = Kinds { sound: None, ..dts };
+        assert_eq!(p.ruled_out(&mono), Some(AKind::Channels(Channels::Mono)));
+        let no_source = Kinds {
+            source: None,
+            ..dts
+        };
+        let but_the_sound = p.total(&no_source.but_the_sound());
+        assert_eq!(p.total(&no_source), but_the_sound);
+        assert_eq!(
+            p.parts(&no_source)[4..],
+            [
+                (Some(AKind::Sound(Sound::Dts)), -40),
+                (Some(AKind::Channels(Channels::Mono)), -3),
+            ]
+        );
+    }
+
+    /// The third global constraint of the plan for sound and channels, over every kind that existed
+    /// before: with each new kind at 0 and none on "Never", no sound changes how two copies compare,
+    /// whatever the other points are.
+    #[test]
+    fn a_sound_at_0_changes_no_comparison() {
+        let mut numbers = Numbers(35);
+        let sounds = every_sound();
+        let copies: Vec<QualitySummary> = every_kinds().into_iter().map(copy).collect();
+        for _ in 0..8 {
+            let mut points = numbers.points();
+            points.take_the_sound_of(&Points::default());
+            assert!(!points.sound_matters());
+            let prefs = with(points);
+            for held in &copies {
+                let other = &copies[numbers.below(copies.len() as u64) as usize];
+                let mut heard = |q: &QualitySummary| {
+                    let (sound, channels) = sounds[numbers.below(sounds.len() as u64) as usize];
+                    let sound = QualitySummary {
+                        sound,
+                        channels,
+                        ..q.clone()
+                    };
+                    assert_eq!(
+                        rank(Some(&sound), &prefs),
+                        rank(Some(q), &prefs),
+                        "{sound:?}"
+                    );
+                    assert_eq!(is_ruled_out(&sound, &prefs), is_ruled_out(q, &prefs));
+                    assert_eq!(may_be_taken(&sound, &prefs), may_be_taken(q, &prefs));
+                    let (parts, ruled_out) = shown_parts(&sound, &prefs.points);
+                    let (before, was) = shown_parts(q, &prefs.points);
+                    assert_eq!((&parts[..4], ruled_out), (&before[..4], was));
+                    assert_eq!([parts[4].1, parts[5].1], [0, 0]);
+                    sound
+                };
+                let held_heard = heard(held);
+                for other in [other, held] {
+                    let other_heard = heard(other);
+                    let (a, b) = (&held_heard, &other_heard);
+                    assert_eq!(improvement(a, b, &prefs), improvement(held, other, &prefs));
+                    assert_eq!(may_gather(a, b, &prefs), may_gather(held, other, &prefs));
+                    assert_eq!(
+                        gains_the_step(a, b, &prefs),
+                        gains_the_step(held, other, &prefs)
+                    );
+                    let weigh = |q| Weight::of(Some(q), &prefs);
+                    let slot = weigh(b).takes_slot_from(&weigh(a));
+                    assert_eq!(slot, weigh(other).takes_slot_from(&weigh(held)));
+                    let redundant = weigh(b).makes_redundant(&weigh(a));
+                    assert_eq!(redundant, weigh(other).makes_redundant(&weigh(held)));
+                }
+            }
+        }
+    }
+
+    /// Rule 40.
+    #[test]
+    fn the_sound_matters_once_two_kinds_of_a_row_differ_or_one_is_never() {
+        assert!(!Points::default().sound_matters());
+        for field in sound_fields() {
+            for (one, matters) in [(kind(1), true), (kind(-1), true), (never(), true)] {
+                let mut points = Points::default();
+                *(field.of)(&mut points) = one;
+                assert_eq!(points.sound_matters(), matters, "{}", field.name);
+            }
+        }
+        for field in &KIND_FIELDS[..20] {
+            let mut points = Points::default();
+            *(field.of)(&mut points) = Kind {
+                points: 77,
+                never: true,
+            };
+            assert!(!points.sound_matters(), "{}", field.name);
+        }
+        // Every kind of a row alike is no difference, whatever the other row has.
+        let mut points = Points::default();
+        for field in &sound_fields()[..Sound::ALL.len()] {
+            (field.of)(&mut points).points = 50;
+        }
+        assert!(!points.sound_matters());
+        points.stereo.points = 1;
+        assert!(points.sound_matters());
     }
 
     #[test]
@@ -1344,6 +1701,7 @@ mod tests {
             source: Some(Source::Web),
             codec: None,
             picture: Some(Picture::Hdr10),
+            ..Kinds::default()
         };
         assert_eq!(p.total(&kinds), 1_080 + 30 - 5);
     }
@@ -1360,6 +1718,7 @@ mod tests {
             source: Some(Source::Web),
             codec: Some(Codec::H264),
             picture: None,
+            ..Kinds::default()
         };
         assert_eq!(p.total(&kinds), 1_080 + 30 + 7);
     }
@@ -1375,6 +1734,7 @@ mod tests {
             source: None,
             codec: Some(Codec::Hevc),
             picture: Some(Picture::Hdr10),
+            ..Kinds::default()
         };
         assert!(!kinds.known());
         assert_eq!(p.total(&kinds), 1_080 + 10 - 500);
@@ -1391,6 +1751,7 @@ mod tests {
             source: Some(Source::Remux),
             codec: Some(Codec::Hevc),
             picture: None,
+            ..Kinds::default()
         };
         assert!(!kinds.known());
         assert_eq!(p.total(&kinds), 480 + 80 - 500);
@@ -1435,6 +1796,7 @@ mod tests {
             source: Some(Source::Web),
             codec: Some(Codec::Hevc),
             picture: Some(Picture::DolbyVisionWithHdr10),
+            ..Kinds::default()
         };
         assert_eq!(p.ruled_out(&allowed), None);
         // A stated kind rules a copy out also when its resolution or source is not known.
@@ -1452,6 +1814,7 @@ mod tests {
             source: Some(Source::Hdtv),
             codec: Some(Codec::Av1),
             picture: Some(Picture::Sdr),
+            ..Kinds::default()
         };
         assert_eq!(p.ruled_out(&all), Some(AKind::Resolution(Resolution::P480)));
         all.resolution = Some(Resolution::P720);
@@ -1462,8 +1825,8 @@ mod tests {
         assert_eq!(p.ruled_out(&all), Some(AKind::Picture(Picture::Sdr)));
     }
 
-    /// Rule 31: each of the 20 kinds has words of its own on the pages, and a row nothing says is
-    /// "not known" or "not stated". A picture nothing says is SDR only where it counts as SDR.
+    /// Rules 31 and 42: each of the 35 kinds has words of its own on the pages, and a row nothing says
+    /// is "not known" or "not stated". A picture nothing says is SDR only where it counts as SDR.
     #[test]
     fn every_kind_has_words() {
         let every = Resolution::ALL
@@ -1471,7 +1834,9 @@ mod tests {
             .into_iter()
             .chain(Source::ALL.map(AKind::Source))
             .chain(Codec::ALL.map(AKind::Codec))
-            .chain(Picture::ALL.map(AKind::Picture));
+            .chain(Picture::ALL.map(AKind::Picture))
+            .chain(Sound::ALL.map(AKind::Sound))
+            .chain(Channels::ALL.map(AKind::Channels));
         let words: Vec<&str> = every.map(kind_words).collect();
         assert_eq!(
             words,
@@ -1496,8 +1861,24 @@ mod tests {
                 "HLG",
                 "Dolby Vision with an HDR10 picture",
                 "Dolby Vision only",
+                "TrueHD Atmos",
+                "DD+ Atmos",
+                "DTS:X",
+                "TrueHD",
+                "DTS-HD MA",
+                "FLAC or PCM",
+                "DD+",
+                "DTS",
+                "DD",
+                "AAC",
+                "Another sound format",
+                "7.1 or more",
+                "5.1",
+                "Stereo",
+                "Mono",
             ]
         );
+        let no_sound = ["Sound not stated", "Channels not stated"];
         let p = Points::default();
         let said = |kinds: Kinds| part_words(&p.parts(&kinds));
         let known = Kinds {
@@ -1505,20 +1886,32 @@ mod tests {
             source: Some(Source::Web),
             ..Kinds::default()
         };
+        let words = said(known);
         assert_eq!(
-            said(known),
+            words[..4],
             ["720p", "WEB", "Codec not stated", "SDR (not stated)"]
         );
+        assert_eq!(words[4..], no_sound);
         assert_eq!(
             said(Kinds {
                 source: None,
                 picture: Some(Picture::Hlg),
+                sound: Some(Sound::DtsX),
+                channels: Some(Channels::Mono),
                 ..known
             }),
-            ["720p", "Source not known", "Codec not stated", "HLG"]
+            [
+                "720p",
+                "Source not known",
+                "Codec not stated",
+                "HLG",
+                "DTS:X",
+                "Mono"
+            ]
         );
+        let words = said(Kinds::default());
         assert_eq!(
-            said(Kinds::default()),
+            words[..4],
             [
                 "Resolution not known",
                 "Source not known",
@@ -1526,6 +1919,7 @@ mod tests {
                 "Picture not stated",
             ]
         );
+        assert_eq!(words[4..], no_sound);
     }
 
     #[test]
@@ -1540,14 +1934,15 @@ mod tests {
             p.parts(&Kinds {
                 resolution: Some(Resolution::P1080),
                 source: Some(Source::BluRay),
-                codec: None,
-                picture: None,
+                ..Kinds::default()
             }),
             [
                 (Some(AKind::Resolution(Resolution::P1080)), 1_080),
                 (Some(AKind::Source(Source::BluRay)), 60),
                 (None, -5),
                 (None, 7),
+                (None, 0),
+                (None, 0),
             ]
         );
         // With an unknown source the kinds that are stated keep their names and count as the lowest.
@@ -1557,12 +1952,15 @@ mod tests {
                 source: None,
                 codec: Some(Codec::Hevc),
                 picture: Some(Picture::Sdr),
+                ..Kinds::default()
             }),
             [
                 (Some(AKind::Resolution(Resolution::P1080)), 1_080),
                 (None, 10),
                 (Some(AKind::Codec(Codec::Hevc)), -5),
                 (Some(AKind::Picture(Picture::Sdr)), 0),
+                (None, 0),
+                (None, 0),
             ]
         );
         for p in three_sets() {
@@ -1634,6 +2032,8 @@ mod tests {
             source_tier: kinds.source.map_or(0, Source::tier),
             codec: kinds.codec,
             picture: kinds.picture,
+            sound: kinds.sound,
+            channels: kinds.channels,
             ..Default::default()
         };
         assert_eq!(q.kinds(), kinds);
@@ -1647,6 +2047,7 @@ mod tests {
             source: Some(source),
             codec: Some(codec),
             picture: Some(Picture::Sdr),
+            ..Kinds::default()
         })
     }
 
@@ -1811,7 +2212,17 @@ mod tests {
     #[test]
     fn every_improvement_ranks_higher() {
         let mut numbers = Numbers(7);
-        let copies: Vec<QualitySummary> = every_kinds().into_iter().map(copy).collect();
+        // Each with one of the sounds, which the points weigh too.
+        let sounds = every_sound();
+        let with_a_sound = |kinds: Kinds| {
+            let (sound, channels) = sounds[numbers.below(sounds.len() as u64) as usize];
+            copy(Kinds {
+                sound,
+                channels,
+                ..kinds
+            })
+        };
+        let copies: Vec<QualitySummary> = every_kinds().into_iter().map(with_a_sound).collect();
         let mut upgrades = 0;
         for _ in 0..12 {
             let prefs = with(numbers.points());
@@ -2038,7 +2449,7 @@ mod tests {
         };
         new.hdtv.points = -5;
         let says = |q: Option<&QualitySummary>, from: &Points, to: &Points| {
-            let change = revalued(q, from, to);
+            let change = revalued((q, from), (q, to));
             (change.ruled_out, change.points)
         };
         let remux = q(1080, 8_000);
@@ -2047,6 +2458,20 @@ mod tests {
         assert_eq!(says(Some(&remux), &new, &new), (false, Equal));
         assert_eq!(says(Some(&q(1080, 6_000)), &old, &new), (false, Equal));
         assert_eq!(says(None, &old, &new), (false, Less));
+
+        // A file that counts by another of its tracks under the new points is ruled out by neither.
+        let heard = |sound| QualitySummary {
+            sound: Some(sound),
+            ..q(1080, 6_000)
+        };
+        let mut never_dts = old.clone();
+        never_dts.dts = never();
+        never_dts.aac = kind(-3);
+        let (was, is) = (heard(Sound::Dts), heard(Sound::Aac));
+        let change = revalued((Some(&was), &old), (Some(&is), &never_dts));
+        assert_eq!((change.ruled_out, change.points), (false, Less));
+        let change = revalued((Some(&was), &old), (Some(&was), &never_dts));
+        assert_eq!((change.ruled_out, change.points), (true, Equal));
     }
 
     /// Rules 20 and 22: "Never" goes before the points, the check and what is known, and the

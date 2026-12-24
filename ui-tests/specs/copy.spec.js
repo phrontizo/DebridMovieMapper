@@ -49,11 +49,11 @@ test('each file of a copy says its kinds and its points, on a window of 320 pixe
     await page.setViewportSize({ width, height: size.height });
     await page.goto(at(s, s.copies.pack));
     await expect(page.locator('.files p.kinds')).toHaveText([
-      '1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby Vision only.',
-      '1080p, BluRay, H.264, SDR: 1,140 points.',
-      '1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.',
-      '1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.',
-      '1080p, BluRay, HEVC, HDR10: 1,155 points.',
+      '1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1 or more: 1,155 points. You ruled out this kind: Dolby Vision only.',
+      '1080p, BluRay, H.264, SDR, DD+, 5.1: 1,140 points.',
+      '1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture, FLAC or PCM, stereo: 1,155 points.',
+      '1080p, BluRay, H.264, SDR (not stated), sound not stated, channels not stated: 1,140 points. By its name only.',
+      '1080p, BluRay, HEVC, HDR10, sound not stated, channels not stated: 1,155 points.',
     ]);
     expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
     for (const scheme of ['light', 'dark']) {

@@ -1250,22 +1250,36 @@ async fn weighed_record(
 /// `rec`, the record of the torrent `hash`, which was written since the pass read its tables, with
 /// its files judged by their readings as they are stored now. Where the record's files are not
 /// placed, its one copy has the kinds of the file that was read, and counts as not read when none
-/// was, or when several were and they differ. A read that fails leaves every file unread.
+/// was, or when several were and they differ, in their sound only while that can make a difference
+/// (rule 40 of the points design). A read that fails leaves every file unread.
 async fn judged_since(app: &UpgradePass<'_>, hash: &str, rec: &TorrentRecord) -> TorrentRecord {
     let lower = hash.to_ascii_lowercase();
     let (readings, keeps) = app.store.try_languages_of(&lower).await.unwrap_or_default();
     let mut record = rec.clone();
+    let prefs = &app.config.acquisition.prefs;
+    let title = record.primary().cloned();
     if let Files::Unread {
         quality: Some(quality),
         ..
     } = &mut record.files
     {
+        let points = &prefs.points;
+        let wanted = match &title {
+            Some(title) => crate::languages::Wanted::of_title(prefs, title),
+            None => crate::languages::Wanted::resolved(prefs),
+        };
         let read: Vec<QualitySummary> = readings
             .iter()
-            .filter(|(_, reading)| reading.as_ref().is_some_and(|r| r.video.is_some()))
-            .map(|(path, r)| crate::languages::file_quality(quality, path, r.as_ref()))
+            .filter(|(_, reading)| reading.as_ref().is_some_and(|r| r.is_read_for(points)))
+            .map(|(path, r)| crate::languages::file_quality(quality, path, r.as_ref(), &wanted))
             .collect();
-        let agree = read.windows(2).all(|two| two[0].kinds() == two[1].kinds());
+        let weighed = |q: &QualitySummary| match points.sound_matters() {
+            true => q.kinds(),
+            false => q.kinds().but_the_sound(),
+        };
+        let agree = read
+            .windows(2)
+            .all(|two| weighed(&two[0]) == weighed(&two[1]));
         *quality = match read.into_iter().next().filter(|_| agree) {
             Some(read) => QualitySummary {
                 unverified: quality.unverified,
@@ -1279,7 +1293,6 @@ async fn judged_since(app: &UpgradePass<'_>, hash: &str, rec: &TorrentRecord) ->
         return record;
     }
     let records = [(lower.clone(), record)];
-    let prefs = &app.config.acquisition.prefs;
     let judged = crate::languages::Judged::of(
         &records,
         &[(lower.clone(), readings)].into(),
@@ -1818,6 +1831,7 @@ fn staged_episode_quality(
 ) -> std::collections::BTreeMap<(u32, u32), QualitySummary> {
     let tmdb_id = title.tmdb_id;
     let files = staged_show_files(info, tmdb_id, quality, corrections, numbering, searched);
+    let wanted = crate::languages::Wanted::of_title(prefs, &title);
     let ([(hash, placed)], judged) =
         staged_as_judged(&info.hash, title, files, corrections, (read, prefs));
     crate::selection::episode_files(&judged, &hash, &placed, tmdb_id, None, prefs)
@@ -1825,7 +1839,7 @@ fn staged_episode_quality(
         .map(|(episode, serving)| {
             let path = &serving.file.path;
             let reading = read.get(path).and_then(Option::as_ref);
-            let served = crate::languages::file_quality(quality, path, reading);
+            let served = crate::languages::file_quality(quality, path, reading, &wanted);
             (episode, served)
         })
         .collect()
@@ -2444,12 +2458,15 @@ async fn worth_the_swap(
     cand: &release::ReleaseInfo,
     torrent_id: &str,
     path: &str,
+    req: &crate::store::AcquireRequest,
     still_improves: &StillImproves<'_>,
 ) -> Result<(), UpgradeSkip> {
     let hash = &cand.info_hash;
     let (kind, tmdb_id) = (MediaKind::from(&title.0), title.1);
     let (read, _) = app.store.try_languages_of(hash).await.unwrap_or_default();
-    let Some(file) = quality_as_read(&read, path, &QualitySummary::of(cand)) else {
+    let wanted = crate::languages::Wanted::of(&app.config.acquisition.prefs, req);
+    let release = QualitySummary::of(cand);
+    let Some(file) = quality_as_read(&read, path, &release, &wanted) else {
         discard_staged(app, hash, torrent_id).await;
         app.was_not_at_fault(kind, tmdb_id, hash);
         return Err(UpgradeSkip::Deferred(
@@ -2466,19 +2483,29 @@ async fn worth_the_swap(
         file.kinds()
     );
     discard_staged(app, hash, torrent_id).await;
-    app.engine.note_found_to_be(title, hash, file);
+    let found = crate::languages::FoundFile {
+        release,
+        path: path.to_string(),
+        reading: read.get(path).cloned().flatten(),
+    };
+    app.engine.note_found_to_be(title, hash, found);
     Err(UpgradeSkip::NoChange(LESS_THAN_ITS_NAME.into()))
 }
 
-/// The quality of the file at `path` of a release of quality `release`, by what `read` holds of it,
-/// or `None` when that gives no reading of its picture.
+/// The quality of the file at `path` of a release of quality `release`, by what `read` holds of it
+/// and the sound track that counts under `wanted`, or `None` when that gives no reading of its
+/// picture, or none of its sound while that can make a difference
+/// ([`crate::languages::file_quality`] then calls it due).
 fn quality_as_read(
     read: &ReadFiles,
     path: &str,
     release: &QualitySummary,
+    wanted: &crate::languages::Wanted<'_>,
 ) -> Option<QualitySummary> {
-    let reading = read.get(path)?.as_ref().filter(|r| r.video.is_some())?;
-    Some(crate::languages::file_quality(release, path, Some(reading)))
+    let reading = read.get(path)?.as_ref();
+    let reading = reading.filter(|r| r.is_read_for(wanted.points()))?;
+    let file = crate::languages::file_quality(release, path, Some(reading), wanted);
+    Some(file)
 }
 
 /// What the store holds of the files of the releases `found` that DMM read before, by hash. Read
@@ -2615,10 +2642,11 @@ async fn check_staged_pack(
         };
         let verdict = match checked_title {
             Err(fail) => Err(fail),
-            // One read before DMM read the picture is read again, since the swap needs its kinds.
+            // One read before DMM read the picture is read again, since the swap needs its kinds,
+            // and so is one from before the sound was read while that can make a difference.
             Ok(()) => match stored
                 .and_then(|files| files.get(path)?.as_ref())
-                .filter(|reading| reading.video.is_some())
+                .filter(|reading| reading.is_read_for(&app.config.acquisition.prefs.points))
             {
                 Some(reading) => probe_verdict(stored_verdict(app, &reading.tracks, &req)),
                 None => {
@@ -5088,10 +5116,11 @@ async fn rank_changes(
         _ => FoundFor::Film,
     };
     let mut scored: Vec<(release::RankKey, release::ReleaseInfo)> = Vec::new();
+    let track = crate::languages::Wanted::of(prefs, req);
     for raw in raws {
         let mut r = release::parse(raw);
-        crate::languages::as_read(&mut r, &readings);
-        if let Some(file) = app.engine.found_to_be(&title, &r.info_hash) {
+        crate::languages::as_read(&mut r, &readings, &track);
+        if let Some(file) = app.engine.found_to_be(&title, &r.info_hash, &track) {
             r.read = Some(file);
         }
         if owned_hashes
@@ -5477,7 +5506,8 @@ async fn try_upgrade_movie(
                     let read = app.store.try_languages_of(&staged.hash).await;
                     let (read, _) = read.unwrap_or_default();
                     let path = &staged.slot_files[0].1;
-                    let new = quality_as_read(&read, path, &QualitySummary::of(&cand));
+                    let wanted = crate::languages::Wanted::of(prefs, &req);
+                    let new = quality_as_read(&read, path, &QualitySummary::of(&cand), &wanted);
                     replaced = replaced_by(new.as_ref());
                 }
                 let swapped = apply_upgrade(
@@ -5662,6 +5692,7 @@ async fn stage_and_verify(
         cand,
         &torrent_id,
         &selected_path,
+        base_req,
         still_improves,
     )
     .await?;
@@ -6215,12 +6246,13 @@ fn rank_cached_pack_candidates(
     owned_hashes: &[String],
     readings: &crate::languages::Readings,
 ) -> Vec<release::ReleaseInfo> {
+    let wanted = crate::languages::Wanted::resolved(prefs);
     let mut scored: Vec<(release::ReleaseInfo, release::RankKey)> = raws
         .iter()
         .filter(|c| !is_single_episode_stream(c))
         .map(|c| {
             let mut r = release::parse(c);
-            crate::languages::as_read(&mut r, readings);
+            crate::languages::as_read(&mut r, readings, &wanted);
             r
         })
         .filter(|r| r.cached)
@@ -6347,7 +6379,7 @@ struct PackFound {
     /// The season's episodes it supplies. Empty for a pack of several seasons, which replaces none.
     episodes: std::collections::HashSet<u32>,
     /// The file it would have put in the slot of an episode, by its names or as it was read.
-    files: std::collections::HashMap<u32, QualitySummary>,
+    files: std::collections::HashMap<u32, crate::languages::FoundFile>,
 }
 
 /// A memory of packs per `AppState` ([`NOT_SEASON_PACKS`], [`UNREADABLE_PACKS`]).
@@ -6632,10 +6664,14 @@ type PackKey<'a> = (u64, u32, &'a str);
 /// What is stored of the files of the pack `hash` once [`check_staged_pack`] has read them. `None`
 /// when a file the swap puts in a slot is still to be read, because its reading could not be
 /// written or read back: that says nothing of the pack, so it is dropped and not remembered.
-async fn read_of_pack(app: &AppState, hash: &str, files: &PackFiles) -> Option<ReadFiles> {
+async fn read_of_pack(app: &UpgradePass<'_>, hash: &str, files: &PackFiles) -> Option<ReadFiles> {
     let (read, _) = app.store.try_languages_of(hash).await.ok()?;
-    let of_path = |path: &String| read.get(path)?.as_ref()?.video;
-    let every_slot = files.in_slots.iter().all(|(_, p)| of_path(p).is_some());
+    let points = &app.config.acquisition.prefs.points;
+    let is_read = |path: &String| {
+        let reading = read.get(path).and_then(Option::as_ref);
+        reading.is_some_and(|reading| reading.is_read_for(points))
+    };
+    let every_slot = files.in_slots.iter().all(|(_, path)| is_read(path));
     every_slot.then_some(read)
 }
 
@@ -7294,7 +7330,16 @@ async fn stage_episode_candidate(
     .await
     .map_err(StagedReject::into_skip)?;
     let title = (MediaType::Show, tmdb_id);
-    worth_the_swap(app, &title, cand, &torrent_id, &file_path, still_improves).await?;
+    worth_the_swap(
+        app,
+        &title,
+        cand,
+        &torrent_id,
+        &file_path,
+        base_req,
+        still_improves,
+    )
+    .await?;
     let quality = QualitySummary::of(cand);
     // A show with a translation records the episode searched, which the scan reads the names
     // against: another episode's number could read them in another numbering.
@@ -8407,6 +8452,7 @@ async fn replace_pack(
     };
     // Read before the first candidate that could be staged.
     let mut foreseen: Option<Foreseen<'_>> = None;
+    let wanted = crate::languages::Wanted::of(prefs, &rec.request);
     for cand in rank_cached_pack_candidates(&raws, &order, exclude_hashes, &readings) {
         let hash = cand.info_hash.to_ascii_lowercase();
         if search.blacklist.contains(&hash) {
@@ -8445,7 +8491,8 @@ async fn replace_pack(
         let as_found = QualitySummary::of_candidate(&cand);
         let improves_on_every_file = bars.iter().all(|((_, episode), served)| {
             let known = known.as_ref().and_then(|known| known.files.get(episode));
-            served.goes_for_a_pack(known.unwrap_or(&as_found), prefs)
+            let known = known.map(|file| file.quality(&wanted));
+            served.goes_for_a_pack(known.as_ref().unwrap_or(&as_found), prefs)
         });
         if !improves_on_every_file {
             continue;
@@ -8484,8 +8531,9 @@ async fn replace_pack(
             let episodes = Replacing::Episodes(&rec.provides);
             foreseen = Some(foresee(app, &title, episodes, Taking::Of(pack_hash)).await);
         }
+        let replaced = [pack_hash.to_string()];
         if let Some(foreseen) = &foreseen {
-            if !foreseen.lasts(&cand, &[pack_hash.to_string()]).await {
+            if !foreseen.lasts(&cand, &replaced).await {
                 continue;
             }
         }
@@ -8594,31 +8642,27 @@ async fn replace_pack(
         // Each file it puts in a slot must improve on the pack's file of the episode: by its names
         // before it is read, and once more by what was read. A pack that falls short is dropped,
         // and what its files are is remembered.
-        let mut improves = |quality_of: &dyn Fn(&str) -> Option<QualitySummary>| {
+        let mut improves = |read: &ReadFiles| {
             holds.files.clear();
             let files = checked.in_slots.iter();
             files.fold(true, |every, ((_, episode), path)| {
-                let Some(file) = quality_of(path) else {
-                    return false;
+                let found = crate::languages::FoundFile {
+                    release: cand_q.clone(),
+                    path: path.clone(),
+                    reading: read.get(path).cloned().flatten(),
                 };
+                let file = found.quality(&wanted);
                 let mut of_it = bars.iter().filter(|((_, e), _)| e == episode);
                 let better = of_it.all(|(_, served)| served.goes_for_a_pack(&file, prefs));
                 // Of two files of one episode, the one that falls short is remembered.
                 if !better || !holds.files.contains_key(episode) {
-                    holds.files.insert(*episode, file);
+                    holds.files.insert(*episode, found);
                 }
                 every && better
             })
         };
         let read_before = readings.get(&hash).cloned().unwrap_or_default();
-        let by_its_names = |path: &str| {
-            let reading = read_before.get(path).and_then(Option::as_ref);
-            Some(QualitySummary {
-                kinds_due: false,
-                ..crate::languages::file_quality(&cand_q, path, reading)
-            })
-        };
-        if !improves(&by_its_names) {
+        if !improves(&read_before) {
             debug!(
                 "upgrade: tmdb {tmdb_id} s{season} pack {}: a file reads below the step over the pack's file of its episode; not adopted",
                 short_hash(&cand.info_hash)
@@ -8646,7 +8690,8 @@ async fn replace_pack(
                     app.was_not_at_fault(MediaKind::Series, tmdb_id, &hash);
                     return PackReplaced::Waits;
                 };
-                if !improves(&|path: &str| quality_as_read(&read, path, &cand_q)) {
+                // Each of those files was read ([`read_of_pack`]).
+                if !improves(&read) {
                     info!(
                         "upgrade: tmdb {tmdb_id} s{season} pack {} is dropped after its check: {LESS_THAN_ITS_NAME}",
                         short_hash(&cand.info_hash)
@@ -10432,13 +10477,15 @@ async fn consolidate_show_seasons(
                 tmdb_id,
                 ..crate::torrents::HeldTitle::from_request(&sample.request)
             };
+            let wanted = crate::languages::Wanted::of(prefs, &sample.request);
             let holds_a_lesser_file = |read: &ReadFiles, checked: bool| {
                 let slot_files = eps
                     .iter()
                     .filter(|(s, _, _)| *s == season)
                     .map(|(_, e, path)| {
                         let reading = read.get(path).and_then(Option::as_ref);
-                        let mut file = crate::languages::file_quality(&pack_quality, path, reading);
+                        let mut file =
+                            crate::languages::file_quality(&pack_quality, path, reading, &wanted);
                         file.kinds_due &= checked;
                         (*e, file)
                     });
@@ -10491,7 +10538,8 @@ async fn consolidate_show_seasons(
                 let mut files = std::collections::BTreeMap::new();
                 for ((_, e), path) in slots {
                     let reading = read.get(path).and_then(Option::as_ref);
-                    let mut file = crate::languages::file_quality(&pack_quality, path, reading);
+                    let mut file =
+                        crate::languages::file_quality(&pack_quality, path, reading, &wanted);
                     file.kinds_due = false;
                     files.entry(*e).or_insert(file);
                 }
@@ -17412,6 +17460,206 @@ mod tests {
                 let listed = store.is_blacklisted(kind, id, "hnew".into()).await;
                 assert!(!listed, "{holding:?}");
             }
+        }
+    }
+
+    // ── the points of the sound and the channels ─────────────────────────
+
+    /// A reading of an English sound track of this format and these channels, with English
+    /// subtitles.
+    fn heard(format: crate::points::Sound, channels: u32) -> Reading {
+        let mut read = english();
+        (read.tracks[0].format, read.tracks[0].channels) = (Some(format), Some(channels));
+        read
+    }
+
+    /// Store what 99f926c read of the file `path` of `hash`: its tracks, in English, and its video,
+    /// which says nothing.
+    fn read_before_the_sound(store: &Store, hash: &str, path: &str) {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"eng"},{"kind":"Subtitle","language":"eng"}],"video":{"codec":null,"picture":null,"width":0,"height":0}}"#;
+        store.put_raw_row("file_languages", &format!("{hash}|{path}"), row.as_bytes());
+    }
+
+    /// `holding` in 1080p WEB HEVC, its files read as `held`, and one release found, `hnew`, whose
+    /// name says `name` and whose files are read as `new`. TrueHD and 7.1 have 30 points each and
+    /// mono costs 50.
+    async fn with_a_sound_on_offer(
+        holding: Holding,
+        held: Reading,
+        name: &str,
+        new: Reading,
+    ) -> Shelf {
+        let web = || hevc(q1080_web());
+        let shelf = match holding {
+            Holding::Film => {
+                let new = offer(FILM_WANTED, "hnew", name, new);
+                Shelf::film(web(), held, vec![new]).await
+            }
+            Holding::Episode => {
+                let new = offer(episode_wanted(E1), "hnew", name, new);
+                let copies = vec![Shelf::episodes(&[(E1, web(), held)])];
+                Shelf::with_slots(copies, vec![new]).await
+            }
+            Holding::Pack => {
+                let copies = vec![
+                    single("hold", E1, web(), held.clone()),
+                    single("hold2", E2, web(), held),
+                ];
+                let files = [(E1, Some(new.clone())), (E2, Some(new))];
+                let shelf = Shelf::with_slots(copies, vec![pack_offer("hnew", name, &files)]);
+                let shelf = shelf.await;
+                shelf.airs(&[E1, E2]);
+                shelf
+            }
+        };
+        rule_out(&shelf, |p| {
+            (p.truehd.points, p.seven_one.points, p.mono.points) = (30, 30, -50);
+        })
+        .await;
+        shelf
+    }
+
+    /// The slot that `holding` is looked at by.
+    fn slot_of_holding(holding: Holding) -> String {
+        match holding {
+            Holding::Film => movie_slot(SET_FILM),
+            _ => slot_of(E1),
+        }
+    }
+
+    /// Rule 17 for the sound: a release whose name promises a better sound than its file has is
+    /// staged once, dropped, and not staged again on the days after.
+    #[tokio::test]
+    async fn a_release_that_promised_a_better_sound_than_it_has_is_staged_once() {
+        use crate::points::Sound::Dd;
+        for holding in HOLDINGS {
+            let (name, new) = ("1080p.WEB-DL.TrueHD.7.1", heard(Dd, 1));
+            let shelf = with_a_sound_on_offer(holding, heard(Dd, 2), name, new).await;
+            for day in 1..=3 {
+                shelf.day().await;
+                assert_eq!(shelf.added(), ["hnew"], "{holding:?}, day {day}");
+                let deleted = shelf.deleted.lock().unwrap().clone();
+                assert_eq!(deleted, ["hnew"], "{holding:?}, day {day}");
+                assert_eq!(shelf.serves(slot_of_holding(holding)).await, "hold");
+            }
+        }
+    }
+
+    /// A release whose file has the better sound takes the place of the copies, once, and dedup
+    /// leaves it there. With the points of the sound at 0 it is not even staged, but a season is
+    /// gathered as before.
+    #[tokio::test]
+    async fn a_release_with_a_better_sound_takes_the_place_of_a_copy() {
+        use crate::points::Sound::{Dd, TrueHd};
+        for holding in HOLDINGS {
+            for counts in [true, false] {
+                let (name, new) = ("1080p.WEB-DL.TrueHD.7.1", heard(TrueHd, 8));
+                let shelf = with_a_sound_on_offer(holding, heard(Dd, 2), name, new).await;
+                if !counts {
+                    rule_out(&shelf, |p| p.take_the_sound_of(&Default::default())).await;
+                }
+                let taken = counts || holding == Holding::Pack;
+                for day in 1..=3 {
+                    shelf.day().await;
+                    let case = format!("{holding:?} {counts}, day {day}");
+                    let added: &[&str] = if taken { &["hnew"] } else { &[] };
+                    assert_eq!(shelf.added(), added, "{case}");
+                    let held = if taken { "hnew" } else { "hold" };
+                    assert_eq!(shelf.holds().await, [held], "{case}");
+                    assert_eq!(shelf.serves(slot_of_holding(holding)).await, held, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Rule 38: a file whose only wanted track is of a kind on "Never" is replaced by any allowed
+    /// release, and not by one whose file turns out to be of that kind too. One that has another
+    /// wanted track is not ruled out, so nothing is searched for in its place.
+    #[tokio::test]
+    async fn a_copy_ruled_out_for_its_sound_is_replaced() {
+        use crate::points::Sound::{Aac, Dts};
+        let mut both = heard(Dts, 6);
+        both.tracks.push(heard(Aac, 2).tracks[0].clone());
+        for (held, replaced) in [(heard(Dts, 6), true), (both, false)] {
+            let offers = |wanted| {
+                vec![
+                    offer(wanted, "hdts", "1080p.BluRay", heard(Dts, 6)),
+                    offer(wanted, "hnew", "720p.WEB-DL", heard(Aac, 2)),
+                ]
+            };
+            for (shelf, slot) in held_as_each(q1080_bluray(), held.clone(), offers).await {
+                rule_out(&shelf, |p| p.dts.never = true).await;
+                for day in 1..=3 {
+                    shelf.day().await;
+                    let case = format!("{slot} {replaced}, day {day}");
+                    let added: &[&str] = if replaced { &["hdts", "hnew"] } else { &[] };
+                    assert_eq!(shelf.added(), added, "{case}");
+                    let serves = if replaced { "hnew" } else { "hold" };
+                    assert_eq!(shelf.serves(slot.clone()).await, serves, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Rule 40: a file 99f926c read is not replaced for its points before it was read for its sound,
+    /// but only while the sound can make a difference. At 0 a better source takes its place at once,
+    /// as before.
+    #[tokio::test]
+    async fn a_copy_not_read_for_its_sound_waits_only_while_that_counts() {
+        use crate::points::Sound::{Dd, TrueHd};
+        for counts in [true, false] {
+            let offers = |wanted| {
+                let name = "1080p.BluRay.TrueHD.7.1";
+                vec![offer(wanted, "hnew", name, heard(TrueHd, 8))]
+            };
+            for (shelf, slot) in held_as_each(q1080_web(), heard(Dd, 2), offers).await {
+                if counts {
+                    rule_out(&shelf, |p| p.truehd.points = 30).await;
+                }
+                let path = match slot == movie_slot(SET_FILM) {
+                    true => OLD_FILM.to_string(),
+                    false => Shelf::old_path(E1),
+                };
+                read_before_the_sound(&shelf.app.store, "hold", &path);
+                shelf.day().await;
+                let added: &[&str] = if counts { &[] } else { &["hnew"] };
+                assert_eq!(shelf.added(), added, "{slot} {counts}");
+                if counts {
+                    // The reading job reads it, and the next pass goes on.
+                    let read = heard(Dd, 2).tracks.into();
+                    let store = &shelf.app.store;
+                    store
+                        .put_reading("hold".into(), path, 9, read, 7)
+                        .await
+                        .unwrap();
+                    shelf.day().await;
+                    assert_eq!(shelf.added(), ["hnew"], "{slot}: once it is read");
+                }
+                assert_eq!(shelf.serves(slot).await, "hnew");
+            }
+        }
+    }
+
+    /// Rule 40 for a pack that was read before: its files are read once more for their sound while
+    /// that counts, and by what is stored of them while it does not.
+    #[tokio::test]
+    async fn a_pack_read_before_is_read_again_only_for_a_sound_that_counts() {
+        use crate::points::Sound::{Dd, TrueHd};
+        let (holding, name) = (Holding::Pack, "1080p.WEB-DL.TrueHD.7.1");
+        for counts in [true, false] {
+            let shelf = with_a_sound_on_offer(holding, heard(Dd, 2), name, heard(TrueHd, 8)).await;
+            if !counts {
+                rule_out(&shelf, |p| p.take_the_sound_of(&Default::default())).await;
+            }
+            for episode in [E1, E2] {
+                let (s, e) = episode;
+                let path = format!("S.S01.{name}/S.S{s:02}E{e:02}.{name}.mkv");
+                read_before_the_sound(&shelf.app.store, "hnew", &path);
+            }
+            shelf.pass().await;
+            let read = if counts { 2 } else { 0 };
+            assert_eq!(shelf.probed().len(), read, "{counts}");
+            assert_eq!(shelf.holds().await, ["hnew"], "{counts}");
         }
     }
 

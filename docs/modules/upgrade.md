@@ -160,6 +160,8 @@ A copy with the wrong sound or one an admin turned away holds back no replacemen
 A film is not even searched for while any of its copies waits, since a swap would delete that copy too.
 The title counts as visited, and the next pass looks at it again.
 A copy the same visit adopted is judged by what its check read (`judged_since`).
+While the points of the sound make a difference, a file read by a build that did not read the sound waits in the same way until it is read again, and with them at 0 nothing waits (rule 40, `a_copy_not_read_for_its_sound_waits_only_while_that_counts`).
+`Reading::is_read_for` decides it, here and for each file of a staged release: a pack whose files were read before is read again for its sound only while that counts (`a_pack_read_before_is_read_again_only_for_a_sound_that_counts`).
 
 **A staged release is judged once more by its file** (rule 17 of the points design), at every staging site.
 Its check stores what it reads, and when the file then no longer improves on the copy it would replace, the release is deleted and not blacklisted (`worth_the_swap`, `a_staged_release_whose_file_scores_less_than_its_name_is_dropped`).
@@ -167,6 +169,8 @@ From then on every search ranks it by its file (`languages::as_read`), so no lat
 Where the search result names no file, or another one than the check read, its names would go on promising more than the file is.
 So what the file is is remembered for the title until DMM restarts, and every later search ranks the release by it (`AcquisitionEngine::found_to_be`, ruling 44 of the points plan, `a_release_whose_search_result_names_no_file_is_not_staged_again_either`).
 The release is then judged afresh against whatever the title holds, under the settings of that day (`a_dropped_release_is_judged_again_when_the_bar_changes`).
+What is remembered is the file with its reading (`languages::FoundFile`), since other points can have another of its sound tracks count.
+A release that promised a better sound than its file has is staged once too (`a_release_that_promised_a_better_sound_than_it_has_is_staged_once`).
 A pack is judged at each file that takes a slot.
 Its files can differ, so one search result cannot stand for all of them, and a pack dropped so is remembered in one of two ways.
 Consolidation remembers it with the points it was judged by (`LESSER_PACKS`).
@@ -398,7 +402,7 @@ This page calls the replacement of a pack by a pack under this rule pack correct
 **A pack still being read waits** (planning decision 3 of the unread-files plan, `languages::Judged::still_being_read`).
 While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 of the unread-files design nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
 Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, `a_ruled_out_file_of_a_pack_half_read_waits_a_day_for_the_rest`, and for a picked pack `a_picked_pack_on_never_half_read_waits_a_day_for_the_rest`).
-For a file of a ruled-out kind, those due for their picture alone count as well, so a pack read before DMM read pictures waits up to a day for the rest (`still_being_read_for_its_kinds`, ruling 54 of the points plan, `a_ruled_out_file_waits_a_day_for_the_pictures_of_its_pack`).
+For a file of a ruled-out kind, those due for their picture alone, or for a sound that counts, do so as well, so a pack read before DMM read pictures waits up to a day for the rest (`still_being_read_for_its_kinds`, ruling 54 of the points plan, `a_ruled_out_file_waits_a_day_for_the_pictures_of_its_pack`).
 A file an admin keeps is not waited for.
 
 **A pack is read before its swap** (rule 28 and ruling Z of the unread-files plan).
@@ -421,7 +425,7 @@ Files the scan places on no episode are not read, nor in consolidation those of 
 A file with the wrong sound sets no bar for the pack (`season_owned_quality`, `consolidation_takes_no_bar_from_a_file_with_the_wrong_sound`).
 An episode an admin keeps a file of is left out: it sets no bar, keeps its slot, and no copy of it is replaced or pruned, though the copy holds no kept file itself (`consolidation_leaves_a_kept_episode_alone`, `consolidation_prunes_no_copy_of_a_kept_episode`).
 No pack is searched for a season whose every aired episode is kept, since it would take no slot (ruling AB, `consolidation_takes_no_pack_for_a_season_whose_every_episode_is_kept`).
-Nor is one while a file of an episode of the season that sets a bar still has to be read for its picture, since that episode would go into no pack (ruling 73 of the points plan, `no_pack_is_searched_for_while_a_file_of_the_season_is_to_be_read`).
+Nor is one while a file of an episode of the season that sets a bar still has to be read for its picture, or for a sound that counts, since that episode would go into no pack (ruling 73 of the points plan, `no_pack_is_searched_for_while_a_file_of_the_season_is_to_be_read`).
 With the pack's files read, consolidation asks ruling V before the swap, as `apply_upgrade` does, and rolls back a pack dedup would delete again, remembers it and tries the next (`judge_the_swap`, `an_unread_pack_is_consolidated_and_dedup_then_leaves_it`).
 A pack remembered that way is not staged again (`a_consolidation_dedup_would_undo_is_not_staged_again`).
 A season split for its sound is not folded back into a pack that has the same wrong file (`a_pack_split_for_its_sound_is_not_folded_back`).

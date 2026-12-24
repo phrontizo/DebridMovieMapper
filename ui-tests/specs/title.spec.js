@@ -338,14 +338,15 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   await expect(ruledOut.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
   await expect(ruledOut.locator('.actions .hint')).toHaveText('DMM replaces it when a release of a kind you allow turns up.');
   await ruledOut.getByText('How it scored').click();
-  await expect(ruledOut.locator('dl dt')).toHaveText(['1080p', 'WEB', 'HEVC', 'Dolby Vision only (never)', 'Points']);
+  const noSound = ['Sound not stated', 'Channels not stated'];
+  await expect(ruledOut.locator('dl dt')).toHaveText(['1080p', 'WEB', 'HEVC', 'Dolby Vision only (never)', ...noSound, 'Points']);
   await expect(lines.last()).toHaveClass(/filtered/);
-  // How a line scored opens under it: the four kinds with their points, and the total.
+  // How a line scored opens under it: the six kinds with their points, and the total.
   const held = line('Zwart.Hall.2015.1080p.BluRay.x264');
   await held.getByText('How it scored').click();
   await expect(held.locator('dl dt').first()).toBeVisible();
-  await expect(held.locator('dl dt')).toHaveText(['1080p', 'BluRay', 'H.264', 'SDR (not stated)', 'Points']);
-  await expect(held.locator('dl dd')).toHaveText(['+1,080', '+60', '+0', '+0', '1,140']);
+  await expect(held.locator('dl dt')).toHaveText(['1080p', 'BluRay', 'H.264', 'SDR (not stated)', ...noSound, 'Points']);
+  await expect(held.locator('dl dd')).toHaveText(['+1,080', '+60', '+0', '+0', '+0', '+0', '1,140']);
   // The releases DMM never fetches for the film, under the list.
   const never = page.locator('section.turned-away');
   await expect(never.getByRole('heading')).toHaveText('Releases DMM never fetches for this title');
@@ -368,7 +369,7 @@ test('how each release scored opens from the keyboard and fits a window of 320 p
       await details.locator('summary').focus();
       await page.keyboard.press('Enter');
       await expect(details).toHaveAttribute('open', '');
-      await expect(details.locator('dd')).toHaveCount(5);
+      await expect(details.locator('dd')).toHaveCount(7);
     }
     await expect(opened.first().locator('p')).toHaveText(['Ready now']);
     // The points stand in one column inside the window, beside names that may wrap.

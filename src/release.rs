@@ -133,6 +133,8 @@ impl ReleaseInfo {
             source: crate::points::Source::of_tier(self.source.tier_score()),
             codec: self.codec,
             picture: self.picture,
+            sound: self.sound,
+            channels: self.channels,
         }
     }
 }
@@ -1460,22 +1462,23 @@ pub struct QualitySummary {
     /// another source is then in Dolby Vision only. `false` on a record written before.
     #[serde(default)]
     pub hdr10_from_disc: bool,
-    /// The format of the sound the names state, found as the codec is.
+    /// The format of the sound the names state, or on a quality `languages.rs` judged that of the
+    /// file's track that counts (rule 38). Found as the codec is.
     #[serde(default)]
     pub sound: Option<Sound>,
     /// Which kind of DTS the names give, beside a format that comes before it too
     /// ([`NamedSound::dts`]).
     #[serde(default)]
     pub dts: Option<Sound>,
-    /// How many channels the names say the sound has.
+    /// How many channels the names say the sound has, or those of that track.
     #[serde(default)]
     pub channels: Option<Channels>,
     /// The resolution the size of the image gives where no name gives one (rule 15), on a quality
     /// `languages.rs` judged. Apart from `resolution`, which holds what a name gives.
     #[serde(skip)]
     pub image_resolution: Option<Resolution>,
-    /// The file still has to be read for its picture (rule 19), on a quality `languages.rs` judged.
-    /// `points::Rank::due` asks it.
+    /// The file still has to be read for its picture (rule 19), or for its sound while that can make
+    /// a difference (rule 40), on a quality `languages.rs` judged. `points::Rank::due` asks it.
     #[serde(skip)]
     pub kinds_due: bool,
 }
@@ -1570,6 +1573,8 @@ impl QualitySummary {
             source: crate::points::Source::of_tier(self.source_tier),
             codec: self.codec,
             picture: self.picture,
+            sound: self.sound,
+            channels: self.channels,
         }
     }
 
@@ -3346,16 +3351,18 @@ mod tests {
     }
 
     #[test]
-    fn a_name_gives_the_four_kinds_it_states() {
+    fn a_name_gives_the_kinds_it_states() {
         use crate::points::{Kinds, Picture, Resolution, Source as Kind};
         let kinds = |name: &str| parse(&raw("", name, "h", None)).kinds();
         assert_eq!(
-            kinds("Movie.2020.1200p.BluRay.x264.SDR"),
+            kinds("Movie.2020.1200p.BluRay.x264.SDR.DDP5.1"),
             Kinds {
                 resolution: Some(Resolution::P1080),
                 source: Some(Kind::BluRay),
                 codec: Some(Codec::H264),
                 picture: Some(Picture::Sdr),
+                sound: Some(Sound::DdPlus),
+                channels: Some(Channels::FiveOne),
             }
         );
         assert_eq!(kinds("Movie 2020"), Kinds::default());
@@ -3642,8 +3649,10 @@ mod tests {
             source: Some(Kind::Web),
             codec: Some(Codec::Hevc),
             picture: Some(Picture::Hdr10),
+            sound: Some(Sound::Aac),
+            channels: Some(Channels::Stereo),
         };
-        let r = found("Movie.2020.2160p.WEB-DL.HDR.x265-GRP\n👤 5 💾 9 GB");
+        let r = found("Movie.2020.2160p.WEB-DL.AAC2.0.HDR.x265-GRP\n👤 5 💾 9 GB");
         assert_eq!(QualitySummary::of(&r).kinds(), kinds);
         assert_eq!(QualitySummary::of_candidate(&r).kinds(), kinds);
         assert_eq!(QualitySummary::unknown().kinds(), Kinds::default());

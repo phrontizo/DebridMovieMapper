@@ -95,8 +95,8 @@ It leaves the times out for a database's first record, and while first-start set
 `Store::languages_changed_at` and `Store::points_changed_at` read them, and fail on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
 All of these go through `setting_changes`, which reads both times in one transaction (`the_times_of_the_settings_changes_are_read_together`).
 `SettingChanges::settling` says whether the day after either is still running, and `Store::settling` reads the times and asks it.
-The row `points_kept` is a second copy of the record's points (`settings.md`).
-Every transaction that writes the record writes both rows, through `SettingsRows`.
+The rows `points_kept` and `points_kept_with_the_sound` each are a copy of the record's points (`settings.md`).
+Every transaction that writes the record writes both of them too, through `SettingsRows`.
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).

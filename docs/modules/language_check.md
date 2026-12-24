@@ -28,6 +28,7 @@ They are the files read before DMM read the picture, and the single copies DMM f
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
 Last come the files that were read for their picture and not for their sound, by a build that did not read it (rule 39 of the points design, `files_due_for_their_sound_alone_come_after_those_due_for_their_picture`).
 One read settles all three, so a file due for its picture is never read again for its sound (`one_read_settles_the_picture_and_the_sound`).
+Comparisons wait for the files due for their sound alone only while the points of the sound can make a difference (rule 40 of the points design), and for the others whatever the points are, so the order stays the same for any points.
 
 Within each group a file with fewer busy answers and tries with no answer comes first (below).
 A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
@@ -69,7 +70,7 @@ The counts are kept in memory, and a restart forgets them.
 A file that never answers stays due for good.
 Until it is read no copy of its film or episode is replaced or deleted for its points, so one such copy beside a good one stops the film's upgrades.
 The log line counts the files whose every try has given no answer for a week, those that wait for their next try among them.
-It leaves out those due for their sound alone, which no comparison waits for (`the_run_does_not_count_a_silent_file_due_for_its_sound_alone`).
+It leaves out those due for their sound alone while the points of the sound make no difference, since no comparison waits for them then (`the_run_counts_a_silent_file_due_for_its_sound_alone_only_while_that_counts`).
 The week starts with the first such try, and starts again after a read that found nothing to parse, or after a restart.
 A file whose title TMDB has refused for that long is counted too, since nothing reads it either.
 

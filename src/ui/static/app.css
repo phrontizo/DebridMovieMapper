@@ -1083,7 +1083,7 @@ code {
   margin: 0;
 }
 
-/* The points of the kinds: three narrow columns, so the four tables stay tables on a phone, and as
+/* The points of the kinds: three narrow columns, so the six tables stay tables on a phone, and as
    wide in each of them, so the numbers stand under one another. The first column takes what is left
    and its words wrap. */
 table.points {

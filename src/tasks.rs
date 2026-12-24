@@ -13910,6 +13910,199 @@ mod tests {
         assert_eq!(removed_of(&[never, ("more", 2160, true)]), ["never"]);
     }
 
+    /// A reading of one sound track in English and one in Russian, each with its format and channels,
+    /// and English subtitles.
+    fn heard(
+        english: (crate::points::Sound, u32),
+        russian: Option<(crate::points::Sound, u32)>,
+    ) -> Reading {
+        let mut read = reading(&["eng", "rus"], &["eng"]);
+        let sounds = [Some(english), russian];
+        for (track, sound) in read.tracks.iter_mut().zip(sounds) {
+            (track.format, track.channels) = sound.unzip();
+        }
+        read
+    }
+
+    /// What dedup removes under `prefs` of copies of Skyfall at 1080p BluRay, each with its path and
+    /// its reading.
+    fn dedup_of_sounds(
+        copies: &[(&str, &str, Option<Reading>)],
+        prefs: &crate::config::QualityPrefs,
+    ) -> Vec<String> {
+        let of = copies.iter();
+        let records = recs(of.map(|(h, p, _)| (*h, skyfall_at(p, 1080))).collect());
+        let rows = copies.iter();
+        let rows = rows.filter_map(|(h, p, read)| Some((*h, *p, read.clone()?)));
+        let tables = crate::selection::DecidedTables {
+            judged: Judged::of(&records, &readings(rows.collect()), &Keeps::new(), prefs),
+            ..Default::default()
+        };
+        let listing = listing_of(&records);
+        removed(&plan_dedup(
+            &records,
+            &every_title(&records),
+            &[],
+            &files_of(&listing),
+            prefs,
+            &Default::default(),
+            tables.decided(),
+        ))
+    }
+
+    /// The review focus of the plan for sound and channels, as dedup deletes by it: a copy counts by
+    /// the track in a wanted language, one on "Never" costs a file its place only where no other
+    /// wanted track is allowed, and a copy that 99f926c read costs and loses nothing for its sound
+    /// until it is read for that.
+    #[test]
+    fn dedup_goes_by_the_sound_that_was_read() {
+        use crate::points::Sound::{Aac, Dd, Dts, TrueHd};
+        let with = |set: &dyn Fn(&mut crate::points::Points)| {
+            let mut prefs = crate::languages::fixtures::prefs();
+            set(&mut prefs.points);
+            prefs
+        };
+        let at_0 = with(&|_| {});
+        let truehd = with(&|p| (p.truehd.points, p.seven_one.points) = (30, 30));
+        let no_dts = with(&|p| p.dts.never = true);
+        let dubbed = ("dubbed", "D.mkv", Some(heard((Dd, 2), Some((TrueHd, 8)))));
+        let stereo = ("stereo", "S.mkv", Some(heard((Dd, 2), None)));
+        let good = ("good", "G.mkv", Some(heard((TrueHd, 8), None)));
+        let dts = ("dts", "T.mkv", Some(heard((Dts, 6), None)));
+        let by_99f926c = |(hash, path, read): (&'static str, &'static str, Option<Reading>)| {
+            let read = Reading {
+                sound_read: false,
+                tracks: english().tracks,
+                ..read.unwrap()
+            };
+            (hash, path, Some(read))
+        };
+        let of =
+            |copies: &[(&str, &str, Option<Reading>)], prefs: &_| dedup_of_sounds(copies, prefs);
+        // At 0 the hash decides between two copies alike, read for their sound or not.
+        let first = of(&[stereo.clone(), good.clone()], &at_0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            of(&[stereo.clone(), by_99f926c(good.clone())], &at_0),
+            first
+        );
+
+        assert_eq!(of(&[stereo.clone(), good.clone()], &truehd), ["stereo"]);
+        assert_eq!(of(&[dubbed.clone(), good.clone()], &truehd), ["dubbed"]);
+        let unread = by_99f926c(good.clone());
+        assert!(of(&[stereo.clone(), unread.clone()], &truehd).is_empty());
+        assert!(of(&[by_99f926c(stereo.clone()), good.clone()], &truehd).is_empty());
+        // Its name promises as much, and dedup waits for the file all the same.
+        let promises = ("good", "G.TrueHD.7.1.mkv", unread.2);
+        assert!(of(&[stereo.clone(), promises], &truehd).is_empty());
+        // An AVI is never read, so its name counts at once.
+        let avi = ("avi", "A.TrueHD.7.1.avi", None);
+        let worse_avi = ("worse", "B.DD.5.1.avi", None);
+        assert_eq!(of(&[avi, worse_avi], &truehd), ["worse"]);
+
+        assert_eq!(of(&[dts.clone(), stereo.clone()], &no_dts), ["dts"]);
+        let alone = of(std::slice::from_ref(&dts), &no_dts);
+        assert!(alone.is_empty(), "alone");
+        assert!(of(&[by_99f926c(dts), stereo.clone()], &no_dts).is_empty());
+        // Beside its AAC track the DTS one rules nothing out: the two are alike but for the points.
+        let both = {
+            let mut read = heard((Dts, 6), Some((Aac, 2)));
+            read.tracks[1].language = Some("eng".into());
+            ("both", "B.mkv", Some(read))
+        };
+        let mut aac_first = no_dts.clone();
+        aac_first.points.aac.points = 1;
+        assert_eq!(of(&[both, stereo], &aac_first), ["stereo"]);
+    }
+
+    /// The third global constraint of the plan for sound and channels, at dedup's planner: with
+    /// every new kind at 0 dedup deletes the same copy, whatever is known of the sound of either,
+    /// for every pair of the kinds that existed before.
+    #[test]
+    fn a_sound_at_0_changes_nothing_dedup_deletes() {
+        use crate::points::{Codec, Picture, Resolution, Sound, Source};
+        let prefs = {
+            let mut prefs = crate::languages::fixtures::prefs();
+            prefs.points =
+                crate::points::Points::seeded(true, true, crate::config::MaxResolution::P2160);
+            prefs.points.av1.never = true;
+            prefs.points.hlg.points = -60;
+            prefs
+        };
+        let mut kinds = Vec::new();
+        for resolution in Resolution::ALL {
+            for source in Source::ALL {
+                for codec in Codec::ALL {
+                    for picture in Picture::ALL {
+                        kinds.push((resolution, source, codec, picture));
+                    }
+                }
+            }
+        }
+        // What is known of the sound of the two: nothing, its names, its file, and half of each.
+        let read = |codec, picture, sound: Option<Sound>, sound_read| Reading {
+            video: Some(crate::probe::Video {
+                codec: Some(codec),
+                picture: Some(picture),
+                ..Default::default()
+            }),
+            sound_read,
+            ..sound.map_or_else(english, |sound| heard((sound, 6), None))
+        };
+        type Heard = (&'static str, Option<Sound>, bool);
+        let (none, named): (Heard, Heard) = (("", None, false), ("TrueHD.7.1.", None, false));
+        let (dts, aac): (Heard, Heard) =
+            (("", Some(Sound::Dts), true), ("", Some(Sound::Aac), true));
+        let mut removed_some = 0;
+        for (i, held) in kinds.iter().enumerate() {
+            // Every kind against another ten, each of the four rows among those that differ.
+            for other in kinds.iter().skip(i % 57).step_by(57) {
+                let plan = |sounds: [Heard; 2]| {
+                    let copies = [("aa", held), ("bb", other)].into_iter().zip(sounds);
+                    let (mut records, mut rows) = (Vec::new(), Vec::new());
+                    for ((hash, (resolution, source, codec, picture)), (name, sound, read_it)) in
+                        copies
+                    {
+                        let path = format!("{hash}.{name}mkv");
+                        let mut rec = skyfall_at(&path, resolution.height());
+                        if let crate::torrents::Files::Read(files) = &mut rec.files {
+                            files[0].quality.as_mut().unwrap().source_tier = source.tier();
+                        }
+                        records.push((hash, rec));
+                        rows.push((hash, path, read(*codec, *picture, sound, read_it)));
+                    }
+                    let records = recs(records);
+                    let rows = rows.iter().map(|(h, p, r)| (*h, p.as_str(), r.clone()));
+                    let tables = crate::selection::DecidedTables {
+                        judged: Judged::of(
+                            &records,
+                            &readings(rows.collect()),
+                            &Keeps::new(),
+                            &prefs,
+                        ),
+                        ..Default::default()
+                    };
+                    let listing = listing_of(&records);
+                    removed(&plan_dedup(
+                        &records,
+                        &every_title(&records),
+                        &[],
+                        &files_of(&listing),
+                        &prefs,
+                        &Default::default(),
+                        tables.decided(),
+                    ))
+                };
+                let before = plan([none, none]);
+                removed_some += before.len();
+                for sounds in [[named, none], [dts, aac], [aac, dts], [none, dts]] {
+                    assert_eq!(plan(sounds), before, "{held:?} {other:?} {sounds:?}");
+                }
+            }
+        }
+        assert!(removed_some > 5_000, "{removed_some}");
+    }
+
     /// Ruling U: DMM fetched a 1080p copy whose tracks neither its check nor the reading job could
     /// find. In a container the probe parses it is unchecked, so it costs no checked copy and
     /// costs an unchecked one. An AVI, which nobody can check, costs what it did before.

@@ -62,6 +62,7 @@ So a mixed-quality pack whose file for an episode is a 480p `.avi` never makes a
 The rank (`points.md`) orders by a kind an admin ruled out, then the points, then whether the resolution and the source are known, then checked before `unverified`, so dedup keeps the copy with more points whatever its resolution (`dedup_keeps_the_copy_with_more_points`).
 A copy serves a film or an episode at least as well as another when its rank is the same or better and it is no dub unless the other is one too.
 Neither of the two may still have to be read for its picture (rule 19 of the points design): such a file makes no copy redundant and is made redundant by none (`dedup_waits_for_both_files_to_be_read`).
+The same goes for its sound, while the points of the sound can make a difference (rule 40, `dedup_goes_by_the_sound_that_was_read`).
 A copy with no recorded quality counts as such a file.
 Only the points wait so: a copy with the wrong sound and one turned away are redundant at once, as far as the languages allow (`a_copy_with_the_wrong_sound_does_not_wait`).
 A dub is a file tagged only with audio languages other than the title's, by the selection repoint's audio-language test (`selection::copy_tags_wrong_audio` under `selection::title_audio_prefs`, i.e. `AUDIO_LANGUAGE` resolved from any record of the title that records its languages).

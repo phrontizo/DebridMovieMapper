@@ -1964,28 +1964,40 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         .record_fetch_miss(movie_slot(MARKED_FILM.1), ago(1))
         .await
         .unwrap();
-    use crate::points::{Codec, Picture};
+    use crate::points::{Codec, Picture, Sound};
+    // The last says neither its format nor its channels.
     let read = [
         (
             1,
+            "eng",
             vec!["eng"],
-            vec!["eng"],
+            Some((Sound::DtsHdMa, 8)),
             Codec::Hevc,
             Picture::DolbyVisionOnly,
         ),
-        (2, vec!["rus"], vec!["eng"], Codec::H264, Picture::Sdr),
+        (
+            2,
+            "rus",
+            vec!["eng"],
+            Some((Sound::DdPlus, 6)),
+            Codec::H264,
+            Picture::Sdr,
+        ),
         (
             3,
-            vec!["eng"],
+            "eng",
             vec![],
+            Some((Sound::Lossless, 2)),
             Codec::Hevc,
             Picture::DolbyVisionWithHdr10,
         ),
-        (5, vec!["fre"], vec!["eng"], Codec::Hevc, Picture::Hdr10),
+        (5, "fre", vec!["eng"], None, Codec::Hevc, Picture::Hdr10),
     ];
-    for (e, sound, subtitles, codec, picture) in read {
+    for (e, language, subtitles, sound, codec, picture) in read {
+        let mut tracks = crate::languages::fixtures::mkv(&[language], &subtitles);
+        (tracks[0].format, tracks[0].channels) = sound.unzip();
         let probed = crate::probe::Probed {
-            tracks: crate::languages::fixtures::mkv(&sound, &subtitles),
+            tracks,
             video: crate::probe::Video {
                 codec: Some(codec),
                 picture: Some(picture),
@@ -4011,12 +4023,14 @@ mod tests {
         let pack = s.json["copies"]["pack"].as_str().unwrap();
         let page = page_of(&s, "admin", pack).await;
         for line in [
-            "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby \
-             Vision only.",
-            "1080p, BluRay, H.264, SDR: 1,140 points.",
-            "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.",
-            "1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.",
-            "1080p, BluRay, HEVC, HDR10: 1,155 points.",
+            "1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1 or more: 1,155 points. You \
+             ruled out this kind: Dolby Vision only.",
+            "1080p, BluRay, H.264, SDR, DD+, 5.1: 1,140 points.",
+            "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture, FLAC or PCM, stereo: 1,155 \
+             points.",
+            "1080p, BluRay, H.264, SDR (not stated), sound not stated, channels not stated: 1,140 \
+             points. By its name only.",
+            "1080p, BluRay, HEVC, HDR10, sound not stated, channels not stated: 1,155 points.",
         ] {
             let drawn = format!(r#"<p class="kinds">{line}</p>"#);
             assert_eq!(page.matches(&drawn).count(), 1, "{line}: {page}");

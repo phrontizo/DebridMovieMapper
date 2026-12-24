@@ -260,7 +260,9 @@ fn unread<'a>(
 }
 
 /// What a file is read for, in the order of [`unread`]. One that was tried in vain stands in a later
-/// group than its own.
+/// group than its own. The sound comes last for any points: comparisons wait for the other two
+/// whatever the points are, and for the sound only while its points can make a difference (rules 19
+/// and 40 of the points design).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Languages,
@@ -541,12 +543,14 @@ where
         }
     }
     // A file that never answers keeps the comparisons of its film or episode waiting (ruling 72 of
-    // the points plan), so the log counts them all, those that wait for their next try too. No
-    // comparison waits for a file that is due for its sound alone.
+    // the points plan), so the log counts them all, those that wait for their next try too. For a
+    // file that is due for its sound alone they wait only while the points of the sound can make a
+    // difference (rule 40 of the points design).
+    let sound_matters = prefs.points.sound_matters();
     let silent = || {
         still_to_read(&records, &readings, &leaving, &unreadable)
             .iter()
-            .filter(|file| !file.sound_alone && serving.contains_key(&file.hash))
+            .filter(|file| (sound_matters || !file.sound_alone) && serving.contains_key(&file.hash))
             .filter(|file| tries.silent_for_a_week(&file.hash, file.path, now))
             .count()
     };
@@ -2175,29 +2179,38 @@ mod tests {
         assert_eq!(run().await, (0, String::new()), "the week starts again");
     }
 
-    /// The line counts the files a comparison waits for, and none waits for one that is due for
-    /// its sound alone.
+    /// The line counts the files a comparison waits for, and one waits for a file that is due for
+    /// its sound alone only while the points of the sound can make a difference (rule 40 of the
+    /// points design).
     #[tokio::test]
-    async fn the_run_does_not_count_a_silent_file_due_for_its_sound_alone() {
-        let reader = Arc::new(Reader::default());
-        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
-        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
-        let before = Reading {
-            sound_read: false,
-            ..reading(&["eng"], &["eng"])
-        };
-        let row = serde_json::to_vec(&before).unwrap();
-        let key = format!("h001|{}", path_of(1));
-        app.store.put_raw_row("file_languages", &key, &row);
-        let tries = Tries::default();
-        let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
-        assert_eq!(run().await, (0, String::new()));
-        for tried in tries.all().values_mut() {
-            tried.at -= 8 * DAY;
-            tried.since = tried.since.map(|since| since - 8 * DAY);
+    async fn the_run_counts_a_silent_file_due_for_its_sound_alone_only_while_that_counts() {
+        for counts in [false, true] {
+            let reader = Arc::new(Reader::default());
+            reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+            let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+            let mut config = (*app.config.get()).clone();
+            config.acquisition.prefs.points.dts.never = counts;
+            app.config.set(config);
+            let before = Reading {
+                sound_read: false,
+                ..reading(&["eng"], &["eng"])
+            };
+            let row = serde_json::to_vec(&before).unwrap();
+            let key = format!("h001|{}", path_of(1));
+            app.store.put_raw_row("file_languages", &key, &row);
+            let tries = Tries::default();
+            let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
+            assert_eq!(run().await, (0, String::new()));
+            for tried in tries.all().values_mut() {
+                tried.at -= 8 * DAY;
+                tried.since = tried.since.map(|since| since - 8 * DAY);
+            }
+            let (read, said) = run().await;
+            let line = "languages: 1 file(s) gave no answer for a week";
+            assert_eq!((read, said.contains(line)), (0, counts), "{said}");
+            assert_eq!(said.is_empty(), !counts, "{said}");
+            assert_eq!(reader.read().len(), 2);
         }
-        assert_eq!(run().await, (0, String::new()));
-        assert_eq!(reader.read().len(), 2);
     }
 
     #[tokio::test]

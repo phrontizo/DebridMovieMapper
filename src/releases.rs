@@ -7,7 +7,7 @@ use crate::corrections::Away;
 use crate::error::AppError;
 use crate::languages::{KindsFrom, Readings};
 use crate::numbering::Numbering;
-use crate::points::AKind;
+use crate::points::{AKind, Parts};
 use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo};
 use crate::scraper::Scraper;
 use crate::store::AcquireRequest;
@@ -24,11 +24,11 @@ pub(crate) struct Line {
     pub part_of: Option<u32>,
     /// The hard filter that dropped it (`release::hard_filter`), `None` for one that is ranked.
     pub filter: Option<HardFilter>,
-    /// The points of its four kinds (`Points::parts`), whether it was dropped or not.
-    pub parts: [(Option<AKind>, i64); 4],
+    /// The points of its six kinds (`Points::parts`), whether it was dropped or not.
+    pub parts: Parts,
     /// The first of its kinds that is "Never" (`Points::ruled_out`), whatever dropped it.
     pub ruled_out: Option<AKind>,
-    /// Whether its codec and picture come from its file, which DMM may have read before
+    /// Which of its kinds come from its file, which DMM may have read before
     /// (`languages::as_read`).
     pub kinds_from: KindsFrom,
     /// Whether its name gives only sound in other languages than the title's
@@ -337,7 +337,8 @@ fn line(
     readings: &Readings,
 ) -> Line {
     let mut info = release::parse(c);
-    let kinds_from = crate::languages::as_read(&mut info, readings);
+    let wanted = crate::languages::Wanted::resolved(prefs);
+    let kinds_from = crate::languages::as_read(&mut info, readings, &wanted);
     let kinds = info.kinds();
     Line {
         holds: release::holds_of(c, searched, numbering),

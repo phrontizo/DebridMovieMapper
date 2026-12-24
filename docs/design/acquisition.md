@@ -3,7 +3,7 @@
 ## Which copy is better
 
 Points say which of two releases or two copies is better, everywhere DMM chooses: what it fetches, serves, replaces and removes (`docs/superpowers/specs/2026-12-21-points-design.md`, `docs/modules/points.md`).
-A copy's points are the sum of those of its resolution, source, codec and picture.
+A copy's points are the sum of those of its resolution, source, codec, picture, sound and channels.
 With the starting points a higher resolution always wins, then a better source, and HEVC decides only between copies that are otherwise alike.
 No resolution stands above another by itself, so an admin who gives 1080p more points than 2160p gets 1080p copies.
 
@@ -11,6 +11,7 @@ No resolution stands above another by itself, so an admin who gives 1080p more p
 - One copy replaces another when it has the step (20) more points. It needs only as many when the other's tracks were not checked or its resolution or source is not known.
 - A search result is judged by its name until DMM has read its file, and by the file from then on. A release whose file is worth less than its name said is dropped after its check and not blacklisted.
 - A copy whose file was not read for its picture yet costs no other copy, takes no slot, and is not replaced or removed for its points.
+  Nor does one that was not read for its sound, while two kinds of sound or channels have different points or one is on "Never".
 - For a day after the points change nothing moves and nothing is deleted.
 
 The languages of a file, a file an admin keeps, a pick and a release turned away all come before the points.
@@ -202,7 +203,7 @@ A copy whose files name only episodes TMDB does not list, such as a single of Ne
 Each scan tick removes the torrents that only duplicate others (`tasks::dedup_owned`; `docs/modules/tasks.md` has the detail).
 The rule numbers below are those of the torrent-holds-files design.
 A torrent is removed only whole (rule 22), and only when it holds a duplicate and none of its copies is needed (rule 30).
-Copies are compared per film and per episode by their points, which is served and whether a copy is a dub (rule 28), once both files were read for their picture, each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
+Copies are compared per film and per episode by their points, which is served and whether a copy is a dub (rule 28), once both files were read for what the points weigh, each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
 A copy is needed when its title is kept and no copy in another torrent that stays serves that film or episode at least as well (rule 29, `tasks::needed_torrents`).
 A torrent that holds a kept show only through files beside it, with no episode read, supplies the show at unknown coverage (rule 42), so it is needed while the show is kept.
 So a single-film copy goes when a set serves its film at least as well, and the set goes once no kept title needs any of its copies.
@@ -251,7 +252,7 @@ A file in no slot that fails costs the pack nothing.
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack.
 One whose tracks cannot be parsed deletes it, and the pack is not staged for that season again until a restart.
 A read with no answer puts that pack off, and the rest of the visit goes on.
-Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept, or one of whose files still has to be read for its picture.
+Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept, or one of whose files still has to be read for its picture or for a sound that counts.
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
 One pass adopts at most 20 releases, whatever for, a pack or a gathered season counting as one, and stages at most 60, whether it adopts them or not.
 At most 20 of the 60 are releases that failed for the title within the last 30 days, so titles whose releases always fail do not hold back the others.

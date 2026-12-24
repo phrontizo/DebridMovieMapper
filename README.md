@@ -553,7 +553,7 @@ When DMM cannot tell which file in the library they watched, it says so and leav
 An admin can see every release the search finds for a title and choose the one DMM fetches.
 At the end of a title's page, "Show the releases" searches once and lists them best first; on a show's page, choose the season and episode first.
 Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its points.
-"How it scored" shows what its resolution, source, codec and picture earned, whether they come from the file itself because DMM read that release before, and why a release comes last when its points are not the reason: its name gives only other languages, or its file is under 50 MB.
+"How it scored" shows what its resolution, source, codec, picture, sound and channels earned, whether they come from the file itself because DMM read that release before, and why a release comes last when its points are not the reason: its name gives only other languages, or its file is under 50 MB.
 Marks say which release the library holds, which one DMM would choose, which one an admin picked, which ones failed a check or were turned away, and which ones a correction moved to another title.
 A release DMM would never fetch, such as a camera recording or one of a kind marked "Never", a resolution included, is greyed at the end of the list with the reason; one of a kind marked "Never" still shows its points.
 When the search numbers a show's episodes differently from TMDB, the list says which number the search knows the episode by.
@@ -725,7 +725,7 @@ Acquisition is triggered by the users' lists. The reconcile job (every `WATCHLIS
 
 ### How DMM compares releases and copies
 
-DMM gives points to the resolution, the source, the codec and the picture of a release or a copy, and the sum says which of two is better. It fetches, serves, replaces and removes copies by it.
+DMM gives points to the resolution, the source, the codec, the picture, the sound and the channels of a release or a copy, and the sum says which of two is better. It fetches, serves, replaces and removes copies by it.
 An admin sets the points on the Settings page, under "Points". A new database starts with these:
 
 | Kind | Points |
@@ -736,6 +736,8 @@ An admin sets the points on the Settings page, under "Points". A new database st
 | Every other codec | 0 |
 | SDR | 0 |
 | HDR10, HDR10+, HLG, Dolby Vision | 0, or 4 with `PREFER_HDR=true` |
+| TrueHD Atmos, DD+ Atmos, DTS:X, TrueHD, DTS-HD MA, FLAC or PCM, DD+, DTS, DD, AAC, another sound format | 0 |
+| 7.1 or more, 5.1, stereo, mono | 0 |
 
 With these a higher resolution always wins, then a better source, and HEVC and HDR decide between copies that are otherwise alike.
 
@@ -743,10 +745,13 @@ With these a higher resolution always wins, then a better source, and HEVC and H
 - "Never" beside a kind keeps DMM from fetching it. A copy you already have of such a kind is replaced by any allowed release, whatever its points, and stays until there is one. That goes for a release you picked yourself with "Pick anyway" too. A title with no other release stays without a copy until one appears.
 - 2160p and 1440p start on "Never" in a new database, or every resolution above `MAX_RESOLUTION` where you set that. There is no other highest resolution. To have DMM fetch 2160p, take it off "Never".
 - When you upgrade from a version that had a highest resolution as a setting, the first start puts every resolution above it on "Never". DMM fetches what it fetched before, and a day later it starts to replace the copies you have above it, and deletes one that has an allowed copy beside it. To keep them, take their resolution off "Never" within that day; DMM then fetches it as well.
-- What a name leaves out counts as the lowest of its row, except that a picture it doesn't mention counts as SDR. A name without a resolution or a source gets the fewest points of the codec and the picture row.
-- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec and the picture come from the file. A file that doesn't state one of them keeps what its name says for it. The copy's page shows an admin what each file counts as and its points, and says which of the two only its name gave.
-- An MKV or MP4 file DMM still has to read is not replaced or removed for its points, and no other copy is for it. DMM reads a few files at a time, so after an upgrade from a version without points most copies wait until it has been through the library. The first start after such an upgrade counts as a change of the points, so for its first day no copy is replaced or removed as a duplicate.
+- What a name leaves out counts as the lowest of its row, except that a picture it doesn't mention counts as SDR. A name without a resolution or a source gets the fewest points of every other row.
+- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec, the picture, the sound and the channels come from the file. A file that doesn't state one of them keeps what its name says for it. The copy's page shows an admin what each file counts as and its points, and says which of them only its name gave.
+- One sound track counts for a file: of those in a language you want (`AUDIO_LANGUAGE`), the one with the most points for its format and its channels together. A Russian TrueHD track says nothing for a film you want in English. A file is ruled out for its sound only when each of the wanted tracks is of a kind on "Never".
+- Files seldom say Atmos, DTS:X or DTS-HD MA, so DMM takes those from the name, for a track whose basic format fits.
+- An MKV or MP4 file DMM still has to read is not replaced or removed for its points, and no other copy is for it. That goes for a file read by a version that didn't read the sound, too, once you give two kinds of sound or channels different points or put one on "Never". DMM reads a few files at a time, so after an upgrade from a version without points most copies wait until it has been through the library. The first start after such an upgrade counts as a change of the points, so for its first day no copy is replaced or removed as a duplicate.
 - Before you go back to a version without points, turn off "Remove duplicates" and set the upgrade interval to 0, both on the Settings page. That version compares copies by its own rules and starts deleting by them as soon as nothing is being played, and coming forward again brings none of those copies back. Its setting `ALLOW_RESOLUTION_DOWNGRADE` is then off, whatever it was before you came to this version.
+- A version that has points but none for the sound and the channels ignores those you set, and compares copies by the other four. This version takes them back when you return to it, and that counts as a change of the points.
 - The languages of a file, a file you keep, a release you picked and one you turned away all count before the points.
 
 The languages are settings of their own.

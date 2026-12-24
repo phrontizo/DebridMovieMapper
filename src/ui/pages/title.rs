@@ -7210,6 +7210,14 @@ mod tests {
                 .collect()
         }
 
+        /// The rows of a "How it scored" whose name gives no sound: `parts`, its first four and the
+        /// sum, with what stands for the sound and the channels before the sum.
+        fn with_no_sound(parts: [&str; 5]) -> Vec<&str> {
+            let [resolution, source, codec, picture, sum] = parts;
+            let (sound, channels) = ("Sound not stated +0", "Channels not stated +0");
+            vec![resolution, source, codec, picture, sound, channels, sum]
+        }
+
         /// The words of each mark of a line.
         fn marks_of(line: &str) -> Vec<String> {
             line.split(r#"<span class="mark">"#)
@@ -7449,13 +7457,13 @@ mod tests {
             assert!(best.contains("Ready now · Points 1,159"), "{best}");
             assert_eq!(
                 parts_of(lines[0]),
-                vec![
+                with_no_sound([
                     "1080p +1,080",
                     "BluRay +60",
                     "HEVC +15",
                     "HDR10 +4",
                     "Points 1,159",
-                ]
+                ])
             );
             // A screen reader tells the summaries apart by the release each is about.
             for (i, line) in lines[..3].iter().enumerate() {
@@ -7918,12 +7926,99 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {name} in {body}"))
         }
 
-        /// Rule 31 of the points design: "How it scored" lists the four kinds with their points and
+        /// Rules 31, 37 and 42 of the points design: "How it scored" has a row for the sound and one
+        /// for the channels, the line above names both, and a release DMM read before says what of
+        /// the sound its name alone gives. A kind on "Never" is marked as in any row.
+        #[tokio::test]
+        async fn the_sound_and_the_channels_score_and_are_named() {
+            use crate::points::Sound;
+            const NAMED: &str = "Alpha.2010.1080p.WEB-DL.DDP5.1.Atmos.H.264";
+            const DTS: &str = "Alpha.2010.1080p.BluRay.DTS.x264";
+            const READ: &str = "Alpha.2010.720p.WEB-DL.DDP.Atmos.x264";
+            const STATED: &str = "Alpha.2010.720p.BluRay.DTS-HD.MA.7.1.x264";
+            const BEFORE: &str = "Alpha.2010.720p.HDTV.AAC2.0.x264";
+            let results = [NAMED, DTS, READ, STATED, BEFORE].into_iter().zip(91..);
+            let results = results
+                .map(|(name, n)| result(n, name, "👤 5 💾 2 GB\nRD+"))
+                .collect();
+            let (r, token, _) = film_list(results, |points| {
+                points.dd_plus_atmos.points = 12;
+                points.five_one.points = 5;
+                points.mono.points = -3;
+                points.dts.never = true;
+            })
+            .await;
+            let read = [
+                (93, READ, Some(Sound::DdPlus), Some(2)),
+                (94, STATED, Some(Sound::Dts), Some(8)),
+                (95, BEFORE, None, None),
+            ];
+            for (n, name, format, channels) in read {
+                let mut tracks = crate::languages::fixtures::mkv(&["eng"], &["eng"]);
+                (tracks[0].format, tracks[0].channels) = (format, channels);
+                let video = crate::probe::Video {
+                    codec: Some(crate::points::Codec::H264),
+                    ..Default::default()
+                };
+                let probed = crate::probe::Probed { tracks, video };
+                let path = format!("{name}/{name}.mkv");
+                let stored = r.store.put_reading(hash(n), path, 1, probed, 1);
+                stored.await.unwrap();
+            }
+            let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
+            for (name, facts, sound, channels, from) in [
+                (
+                    NAMED,
+                    "1080p · WEB · H.264 · DD+ Atmos · 5.1 · 2 GB",
+                    "DD+ Atmos +12",
+                    "5.1 +5",
+                    None,
+                ),
+                (
+                    DTS,
+                    "1080p · BluRay · H.264 · DTS · 2 GB",
+                    "DTS (never) +0",
+                    "Channels not stated −3",
+                    None,
+                ),
+                (
+                    READ,
+                    "720p · WEB · H.264 · DD+ Atmos · Stereo · 2 GB",
+                    "DD+ Atmos +12",
+                    "Stereo +0",
+                    Some("From the file itself, but the Atmos of its sound from its name only."),
+                ),
+                (
+                    STATED,
+                    "720p · BluRay · H.264 · DTS-HD MA · 7.1 or more · 2 GB",
+                    "DTS-HD MA +0",
+                    "7.1 or more +0",
+                    Some("From the file itself, but the HD MA of DTS-HD MA from its name only."),
+                ),
+                (
+                    BEFORE,
+                    "720p · HDTV · H.264 · AAC · Stereo · 2 GB",
+                    "AAC +0",
+                    "Stereo +0",
+                    Some("From the file itself, but its sound and channels from its name only."),
+                ),
+            ] {
+                let line = line_of(&body, name);
+                assert_eq!(facts_of(line), facts, "{name}");
+                assert_eq!(parts_of(line)[4..6], [sound, channels], "{name}");
+                let notes: Vec<&str> = from.into_iter().chain(["Ready now"]).collect();
+                assert_eq!(notes_of(line), notes, "{name}");
+            }
+            assert_eq!(marks_of(line_of(&body, DTS)), ["Never fetched: DTS"]);
+            reads_as_a_page_should(&body);
+        }
+
+        /// Rule 31 of the points design: "How it scored" lists the kinds with their points and
         /// the total, then what DMM asks before the points: whether the release is ready, and why
         /// it comes after every other as ready, when its name gives only other languages or its
         /// file is too small to be one (ruling 33 of the points plan).
         #[tokio::test]
-        async fn the_parts_are_the_four_kinds_and_their_total() {
+        async fn the_parts_are_the_kinds_and_their_total() {
             const ANOTHER_LANGUAGE: &str =
                 "Audio in another language: it comes after every other release that is as ready.";
             const TOO_SMALL: &str =
@@ -7995,7 +8090,7 @@ mod tests {
                 ),
             ] {
                 let line = line_of(&body, name);
-                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(parts_of(line), with_no_sound(parts), "{name}");
                 assert_eq!(notes_of(line), notes, "{name}");
             }
             // The line above the points names the codec and the picture as the rows do, and leaves
@@ -8056,7 +8151,7 @@ mod tests {
                         "Picture not stated −7",
                         "Points 1,083",
                     ],
-                    vec!["Its source is not known, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its source is not known, so its codec, picture, sound and channels each get the fewest points any of their kinds has."],
                 ),
                 (
                     "Alpha.2010.576p.DVDRip.x264",
@@ -8067,7 +8162,7 @@ mod tests {
                         "Picture not stated −7",
                         "Points 579",
                     ],
-                    vec!["Its source is not known, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its source is not known, so its codec, picture, sound and channels each get the fewest points any of their kinds has."],
                 ),
                 (
                     "Alpha.2010.BluRay.x265",
@@ -8078,7 +8173,7 @@ mod tests {
                         "Picture not stated −7",
                         "Points 533",
                     ],
-                    vec!["Its resolution is not known, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its resolution is not known, so its codec, picture, sound and channels each get the fewest points any of their kinds has."],
                 ),
                 (
                     "Alpha.2010",
@@ -8089,11 +8184,11 @@ mod tests {
                         "Picture not stated −7",
                         "Points 483",
                     ],
-                    vec!["Its resolution and source are not known, so its codec and picture get the fewest points any codec or picture has."],
+                    vec!["Its resolution and source are not known, so its codec, picture, sound and channels each get the fewest points any of their kinds has."],
                 ),
             ] {
                 let line = line_of(&body, name);
-                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(parts_of(line), with_no_sound(parts), "{name}");
                 assert_eq!(notes_of(line), notes, "{name}");
             }
         }
@@ -8263,7 +8358,7 @@ mod tests {
                 ),
             ] {
                 let line = line_of(&body, name);
-                assert_eq!(parts_of(line), parts, "{name}");
+                assert_eq!(parts_of(line), with_no_sound(parts), "{name}");
                 assert_eq!(notes_of(line), notes, "{name}");
                 assert_eq!(facts_of(line), facts, "{name}");
             }

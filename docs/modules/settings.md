@@ -35,6 +35,12 @@ A switch in the record that differs from what the kept points stand for was turn
 The highest resolution goes the same way: one raised or lowered there takes "Never" off the resolutions between or puts it on them, the resolution it names is allowed (ruling 171), and a "Never" on a lower one stays (`Points::turn_limit`, `a_limit_turned_in_the_build_before_is_applied_to_the_kept_points`).
 An older build that saved nothing leaves no mark, so coming forward again notes no change and gives no day of hold.
 
+99f926c knows the points, but not those of the sound and the channels, and it writes both the record and `points_kept` without the two rows.
+Every save of this build therefore writes the points a third time, in the row `SOUND_POINTS_KEPT_KEY` (`"points_kept_with_the_sound"`), which 99f926c leaves alone.
+A start that finds points which name no kind of the two rows takes the two from there (rule 43, `take_the_kept_sound`, `going_back_to_99f926c_and_forward_keeps_the_points_of_the_sound`).
+Where that changes a number or a "Never", it is saved and noted as a change of the points.
+Where it changes nothing, as at the first start of this build, nothing is saved and no day of hold starts (rule 41, `the_first_start_with_the_sound_changes_nothing`).
+
 A record can also hold points and a highest resolution that is not the one they stand for: a build that knew the points and still had the limit wrote it.
 The start brings the points into line with the stored limit then, writes both rows, and notes the change like any other of the points (`points_that_do_not_stand_for_the_stored_limit_follow_it`).
 From the next start on the two agree, so nothing changes again.

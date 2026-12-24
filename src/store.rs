@@ -1004,8 +1004,9 @@ impl SettingChanges {
     }
 }
 
-/// The two `ui_settings` rows a save of the settings record writes: the record, and its points
-/// beside it. Every transaction that writes the record writes it through [`SettingsRows::put`].
+/// What a save of the settings record writes in `ui_settings`: the record, and its points beside it
+/// under two keys, of which a build without the points of the sound writes the first alone. Every
+/// transaction that writes the record writes it through [`SettingsRows::put`].
 struct SettingsRows {
     record: Vec<u8>,
     points: Vec<u8>,
@@ -1019,12 +1020,15 @@ impl SettingsRows {
         })
     }
 
-    /// Write both rows. Returns whether there was a record before.
+    /// Write the rows. Returns whether there was a record before.
     fn put(
         &self,
         ui: &mut redb::Table<&'static str, &'static [u8]>,
     ) -> Result<bool, redb::StorageError> {
-        ui.insert(crate::settings::POINTS_KEPT_KEY, self.points.as_slice())?;
+        use crate::settings::{POINTS_KEPT_KEY, SOUND_POINTS_KEPT_KEY};
+        for key in [POINTS_KEPT_KEY, SOUND_POINTS_KEPT_KEY] {
+            ui.insert(key, self.points.as_slice())?;
+        }
         let before = ui.insert(crate::settings::SETTINGS_KEY, self.record.as_slice())?;
         Ok(before.is_some())
     }
