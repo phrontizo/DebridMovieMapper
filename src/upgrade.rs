@@ -162,6 +162,8 @@ struct UpgradePass<'a> {
     /// release found for it was asked for, so its releases keep their turn ([`Turns`], ruling 146 of
     /// the points plan). What ends the visit of a film so defers the film.
     cut_short: std::sync::atomic::AtomicBool,
+    /// A search of the show being visited was answered ([`Turns::were_cut_short`]).
+    answered: std::sync::atomic::AtomicBool,
     /// The cached file lists were read once in this pass, so [`may_stage`] does not read them again.
     infos_readable: std::sync::atomic::AtomicBool,
     /// The show being visited, with the translations in force its searches and readings go by
@@ -200,6 +202,7 @@ impl<'a> UpgradePass<'a> {
             counts_unanswered: false,
             faulted: std::sync::Mutex::new(std::collections::HashSet::new()),
             cut_short: std::sync::atomic::AtomicBool::new(false),
+            answered: std::sync::atomic::AtomicBool::new(false),
             infos_readable: std::sync::atomic::AtomicBool::new(false),
             show_numberings: std::sync::Mutex::new(None),
             show_readings: std::sync::Mutex::new(None),
@@ -343,6 +346,12 @@ impl<'a> UpgradePass<'a> {
     fn cuts_short(&self) {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         self.cut_short.store(true, relaxed);
+    }
+
+    /// Note that a search of the show being visited was answered.
+    fn was_answered(&self) {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        self.answered.store(true, relaxed);
     }
 
     /// Whether a release of the show `show` that failed before has a place in this pass and was not
@@ -889,7 +898,7 @@ where
     // The titles visited to the end: a release of one of them that has a place and was not asked
     // for gives it up.
     let mut looked_at = std::collections::HashSet::new();
-    // Those visited but for a search that failed or an episode given up.
+    // Those visited but for a search that failed or an episode given up, with one search answered.
     let mut cut_short = std::collections::HashSet::new();
     info!(
         "upgrade: visiting {} of {} title(s); {} of the {} holding a copy with the wrong sound ({}), of a ruled-out kind ({}), or of unknown or unchecked quality, go first",
@@ -927,6 +936,7 @@ where
         app.faults().clear();
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         app.cut_short.store(false, relaxed);
+        app.answered.store(false, relaxed);
         // Skip a title a player is reading, BEFORE stamping the cursor (and before scraping): its
         // swap would only defer, and stamping `upgrade_checked` for it would push it to the back of
         // the queue. The pass carries on with the next title. Only this title's copies count, so a
@@ -960,12 +970,12 @@ where
             },
         };
         if matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
-            let visits = if app.cut_short.load(relaxed) {
-                &mut cut_short
-            } else {
-                &mut looked_at
-            };
-            visits.insert((media_type == MediaType::Movie, tmdb_id));
+            let title = (media_type == MediaType::Movie, tmdb_id);
+            if !app.cut_short.load(relaxed) {
+                looked_at.insert(title);
+            } else if app.answered.load(relaxed) {
+                cut_short.insert(title);
+            }
         }
         match outcome {
             // Evaluated to completion (success or a genuine no-upgrade): advance the cursor.
@@ -3391,12 +3401,13 @@ impl LibraryNow {
             } else if rec.is_some_and(|rec| crate::keeping::protected(rec, corrections.of(&lc))) {
                 Some("added directly with a file DMM could not place, a set DMM could not split, or holding only files of a show TMDB has no episode for")
             } else if rec.is_some_and(|rec| {
-                rec.origin == Origin::AddedDirectly
-                    && !rec.files_read()
-                    && features.get(&lc) != Some(&1)
+                let listed = serving.get(&lc);
+                let unread = !rec.files_read()
+                    || listed.is_some_and(|info| crate::tasks::lists_an_unknown_file(rec, info));
+                rec.origin == Origin::AddedDirectly && unread && features.get(&lc) != Some(&1)
             }) {
                 Some(
-                    "added directly, its files unread, and no file list of it showing a single film",
+                    "added directly, a file of it unread, and no file list of it showing a single film",
                 )
             } else {
                 None
@@ -6200,7 +6211,8 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
     /// or an episode given up. One of those that had a place and did not ask for it keeps it once,
     /// and the second time it leaves the queue. Its release may no longer be offered at all, and a
     /// show is searched whole while it has a place, so it would be so on every pass on which one of
-    /// its searches failed.
+    /// its searches failed. A visit none of whose searches was answered is no such visit: it costs
+    /// few searches, and says nothing of what is offered.
     fn were_cut_short(&mut self, cut_short: impl Fn(&K) -> bool) {
         let unasked: Vec<K> = (self.reserved.iter())
             .filter(|key| cut_short(key))
@@ -7199,7 +7211,9 @@ impl SingleSearch<'_> {
             .find(self.imdb_id, MediaKind::Series, Some(season), Some(episode))
             .await;
         let answered = found.is_ok();
-        if !answered {
+        if answered {
+            app.was_answered();
+        } else {
             app.cuts_short();
         }
         let mut raws = found.unwrap_or_default();
@@ -8041,6 +8055,7 @@ async fn replace_pack(
                 app.cuts_short();
                 return PackReplaced::Searched;
             };
+            app.was_answered();
             if app.numbers_moved(tmdb_id, imdb_id) {
                 debug!("upgrade: tmdb {tmdb_id} s{season}: {NUMBERS_MOVED}; deferring");
                 return PackReplaced::Deferred;
@@ -8702,6 +8717,7 @@ async fn upgrade_show_episodes_and_packs(
                 continue;
             }
         };
+        app.was_answered();
         if app.numbers_moved(tmdb_id, &imdb_id) {
             debug!("upgrade: tmdb {tmdb_id} s{season}e{episode}: {NUMBERS_MOVED}; deferring");
             return ShowEpisodePass {
@@ -9802,6 +9818,7 @@ async fn consolidate_show_seasons(
                 )));
             }
         };
+        app.was_answered();
         if app.numbers_moved(tmdb_id, &imdb_id) {
             return Err(UpgradeSkip::Deferred(format!("s{season}: {NUMBERS_MOVED}")));
         }
@@ -20720,6 +20737,27 @@ mod tests {
         assert!(waiting_for_their_turn(&shelf).is_empty());
     }
 
+    /// Passes on which no search is answered cost a release no turn: a later episode of a pack is
+    /// not searched for once its show has no place, so the release would never be asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_keeps_its_turn_while_the_search_is_down() {
+        for passes_down in 1..=3 {
+            let held = [1, 2, 3, 4, 5].map(|n| ((1, n), q720_web(), english()));
+            let new = offer(episode_wanted(E3), "hnew", "1080p.WEB-DL", english());
+            let shelf = Shelf::with_slots(vec![Shelf::episodes(&held)], vec![new]).await;
+            wait_for_their_turn(&shelf, ["hnew".to_string()]);
+            shelf.offers.down.store(true, Ordering::SeqCst);
+            for _ in 1..=passes_down {
+                shelf.pass().await;
+                days_pass_in_memory(&shelf.app, 1);
+            }
+            shelf.offers.down.store(false, Ordering::SeqCst);
+            shelf.pass().await;
+            let serves = shelf.serves(slot_of(E3)).await;
+            assert_eq!(serves, "hnew", "{passes_down} passes down");
+        }
+    }
+
     /// The log line about copies with nothing to replace them leaves out those a release may replace
     /// once it has its turn: one for a film, for an episode held alone or in a pack, a pack in place
     /// of a pack, and a pack a season is gathered into.
@@ -25643,6 +25681,42 @@ mod tests {
         store.put_raw_row("torrent_infos", "t-hset", b"not a file list");
         let pruned = a_swap_prunes_the_unread(&store, "hset").await;
         assert!(!pruned, "nothing is deleted");
+    }
+
+    /// A torrent added directly whose files are read, but which lists a second film its record does
+    /// not know, stays after its film's swap as one with unread files does. Once the scan has placed
+    /// that file, on a film nobody keeps, a swap prunes the torrent.
+    #[tokio::test]
+    async fn a_hand_added_torrent_that_lists_an_unknown_film_stays_until_the_scan_placed_it() {
+        let store = mem_store().await;
+        let listed = ["Set/M.2020.mkv", "Set/N.2021.mkv"];
+        let files = (0..).zip(listed).map(|(id, path)| feature_file(id, path));
+        cache_files(&store, "hset", files.collect()).await;
+        place_the_web_copy(&store).await;
+        let entry = SelectionEntry {
+            hash: "hweb".into(),
+            file_path: "M.2020.1080p.WEB-DL.mkv".into(),
+        };
+        let slot = movie_slot(SET_FILM);
+        store.put_selection(slot, entry).await.unwrap();
+        let (scraper, provider) = (MockScraper::default(), MockProvider::default());
+        let app = app_with(Arc::new(scraper), Arc::new(provider), store.clone());
+        let asked = || Asked::AtTheSwap {
+            staged: "hweb",
+            adopted: &[],
+        };
+        let [m, n] = [(SET_FILM, "M"), (OTHER_FILM, "N")].map(|(id, name)| held_film(id, name));
+        let both = set_files(q720_web(), q1080_remux());
+        let known = both[..1].to_vec();
+        let there = ["hset", "hweb"];
+        for (titles, files, goes) in [(vec![m.clone()], known, false), (vec![m, n], both, true)] {
+            let record = crate::torrents::fixtures::added_directly(titles, files);
+            store.put_placed("hset".into(), record).await.unwrap();
+            let left = vec![(MediaType::Movie, OTHER_FILM)];
+            store.set_leaving_if_unlisted(left, 1).await.unwrap();
+            let pruned = pruned_of(&app, &FILM, &["hset"], &there, asked()).await;
+            assert_eq!(!pruned.is_empty(), goes);
+        }
     }
 
     /// Ruling 26's carve-out with no cached file list at all: a torrent added directly whose files
@@ -34768,12 +34842,17 @@ mod tests {
                 ..ep_record(episodes[0].0, episodes[0].1, quality)
             })
         };
-        // A cached file list of `count` episode videos, each longer than a feature.
-        let episode_videos = |count: u32| -> Vec<TorrentFile> {
+        // A cached file list of `count` episode videos, each longer than a feature: the files of
+        // `pack` once they are read.
+        let episode_videos = |pack: &TorrentRecord, count: u32| -> Vec<TorrentFile> {
+            let read = pack.read_files();
             (1..=count)
                 .map(|e| TorrentFile {
                     id: e - 1,
-                    path: format!("Pack/S.S01E{e:02}.1080p.mkv"),
+                    path: read.get(e as usize - 1).map_or_else(
+                        || format!("Pack/S.S01E{e:02}.1080p.mkv"),
+                        |file| file.path.clone(),
+                    ),
                     bytes: 1_500_000_000,
                     selected: 1,
                 })
@@ -34789,7 +34868,7 @@ mod tests {
                 unread((1..=4).map(|e| (1, e)).collect(), q_sd_web_unverified())
             };
             f.store.put_placed(PACK.into(), pack.clone()).await.unwrap();
-            cache_files(&f.store, PACK, episode_videos(4)).await;
+            cache_files(&f.store, PACK, episode_videos(&pack, 4)).await;
             upgrade_show_episodes_and_packs(
                 &UpgradePass::new(&f.app),
                 SHOW_TMDB,
@@ -34842,7 +34921,7 @@ mod tests {
                 .put_placed(h.pack_hash.clone(), over.clone())
                 .await
                 .unwrap();
-            cache_files(&h.app.store, &h.pack_hash, episode_videos(2)).await;
+            cache_files(&h.app.store, &h.pack_hash, episode_videos(&over, 2)).await;
             upgrade_show_episodes_and_packs(
                 &UpgradePass::new(&h.app),
                 h.tmdb,
