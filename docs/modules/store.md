@@ -225,8 +225,8 @@ A mark ends with its slot, or when the slot is given another release, in the tra
 - `forget_torrent` and `mark_removed_and_forget` remove the mark of each slot they remove, and every other mark of the release they forget, whatever its slot holds (`a_mark_goes_with_the_slot_of_another_release`, `forgetting_a_release_drops_every_mark_that_names_it`).
   While a move waits for the release and its record was not `Verified`, its marks stay, since the add was taken back and is made again.
 - `apply_correction` removes the mark of each slot it clears, and so does the test-only `remove_selection`.
-- `begin_account_move` removes the mark of a release the library holds whose slot names another one (`a_move_drops_the_marks_whose_slot_names_another_release`).
-  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_for_its_release_until_another_copy_takes_the_slot`, rulings 153 and 159 of the points plan).
+- `begin_account_move` keeps the marks of the releases the library holds.
+  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too, and goes otherwise (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_for_its_release_until_another_copy_takes_the_slot`, rulings 153 and 159 of the points plan).
 - `put_move_state` stores how far a move has got and removes every mark of the releases it gave up (`the_pick_of_a_release_the_move_gives_up_ends`).
 
 A write of the mark's own hash keeps it, and one that does not decode goes with the next write or removal of its slot.

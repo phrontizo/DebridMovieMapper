@@ -68,9 +68,9 @@ When the debrid service fails to delete the picked copy, the release found ranks
 On the film path the picked copy alone sets the bar, and the swap replaces the pick and every copy that is no upgrade on it.
 A better copy, such as one in a set that rule 40 keeps for another film, does not set the bar and is not replaced.
 It stays beside the new copy, though, and once the swap has ended the pick, dedup would remove the new copy if the better one ranks at least as high.
-So `kept_after_swap` counts every copy above the pick as staying, and a release that would lose to one of them is not staged: the pick keeps its slot (ruling 13 of the releases plan, `the_pick_is_judged_against_its_own_score`).
+So a release that would lose to a copy above the pick is not staged ("Nothing is staged that dedup would remove again", below), and the pick keeps its slot (ruling 13 of the releases plan, `the_pick_is_judged_against_its_own_score`).
 Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`, `a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade`).
-When the cached file lists cannot be read, every such copy counts (`unreadable_file_lists_count_every_staying_copy`).
+While the cached file lists cannot be read, nothing is staged (`may_stage`, `no_pick_is_replaced_while_the_file_lists_cannot_be_read`).
 The per-episode phases already judge an episode at the copy its slot names, which is the pick.
 Consolidation would end every pick of the season, so while a slot of the season holds a live pick, it takes a pack only when `points::improvement` rates the pack an `Upgrade` on each pick, at the quality its copy serves the episode (ruling 12, `consolidation_does_not_take_a_pack_that_does_not_beat_a_pick`, `consolidation_takes_a_pack_that_beats_a_pick`).
 A pick whose copy is not among the show's copies cannot be judged, and the season is left as it is.
@@ -336,6 +336,7 @@ The log of a pick put off for a day gives that answer by its status alone (`the_
 A 401, a 402, a 429 and an add that never reached the service count nothing, and nor does a 403 to a lookup (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
 A 403 to an add can be about the release or about the account.
 It counts once the pass ends, and only when the debrid service took another add of that pass (`note_what_failed`, ruling 98 of the points plan, `a_refusal_counts_as_a_fault_in_a_pass_that_took_another_add`).
+A pack refused so in place of a pack with a file of a ruled-out kind is not asked for in its place again for a week, since the search for each of the old pack's files would find it again on another day (`a_refused_pack_is_tried_once_a_week_though_the_weeks_are_spread`).
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
 
@@ -462,17 +463,22 @@ Dedup ranks copies by what their files show, at `selection::served_quality`, and
 So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at least as high as the new one's, dedup deletes the new copy once its fresh window is over, and the next pass stages the same release again.
 A consolidation pack that ranks no higher than singles that all stay can do this.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
-Before the film pass, phases (1) and (2), a swap of one pack for another and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
-A candidate is not staged when each of those films or episodes has a copy in a kept torrent that makes the candidate's redundant, as dedup asks it (`KeptAfterSwap::worth_staging`, `points::Weight::makes_redundant`), and that is logged at debug.
-The candidate counts at its release's quality, or at its file's where DMM read it before, capped by the file the search result names.
-The film pass asks about the torrents the swap would replace, and with a live pick also counts each copy above the pick that dedup counts as serving, which the swap does not replace, as staying.
-Phase (1) asks about the singleton, and consolidation, before its first candidate of a season is staged, about each owned copy all of whose episodes are aired ones of the season, judged over those aired episodes.
-Consolidation counts the show's other copies of the season as staying too, since no pack of the season replaces them.
-Phase (2) counts the other copies of the episode as staying, and a swap of one pack for another those of each episode the old pack holds (`no_release_is_staged_for_a_pack_on_never_beside_a_better_copy_that_stays`).
-A pack is staged when one of those episodes has no such copy, and what it holds beyond them is not known yet and does not count.
-A copy turned away for the film or episode, or an open pick's copy, gives no rank, since dedup weighs neither against a new copy (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`).
-Nor does a copy whose file has the wrong sound or is unchecked, since dedup lets neither cost the new one, which passes its check (`a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
-The question deletes nothing, so it takes no lock: the swap asks rule 40 again under `AppState::redundant_removal`.
+Before the film pass, phases (1) and (2), a swap of one pack for another and consolidation stage a candidate, they ask whether it would last (`foresee`, `Foreseen::lasts`).
+The question puts the candidate in the library as if it was staged and swapped in, and runs dedup's own planner on that (`undone_by_dedup`), as the swap asks it again once the candidate is staged (below).
+So the answer is what dedup would do, whatever stands beside the copy that is replaced (`the_question_before_staging_answers_as_dedup_does`).
+A candidate dedup would delete is not staged, and that is logged at debug.
+It counts at its release's quality, or at its file's where DMM read it before, capped by the file the search result names.
+Its languages are not known yet, so it is taken to pass and to state a wanted language.
+A dub by its name and a copy that states no language therefore hold nothing back, since dedup lets neither cost such a release (`a_dub_or_a_copy_of_no_stated_language_holds_no_replacement_back`).
+One that turns out to state none is dropped after its check when dedup would then delete it, and remembered for a week.
+Nor does a copy hold it back that is turned away for the film or episode, is an open pick's, has the wrong sound or is unchecked (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`, `a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
+A copy whose file nobody has read yet counts as one that will pass, in every phase: dedup would delete the candidate once the file was read, so the visit waits for the read.
+The film pass names the torrents the swap would replace, those the candidate makes redundant among them, phase (1) the singleton, phase (2) the pack when nothing else needs it, and a swap of one pack for another the old pack.
+Consolidation names each owned copy all of whose episodes are aired ones of the season, and puts the candidate in with those aired episodes.
+Which of them stay is rule 40's question (`LibraryNow::prunable`, over the pass's listing, `UpgradePass::listing`).
+A pack is staged when dedup needs it for one of the episodes the old pack holds, and what it holds beyond them is not known yet and does not count (`no_release_is_staged_for_a_pack_on_never_beside_a_better_copy_that_stays`).
+When a table dedup judges by cannot be read, dedup deletes nothing, and any candidate may be staged.
+The question deletes nothing, so it takes no lock: the swap asks again under `AppState::redundant_removal`.
 A visit knows the languages of a release only once it is staged, so `apply_upgrade` asks again between the check and the swap, for a film, a single episode and a pack replaced whole, and consolidation asks the same once its pack is recorded (`judge_the_swap`, ruling V of the unread-files plan).
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `a_release_dropped_before_its_swap_is_followed_by_the_next_in_the_same_pass`, `the_release_after_a_dropped_one_is_tried`).

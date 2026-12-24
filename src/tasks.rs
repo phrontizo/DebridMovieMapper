@@ -2266,8 +2266,8 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// folders too, before the torrent's ([`crate::release::NamedKinds`]). A resolution or a source
 /// neither name tags is recorded as 0 — UNKNOWN, the lowest at its resolution (see
 /// [`crate::points::is_unknown_quality`]), so a known cached release may replace it. A file of
-/// a resolution on "Never" keeps its real resolution, whose points it is compared by like any other
-/// (rule 26 of the points design).
+/// a resolution on "Never" keeps its real resolution, and ranks below every allowed copy (rule 22
+/// of the points design).
 ///
 /// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
 /// read (e.g. `.avi`), so the upgrade pass may replace it with an equal-quality checked copy. A

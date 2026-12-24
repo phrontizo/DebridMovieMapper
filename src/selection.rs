@@ -47,7 +47,12 @@ pub(crate) struct Decided<'a> {
     corrections: &'a crate::corrections::AllCorrections,
 }
 
-impl Decided<'_> {
+impl<'a> Decided<'a> {
+    /// The same decisions, with files that count as `judged` says.
+    pub(crate) fn with_files_as(self, judged: &'a Judged) -> Decided<'a> {
+        Decided { judged, ..self }
+    }
+
     /// Whether the copy `hash` is turned away for the slot of the film `tmdb` (`episode` `None`)
     /// or of the episode `episode` of the show `tmdb`.
     pub(crate) fn refuses(&self, hash: &str, tmdb: u64, episode: Option<(u32, u32)>) -> bool {

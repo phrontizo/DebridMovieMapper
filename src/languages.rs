@@ -865,9 +865,42 @@ impl Judged {
         self
     }
 
+    /// These standings with the torrent `hash`, which is not in the library yet, and its files at
+    /// `paths`: each passed its check by a track that states a wanted language, and has the kinds
+    /// its record gives it. For asking what dedup would do to a release before it is staged.
+    pub(crate) fn with_a_passed_release(
+        mut self,
+        hash: &str,
+        paths: impl Iterator<Item = String>,
+    ) -> Judged {
+        let passed = JudgedFile {
+            standing: Standing::Passed { stated: true },
+            read: true,
+            read_at: None,
+            searched_at: None,
+            kept_but_for: None,
+            newly_wrong: false,
+            dub: false,
+            named: NamedKinds::default(),
+            video: Video::default(),
+            kinds_due: false,
+            placed_by_a_person: false,
+        };
+        let release = JudgedTorrent {
+            files: paths.map(|path| (path, passed.clone())).collect(),
+            unplaced: None,
+            keeps: false,
+            added_directly: false,
+            doubled: HashMap::new(),
+        };
+        self.torrents.insert(hash.to_ascii_lowercase(), release);
+        self
+    }
+
     /// These standings as they are if every file that waits to be read turns out to be what its
     /// names say, with languages that pass: what can still happen to the library once the reading
-    /// job is through it. Only for telling a person so; nothing is moved or removed by it.
+    /// job is through it. For telling a person so, and for asking whether a release would last
+    /// before it is staged; nothing is moved or removed by it.
     pub(crate) fn once_read(mut self) -> Judged {
         let torrents = self.torrents.values_mut();
         for file in torrents.flat_map(|torrent| torrent.files.values_mut()) {

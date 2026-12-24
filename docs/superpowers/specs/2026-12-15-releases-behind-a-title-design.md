@@ -90,7 +90,7 @@ DMM chose those releases by its score, and nothing on a page shows what else the
     A sleeping pick ends with its release, with another pick for the slot, or with a correction that takes the release's own file off the film or episode.
     After "Stop keeping it" or "Allow again" a release picked above the limit can be a pick again.
     Withdrawn on 24 December 2026: no pick sleeps. The resolution limit is gone (rule 26 of the points design), and a copy of a resolution on "Never" ranks last once its pick has ended, so it does not come back by its points.
-    A move to another debrid account ends the picks whose slot names another release, and keeps the others for as long as it waits for their releases.
+    A move to another debrid account keeps a pick for as long as it waits for its release.
 21. The title's page shows a pick on a line of "What the library holds", in the words a fetch already uses (the owner agreed on 15 December 2026): "Picked: waiting to be fetched" until the job adds the release, then "Picked: being fetched (42%)", with the percentage the debrid service gives at each scan and the title's card ribboned "Fetching" as for any fetch, then "Picked: being checked" while the title check and the probe run. Once it passes, the line is the copy's own, marked "Picked"; when it fails, the line says that the pick failed and why.
 
 ### Marking a copy bad, and turning a release away

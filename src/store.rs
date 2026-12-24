@@ -8801,10 +8801,9 @@ impl Store {
     /// stuck times its listings counted (`stuck_since`). The users and their sessions, lists and
     /// watch state, the leaving times, the title records, the blacklist, the upgrade
     /// cursor, the corrections, the turned-away releases, the pick requests, the marks of picks, the
-    /// episode numberings, the readings and the kept files are kept, but for two kinds of mark (rule 20
-    /// of the releases design). One goes whose slot names another release, so that it holds nothing
-    /// when its own release reaches the empty slot first in the new account. And one goes whose
-    /// release a move before this one waited for and `state` does not. On `Err` nothing changed.
+    /// episode numberings, the readings and the kept files are kept, but for the mark of a release
+    /// that a move before this one waited for and `state` does not (rule 20 of the releases design).
+    /// On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -8827,19 +8826,15 @@ impl Store {
                 settings_rows.put(&mut ui)?;
             }
             {
-                let selection = txn.open_table(SELECTION_TABLE)?;
                 let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
                 let mut ended = Vec::new();
                 for row in marks.iter()? {
                     let (slot, raw) = row?;
-                    let entry = selection.get(slot.value())?;
-                    let served = entry
-                        .and_then(|raw| serde_json::from_slice::<SelectionEntry>(raw.value()).ok());
                     let stays = match marked_release(raw.value()) {
-                        Some(named) if is_recorded(&txn, &named)? => {
-                            served.is_none_or(|served| served.hash.eq_ignore_ascii_case(&named))
+                        Some(named) => {
+                            waiting.contains(&named.to_ascii_lowercase())
+                                || is_recorded(&txn, &named)?
                         }
-                        Some(named) => waiting.contains(&named.to_ascii_lowercase()),
                         None => false,
                     };
                     if !stays {
@@ -20363,8 +20358,9 @@ mod account_move_tests {
                 .await
                 .unwrap();
             // As the build of commit a9f0de3 marked a pick above the highest resolution it had.
-            let older = r#"{"hash":"bbbb","passed_over":[],"by":"a1","at":1,"over_the_cap":true}"#;
-            store.put_raw_row("slot_picks", &slot, older.as_bytes());
+            let mark = crate::selection::fixtures::mark("bbbb");
+            let older = crate::picking::fixtures::above_the_limit(&mark);
+            store.put_raw_row("slot_picks", &slot, &older);
             moves(&store, &["bbbb"]).await;
             if another_first {
                 store.put_owned("first".into(), film(2)).await.unwrap();
@@ -20398,30 +20394,6 @@ mod account_move_tests {
             store.forget_torrent("bbbb".into()).await.unwrap();
             assert!(marked(&store).await.is_empty());
         }
-    }
-
-    /// Ruling 153 of the points plan: of the releases the library holds, a move that begins drops
-    /// the marks whose slot names another release. One whose slot is gone or does not decode stays,
-    /// as a live one does.
-    #[tokio::test]
-    async fn a_move_drops_the_marks_whose_slot_names_another_release() {
-        let store = Store::in_memory();
-        library(&store).await;
-        let mark = crate::selection::fixtures::mark;
-        for (film, named) in [(1, "BBBB"), (2, "aaaa")] {
-            store
-                .put_selection(movie_slot(film), entry(named))
-                .await
-                .unwrap();
-        }
-        store.put_raw_row("selection", &movie_slot(4), b"no entry");
-        let marks = (1..=4).map(|film| (movie_slot(film), mark("bbbb")));
-        store.put_slot_picks(marks.collect()).await.unwrap();
-        store
-            .begin_account_move(one_waiting(), &new_account())
-            .await
-            .unwrap();
-        assert_eq!(marked(&store).await, [1, 3, 4].map(movie_slot));
     }
 
     /// Decision 1: the move keeps the turned-away releases, the pick requests and the live marks. A
