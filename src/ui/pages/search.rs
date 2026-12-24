@@ -9,6 +9,9 @@
 //! The page waits for TMDB no longer than `Ctx::tmdb_wait`; a view whose later page did not come
 //! by then shows the pages every search answered whole, and says so.
 //!
+//! The TMDB collections whose names hold the words stand above the titles (`collection_search`),
+//! found beside them within the same wait. Without them the page is drawn as it would be with none.
+//!
 //! The page changes no list. Each card's add button posts to the list route and comes back here,
 //! where the page says what the change did.
 //! A result with no stored title record gets one written from the result, with `fetched_at` 0, so
@@ -16,6 +19,7 @@
 //! is never written over.
 
 use super::{message, thousands};
+use crate::ui::collection_search::{collection_list, find_collections};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{card_id, page, with_fields, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
@@ -26,6 +30,7 @@ use crate::ui::title_search::{
 };
 use crate::ui::Ctx;
 use dav_server::body::Body;
+use futures_util::future::try_join;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::borrow::Cow;
@@ -233,6 +238,21 @@ pub(super) async fn with_records(
     }
 }
 
+/// What a screen reader hears once a search made as the person types is drawn with this many
+/// collections, and films and shows: "1 collection, 5 results.".
+fn said(collections: usize, titles: usize) -> String {
+    let counted = match collections {
+        0 => return results_said(titles),
+        1 => "1 collection".to_string(),
+        n => format!("{n} collections"),
+    };
+    if titles == 0 {
+        format!("{counted}.")
+    } else {
+        format!("{counted}, {}", results_said(titles))
+    }
+}
+
 /// Answer `GET /ui/search`.
 pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     let form = req
@@ -281,18 +301,27 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     let unavailable = html! { p.problem { (UNAVAILABLE) } };
     let tmdb = &ctx.app.tmdb_client;
-    let (hits, more, nothing) = if let Some(number) = imdb_number(&query) {
+    let (hits, collections, more, nothing) = if let Some(number) = imdb_number(&query) {
         // A number names one title, so its card stands alone and no text search is made. The
         // find, and the read of the show an episode's or a season's number names, share the
         // page's bound (finding 47 of the follow-up).
         match find_by_imdb(tmdb, number, ctx.tmdb_wait, "The search page's find").await {
-            Ok(hits) => (hits, html! {}, NO_NUMBER_MATCH),
+            Ok(hits) => (hits, Vec::new(), html! {}, NO_NUMBER_MATCH),
             Err(()) => return without_results(notice, UNAVAILABLE, unavailable),
         }
     } else {
         let searches = searches_of(&query, ctx.now);
         let with_year = searches.len() > 1;
-        let Some(found) = read_searches(tmdb, &searches, pages, ctx.tmdb_wait).await else {
+        // The two run at once. `try_join` polls the films first, so their first requests take
+        // their places in the client's pacing first, and it ends as soon as the films fail,
+        // whatever the collections do.
+        let titles = async {
+            let found = read_searches(tmdb, &searches, pages, ctx.tmdb_wait).await;
+            found.ok_or(())
+        };
+        let collections =
+            async { Ok(find_collections(tmdb, &query, ctx.now, ctx.tmdb_wait).await) };
+        let Ok((found, collections)) = try_join(titles, collections).await else {
             return without_results(notice, UNAVAILABLE, unavailable);
         };
         let retried = form.as_ref().is_some_and(|f| f.get("again").is_some());
@@ -303,13 +332,13 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         } else {
             NO_MATCH
         };
-        (found.hits, more, nothing)
+        (found.hits, collections, more, nothing)
     };
     let library = match with_records(&ctx, library, &hits).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, "The search page", &e),
     };
-    if hits.is_empty() {
+    if hits.is_empty() && collections.is_empty() {
         return without_results(notice, nothing, html! { p.dim { (nothing) } });
     }
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
@@ -322,11 +351,14 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         notice.as_ref(),
         &query,
         focus,
-        Some(&results_said(cards.len())),
+        Some(&said(collections.len(), cards.len())),
         html! {
-            div.toolbar { (view_switch()) }
-            (title_list(&cards, &back, in_card.as_ref()))
-            (more)
+            (collection_list(&collections))
+            @if !cards.is_empty() {
+                div.toolbar { (view_switch()) }
+                (title_list(&cards, &back, in_card.as_ref()))
+                (more)
+            }
         },
     )
 }
@@ -337,7 +369,7 @@ mod tests {
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, serve_fn_or_hold, Loopback, Reply};
     use crate::tmdb_client::TmdbClient;
-    use crate::ui::html::wording::assert_wording;
+    use crate::ui::html::wording::{assert_wording, assert_wording_naming, COLLECTION_WORDS};
     use crate::ui::model::test_support::person;
     use crate::ui::model::test_support::{hold, list, title};
     use crate::ui::test_support::*;
@@ -607,12 +639,13 @@ mod tests {
             .collect()
     }
 
-    /// The requests of searches TMDB received, as `movie <words> <year or -> p<page>`.
+    /// The requests of searches for films and shows TMDB received, as
+    /// `movie <words> <year or -> p<page>`.
     fn searches_asked(f: &Fixture) -> Vec<String> {
         f.asked()
             .iter()
             .map(|t| Asked::of(t))
-            .filter(|a| a.path.starts_with("/search/"))
+            .filter(|a| ["/search/movie", "/search/tv"].contains(&a.path.as_str()))
             .map(|a| {
                 format!(
                     "{} {} {} p{}",
@@ -773,7 +806,7 @@ mod tests {
         for link in [r#"href="/ui/title/m/10""#, r#"href="/ui/title/s/20""#] {
             assert!(body.contains(link), "{link} in {body}");
         }
-        assert_eq!(f.asked().len(), 2);
+        assert_eq!(searches_asked(&f).len(), 2);
     }
 
     /// With films and shows of unequal number, each is taken in turn by its place until one runs
@@ -952,17 +985,19 @@ mod tests {
     }
 
     /// A first page asks TMDB nothing for "More results": twice for a query with no year, films and
-    /// shows, and four times for one with a year.
+    /// shows, and four times for one with a year, beside the one search for collections.
     #[tokio::test]
     async fn a_first_page_asks_tmdb_twice_and_with_a_year_four_times() {
         let f = fixture(tmdb_answering(family).await).await;
         let (_, body) = f.get("/ui/search?q=family").await;
         assert!(body.contains(MORE), "{body}");
-        assert_eq!(f.asked().len(), 2, "{:?}", f.asked());
+        assert_eq!(searches_asked(&f).len(), 2, "{:?}", f.asked());
+        assert_eq!(f.asked().len(), 3, "{:?}", f.asked());
         let f = fixture(tmdb_answering(family_2024).await).await;
         let (_, body) = f.get("/ui/search?q=Family%202024").await;
         assert!(body.contains(MORE), "{body}");
-        assert_eq!(f.asked().len(), 4, "{:?}", f.asked());
+        assert_eq!(searches_asked(&f).len(), 4, "{:?}", f.asked());
+        assert_eq!(f.asked().len(), 5, "{:?}", f.asked());
     }
 
     /// "Aval (2026)": a year in brackets narrows the search as a bare one does, and the film comes
@@ -1466,7 +1501,7 @@ mod tests {
             ),
             "{two}"
         );
-        assert_eq!(f.asked().len(), 4, "{:?}", f.asked());
+        assert_eq!(searches_asked(&f).len(), 4, "{:?}", f.asked());
         let (status, body) = f.get("/ui/search?q=family&pages=3").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(card_ids(&body), card_ids(&two));
@@ -2263,6 +2298,350 @@ mod tests {
             "{body}"
         );
         assert_wording(&body);
+    }
+
+    /// The films TMDB finds for any words, two of them, and its three shows.
+    const FILMS: [(u64, &str, &str, f64); 2] = [
+        (11, "Cairo Station", "1958", 4.0),
+        (12, "Cairo Conspiracy", "2022", 3.0),
+    ];
+    const SHOWS: [(u64, &str, &str, f64); 3] = [
+        (21, "Cairo Nights", "2010", 4.0),
+        (22, "Cairo Class", "2021", 3.0),
+        (23, "Cairo Days", "2012", 2.0),
+    ];
+
+    /// TMDB's answer to a search for collections that finds `rows` of (id, name).
+    fn collections_found(rows: &[(u64, &str)]) -> String {
+        let results: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(id, name)| {
+                serde_json::json!({
+                    "adult": false,
+                    "id": id,
+                    "name": name,
+                    "original_language": "en",
+                    "original_name": name,
+                    "overview": "",
+                    "poster_path": format!("/c{id}.jpg"),
+                })
+            })
+            .collect();
+        serde_json::json!({"page": 1, "results": results, "total_pages": 1}).to_string()
+    }
+
+    /// TMDB's answer for a collection with a film of each of `years`.
+    fn collection_of(years: &[&str]) -> String {
+        let parts: Vec<serde_json::Value> = years
+            .iter()
+            .enumerate()
+            .map(|(i, year)| {
+                serde_json::json!({
+                    "id": 900 + i,
+                    "title": format!("Part {i}"),
+                    "release_date": format!("{year}-04-12"),
+                    "media_type": "movie",
+                })
+            })
+            .collect();
+        serde_json::json!({"id": 1, "name": "C", "parts": parts}).to_string()
+    }
+
+    /// TMDB with the films and shows above for any words, and what `meet` says of its collections.
+    async fn with_collections(meet: impl Fn(&Asked) -> Meets + Send + Sync + 'static) -> Loopback {
+        tmdb_or_held(move |a| match a.path.as_str() {
+            "/search/movie" => Meets::Answers(answer(MediaType::Movie, 1, 1, 2, &FILMS)),
+            "/search/tv" => Meets::Answers(answer(MediaType::Show, 1, 1, 3, &SHOWS)),
+            _ => meet(a),
+        })
+        .await
+    }
+
+    /// TMDB's two trilogies set in Cairo, as it answered on 24 December 2026.
+    fn trilogies(a: &Asked) -> Meets {
+        Meets::Answers(match a.path.as_str() {
+            "/search/collection" => {
+                collections_found(&[(1129360, "Cairo Trilogy"), (1729197, "The Cairo Trilogy")])
+            }
+            "/collection/1129360" => collection_of(&["1964", "1967", "1973"]),
+            "/collection/1729197" => collection_of(&["2017", "2022", "2025"]),
+            _ => return Meets::Refuses,
+        })
+    }
+
+    /// The rows of collections a page draws, in order: each one's markup.
+    fn collection_rows(body: &str) -> Vec<&str> {
+        let Some(at) = body.find(r#"<ul class="collections">"#) else {
+            return Vec::new();
+        };
+        let list = body[at..].split("</ul>").next().unwrap();
+        list.split("<li>").skip(1).collect()
+    }
+
+    /// The requests TMDB received that are about collections, without the key.
+    fn collections_asked(f: &Fixture) -> Vec<String> {
+        f.asked()
+            .iter()
+            .filter(|t| t.contains("collection"))
+            .map(|t| t.replace("?api_key=k", ""))
+            .collect()
+    }
+
+    /// [`assert_wording_naming`] for a page that shows collections.
+    #[track_caller]
+    fn assert_wording_with_collections(body: &str) {
+        assert_wording_naming(body, COLLECTION_WORDS);
+    }
+
+    #[tokio::test]
+    async fn a_search_shows_the_collections_its_words_name() {
+        let f = fixture(with_collections(trilogies).await).await;
+        let (status, body) = f.get("/ui/search?q=cairo%20trilogy").await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = collection_rows(&body);
+        assert_eq!(rows.len(), 2, "{body}");
+        for (row, (id, name, line)) in rows.iter().zip([
+            (
+                1129360,
+                "Cairo Trilogy",
+                "Collection · 3 films, 1964 to 1973",
+            ),
+            (
+                1729197,
+                "The Cairo Trilogy",
+                "Collection · 3 films, 2017 to 2025",
+            ),
+        ]) {
+            let link = format!(r#"<a href="/ui/collection/{id}">{name}</a>"#);
+            assert!(row.contains(&link), "{link}: {row}");
+            assert!(row.contains(&format!("<p>{line}</p>")), "{line}: {row}");
+            assert!(
+                row.contains(&format!("/ui/posters/w185/c{id}.jpg")),
+                "{row}"
+            );
+        }
+        let list = body.find(r#"class="collections""#).unwrap();
+        assert!(list < body.find("view-switch").unwrap(), "{body}");
+        assert!(list < body.find("<article").unwrap(), "{body}");
+        assert_eq!(card_ids(&body), ["m11", "s21", "m12", "s22", "s23"]);
+        assert_wording_with_collections(&body);
+        // The films and shows are asked for first.
+        let asked = f.asked();
+        assert!(asked[0].starts_with("/search/movie"), "{asked:?}");
+        assert!(asked[1].starts_with("/search/tv"), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn at_most_three_collections_are_shown() {
+        let f = fixture(
+            with_collections(|a| {
+                Meets::Answers(match a.path.as_str() {
+                    "/search/collection" => collections_found(&[
+                        (1, "Love Collection"),
+                        (2, "Lovely Collection"),
+                        (3, "The Love Trilogy"),
+                        (4, "Love Story Collection"),
+                        (5, "Love Again Collection"),
+                        (6, "From Love Collection"),
+                    ]),
+                    _ => collection_of(&["2001", "2002"]),
+                })
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=love").await;
+        let rows = collection_rows(&body);
+        assert_eq!(rows.len(), 3, "{body}");
+        for (row, id) in rows.iter().zip([1, 3, 4]) {
+            assert!(
+                row.contains(&format!("/ui/collection/{id}\"")),
+                "{id}: {row}"
+            );
+        }
+        let mut asked = collections_asked(&f);
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "/collection/1",
+                "/collection/3",
+                "/collection/4",
+                "/search/collection&query=love"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_year_at_the_end_is_left_out_of_the_search_for_collections() {
+        let f = fixture(
+            with_collections(|a| {
+                Meets::Answers(match a.path.as_str() {
+                    "/search/collection" => collections_found(&[(9, "Dune Collection")]),
+                    _ => collection_of(&["2021", "2024"]),
+                })
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=Dune%202021").await;
+        assert_eq!(
+            collections_asked(&f),
+            ["/search/collection&query=Dune", "/collection/9"]
+        );
+        assert_eq!(collection_rows(&body).len(), 1, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_collection_of_one_film_is_not_shown() {
+        let f = fixture(
+            with_collections(|a| {
+                Meets::Answers(match a.path.as_str() {
+                    "/search/collection" => {
+                        collections_found(&[(1, "Cairo One"), (2, "Cairo None"), (3, "Cairo Two")])
+                    }
+                    "/collection/1" => collection_of(&["2001"]),
+                    "/collection/2" => {
+                        r#"{"id":2,"name":"C","parts":[{"id":5,"title":""}]}"#.into()
+                    }
+                    _ => collection_of(&["2001", "2001"]),
+                })
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=cairo").await;
+        let rows = collection_rows(&body);
+        assert_eq!(rows.len(), 1, "{body}");
+        assert!(rows[0].contains("Collection · 2 films, 2001"), "{body}");
+        assert!(
+            body.contains(r#"data-said="1 collection, 5 results.""#),
+            "{body}"
+        );
+        assert_wording_with_collections(&body);
+    }
+
+    #[tokio::test]
+    async fn a_collection_whose_count_does_not_come_is_shown_without_it() {
+        for held in [true, false] {
+            let f = fixture_waiting(
+                with_collections(move |a| match a.path.as_str() {
+                    "/collection/1129360" if held => Meets::Holds,
+                    "/collection/1129360" => Meets::Refuses,
+                    _ => trilogies(a),
+                })
+                .await,
+                Duration::from_secs(1),
+            )
+            .await;
+            let (_, body, _) = f.get_in_time("/ui/search?q=cairo%20trilogy").await;
+            let rows = collection_rows(&body);
+            assert_eq!(rows.len(), 2, "held {held}: {body}");
+            let line = "<p>Collection</p>";
+            assert!(rows[0].contains(line), "held {held}: {}", rows[0]);
+            assert!(
+                rows[1].contains("Collection · 3 films, 2017 to 2025"),
+                "held {held}: {body}"
+            );
+            assert_eq!(card_ids(&body).len(), 5, "held {held}: {body}");
+            // The line that says only "Collection" is taken out, since leave to say the word alone
+            // would be leave to say it anywhere.
+            assert_wording_with_collections(&body.replace(line, ""));
+        }
+    }
+
+    /// Neither a refused search for collections nor one TMDB never answers costs the page its
+    /// films and shows, or says that anything went wrong.
+    #[tokio::test]
+    async fn a_search_for_collections_that_fails_costs_no_films() {
+        for held in [true, false] {
+            let f = fixture_waiting(
+                with_collections(move |_| if held { Meets::Holds } else { Meets::Refuses }).await,
+                Duration::from_secs(1),
+            )
+            .await;
+            let (status, body, _) = f.get_in_time("/ui/search?q=cairo").await;
+            assert_eq!(status, StatusCode::OK, "held {held}");
+            assert_eq!(collections_asked(&f), ["/search/collection&query=cairo"]);
+            assert_eq!(card_ids(&body), ["m11", "s21", "m12", "s22", "s23"]);
+            assert!(
+                body.contains(r#"data-said="5 results."><div class="toolbar">"#),
+                "{body}"
+            );
+            assert!(!body.contains(r#"class="problem""#), "held {held}: {body}");
+            assert_wording(&body);
+        }
+    }
+
+    /// A page whose films TMDB refuses says so at once, whether the collections came or are still
+    /// waited for.
+    #[tokio::test]
+    async fn films_that_fail_say_so_whatever_collections_came() {
+        for held in [true, false] {
+            let f = fixture_waiting(
+                tmdb_or_held(move |a| match a.path.as_str() {
+                    "/search/movie" => Meets::Refuses,
+                    "/search/tv" => Meets::Answers(answer(MediaType::Show, 1, 1, 3, &SHOWS)),
+                    _ if held => Meets::Holds,
+                    _ => trilogies(a),
+                })
+                .await,
+                Duration::from_secs(5),
+            )
+            .await;
+            let (_, body, took) = f.get_in_time("/ui/search?q=cairo%20trilogy").await;
+            assert!(
+                body.contains(&format!(r#"<p class="problem">{NO_ANSWER}</p>"#)),
+                "{body}"
+            );
+            assert!(collection_rows(&body).is_empty(), "{body}");
+            assert!(took < Duration::from_secs(3), "held {held}: {took:?}");
+            assert_wording(&body);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_imdb_number_asks_for_no_collections() {
+        let f = fixture(tmdb_answering(find).await).await;
+        let (_, body) = f.get("/ui/search?q=tt30334316").await;
+        assert_eq!(card_ids(&body).len(), 1, "{body}");
+        assert_eq!(collections_asked(&f), Vec::<String>::new());
+    }
+
+    /// The page of a search only collections match draws their list alone, with no view switch,
+    /// since there are no cards to switch.
+    #[tokio::test]
+    async fn collections_alone_are_shown_when_no_title_matches() {
+        let f = fixture(
+            tmdb_or_held(|a| match a.path.as_str() {
+                "/search/movie" | "/search/tv" => {
+                    Meets::Answers(answer(MediaType::Movie, 1, 0, 0, &[]))
+                }
+                _ => trilogies(a),
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=cairo%20trilogy").await;
+        assert_eq!(collection_rows(&body).len(), 2, "{body}");
+        assert!(!body.contains("Nothing matches that."), "{body}");
+        assert!(!body.contains("view-switch"), "{body}");
+        assert!(!body.contains(r#"class="titles"#), "{body}");
+        assert!(body.contains(r#"data-said="2 collections.""#), "{body}");
+        assert_wording_with_collections(&body);
+    }
+
+    #[test]
+    fn a_screen_reader_hears_the_collections_too() {
+        for (collections, titles, hears) in [
+            (1, 5, "1 collection, 5 results."),
+            (3, 1, "3 collections, 1 result."),
+            (2, 0, "2 collections."),
+            (1, 0, "1 collection."),
+            (0, 5, "5 results."),
+        ] {
+            assert_eq!(super::said(collections, titles), hears);
+        }
     }
 
     #[tokio::test]

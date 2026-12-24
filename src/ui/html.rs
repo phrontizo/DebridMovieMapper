@@ -2066,7 +2066,7 @@ mod tests {
         label.cell, label.choice, .setting-fields label.check, footer a, table.list td > a, \
         .actions > a, \
         p.alone > a, .picks li > a, .holds li > a, .availability > a, .trailer > a, \
-        .about-page section > a, .releases summary";
+        .collections h3 > a, .about-page section > a, .releases summary";
 
     /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
     const THUMB: &str = "@media (pointer: coarse), (max-width: 40rem)";

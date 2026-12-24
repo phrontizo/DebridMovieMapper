@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-73 pages, 1301 controls on them, 776 presses.
+74 pages, 1319 controls on them, 785 presses.
 
 ## signin
 
@@ -346,6 +346,22 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbours&pages=2&did=added&title=m.303#card-m-303 | "Search"; notice: "Harbour of Glass is on your list."; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Done: says the title is on the list |
 | Link "More results" | GET /ui/search?q=harbours&pages=2&again=1 | 200 | /ui/search?q=harbours&pages=2&again=1#card-m-303 | "Search"; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Refused (asks TMDB again for more of what was found) |
 
+## search-collection
+
+In the `household` scenario, signed in as the admin: 17 controls, 8 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Search" (Search for a film or show) | GET /ui/search (q) | 200 | /ui/search?q=harbour collection | "Search" | Done: shows what was found |
+| Link "Harbour Collection" (Harbour Collection Collection · 4 films, 1998 to 2019, hidden from a screen reader) | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
+| Link "Harbour Collection" (Harbour Collection Collection · 4 films, 1998 to 2019) | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
+| Button "Grid" | nothing |  | /ui/search?q=harbour collection | "Search" | Done: shows the titles in its view |
+| Button "Rows" | nothing |  | /ui/search?q=harbour collection | "Search" | Done: shows the titles in its view |
+| Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Link "Harbour Master (2018)" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour collection&did=added&title=m.301#card-m-301 | "Search"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
+
 ## collection
 
 In the `household` scenario, signed in as the admin: 25 controls, 16 controls pressed here.
@@ -599,11 +615,12 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-search-only
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Link "Harbour Collection" | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/301?did=added&title=m.301 | "Harbour Master (2018)"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/301?did=added&title=m.301&user=James | "Harbour Master (2018)"; notice: "Harbour Master is on James's list." | Done: says the title is on the list |
 | Button "Show the releases" (Releases) | GET /ui/title/m/301 (releases) | 200 | /ui/title/m/301?releases=1#releases | "Harbour Master (2018)" | Done: shows the releases found |

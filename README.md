@@ -380,6 +380,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A card of a show you are partway through then says where you stopped, unless its first line already says it: "Partway through S01E07" when you stopped partway through the episode you played last, or "Last watched S01E06".
   A card of a running show you are up to date with, or have not started, says what is coming next instead, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
   A card never shows anyone else's progress, and shows none on a title you do not list.
+- A film's page says which collection the film is in, such as "Part of The Cairo Trilogy", and links to it.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)".
@@ -413,7 +414,10 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   When nothing matches, the page says "Nothing matches that. Check the spelling, or try the title in its original language.", or, when the search ends in a year, "Nothing matches that. Try it without the year, or in its original language."; an IMDB id TMDB knows no title for gets "Nothing matches that number. Try the title's name."
   A search, an add, a title's page, its check of what can be fetched and a collection's page each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
   When TMDB gives no answer, the search asks you to try again in a minute; when it gives no answer for a later page, the list keeps the pages it read, says so above the count, and "More results" asks again.
-- A collection's page, at `/ui/collection/` followed by the collection's number on TMDB, lists the films TMDB groups together, such as the three of The Cairo Trilogy, in order of release.
+  Above the films and shows stand up to three TMDB collections whose name holds every word you typed, each with how many films it has and their years: a search for "cairo trilogy" finds The Cairo Trilogy, "Collection · 3 films, 2017 to 2025".
+  A year at the end of the search is left out for them, and a collection of one film is not shown.
+- A collection's page lists the films TMDB groups together, such as the three of The Cairo Trilogy, in order of release.
+  You get there from the page of any film in it, or from a search for the collection's name.
   It shows TMDB's summary, how many films there are and their years, and you can add each film to your list from its card.
   "Add the 2 films not on your list" adds the rest with one press, without asking you to confirm, and DMM looks for them at once.
   It leaves out a film you have watched and no longer list, and then says "Add the 2 films you have not watched or listed"; to watch such a film again, add it from its card.

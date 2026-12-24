@@ -1,7 +1,10 @@
 // A collection's page: its films in order of release, a film added from its card, which comes back
 // to that card with the notice of the change in it, the button that adds the rest of the films, the
-// Grid and Rows switch, and the page when TMDB gives no answer. The first two are checked without the
-// pages' script too, and no-script.spec.js presses the button without it. The page is also kept as a
+// Grid and Rows switch, and the page when TMDB gives no answer; and the two ways to it, from a film's
+// page and from a search. The films, the card's add and the two ways are checked without the pages'
+// script too, and no-script.spec.js presses the button without it. The search and the film's page are
+// kept at 1280 and 390 pixels as search-collection-*.png, search-collection-rows-*.png and
+// title-in-a-collection-*.png. The collection's page is also kept as a
 // phone's width shows it, in every project, as shots/<project>/<light|dark>/collection-390.png and
 // collection-rows-390.png, after a press of the button as collection-added-390.png, and at the
 // desktop's width as collection-added-1280.png, without an answer as collection-failing-390.png, and
@@ -31,6 +34,35 @@ for (const script of [true, false]) {
       // The admin lists the last of them only.
       await expect(page.getByRole('button', { name: 'Add to my list' })).toHaveCount(3);
       await expect(page.locator('#card-m-101').getByRole('button', { name: 'Remove' })).toBeVisible();
+    });
+
+    test(`a film's page leads to the collection it is in (${how})`, async ({ page, context }) => {
+      await signIn(context, s, 'admin');
+      await page.goto(at(s, s.titles.search_only.path));
+      const line = page.locator('.kind + .part-of');
+      await expect(line).toHaveText(`Part of ${s.collection.name}`);
+      await line.getByRole('link', { name: s.collection.name }).click();
+      await expect(page).toHaveURL(at(s, s.collection.path));
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(s.collection.name);
+    });
+
+    test(`a search for a collection's name shows it above the film, and leads to it (${how})`, async ({ page, context }) => {
+      await signIn(context, s, 'admin');
+      await page.goto(at(s, '/ui/search'));
+      await page.getByLabel('Search for a film or show').fill(s.searches.collection);
+      // With the script the results come as the person types.
+      if (!script) await page.getByRole('button', { name: 'Search', exact: true }).click();
+      const row = page.locator('#results .collections li');
+      await expect(row).toHaveCount(1);
+      await expect(row.locator('p')).toHaveText('Collection · 4 films, 1998 to 2019');
+      const film = page.locator('#results .titles .card');
+      await expect(film).toHaveCount(1);
+      await expect(film.locator('.name')).toHaveText('Harbour Master (2018)');
+      expect((await row.boundingBox()).y).toBeLessThan((await film.boundingBox()).y);
+      if (script) await expect(page.locator('#results-said')).toHaveText('1 collection, 1 result.');
+      await row.getByRole('link', { name: s.collection.name }).click();
+      await expect(page).toHaveURL(at(s, s.collection.path));
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(s.collection.name);
     });
 
     test(`a film added from its card comes back to that card with the notice (${how})`, async ({ page, context }) => {
@@ -94,6 +126,35 @@ async function shots(page, testInfo, name, width = 390) {
 
 /** Whether the page is no wider than its window. */
 const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+
+test("the switch leaves the collections of a search as they are, and they and a film's line fit a phone's width", async ({ page, context }, testInfo) => {
+  await signIn(context, s, 'admin');
+  const search = at(s, `/ui/search?q=${encodeURIComponent(s.searches.collection)}`);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(search);
+    const row = page.locator('.collections li');
+    // Where the poster, the name and the line stand in the row, and how large they are.
+    const parts = () => row.evaluate((li) => [...li.querySelectorAll('.poster, h3, p')].map((el) => {
+      const [a, b] = [el.getBoundingClientRect(), li.getBoundingClientRect()];
+      return [a.left - b.left, a.top - b.top, a.width, a.height].map(Math.round);
+    }));
+    const view = page.getByRole('group', { name: 'View' });
+    await view.getByRole('button', { name: 'Grid' }).click();
+    const inGrid = await parts();
+    expect(inGrid).toHaveLength(3);
+    expect(await fits(page)).toBe(true);
+    await shots(page, testInfo, 'search-collection', width);
+    await view.getByRole('button', { name: 'Rows' }).click();
+    expect(await parts()).toEqual(inGrid);
+    expect(await fits(page)).toBe(true);
+    await shots(page, testInfo, 'search-collection-rows', width);
+    await view.getByRole('button', { name: 'Grid' }).click();
+    await page.goto(at(s, s.titles.search_only.path));
+    expect(await fits(page)).toBe(true);
+    await shots(page, testInfo, 'title-in-a-collection', width);
+  }
+});
 
 test("a collection fits a phone's width in both views, and so does the page TMDB gave no answer for", async ({ page, context }, testInfo) => {
   await signIn(context, s, 'admin');

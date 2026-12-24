@@ -1074,7 +1074,9 @@ Under 36 rem the name runs across the width, a poster 7 rem wide stands beside t
 The ribbon on the small poster wraps its words inside the poster.
 The poster carries the ribbon the title's card carries, with the same words and colour (`html::ribbon_mark`), and "Not in the library" for a title the library neither holds nor lists; the ribbon is hidden from a screen reader there, since the status line under the name says the same, and that line stays in ink.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through S01E01", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
+For a film in a TMDB collection the next line, `p.part-of`, reads "Part of The Cairo Trilogy", its name a link to the collection's page, from the record's `collection` (`a_films_page_names_its_collection`).
+A record stored before DMM read collections is fetched again when the page opens, as for any newer detail (`titles.md`).
+Then a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through S01E01", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
 It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows.
 It is left out otherwise, and whenever their watch state could not be read.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
@@ -1476,6 +1478,7 @@ The line is in the small dim text of a secondary line, and the block stands 1.5 
 
 The requests of one view go through the client's own pacing, one every 100 ms whatever else uses the client.
 A first page is two requests, films and shows, or four with a year search, and five pages of a search with a year are twenty.
+The collections add one request, and one more for each collection shown, four at most whatever the pages.
 Against the unit tests' loopback stub, which answers at once, with one view after another through one client, five pages of a search with a year took 1.93 seconds, then one page of a search with a year 0.38 and one page with no year 0.20; each view after the first includes up to 100 ms of pacing after the last request of the view before.
 A year search doubles a view's requests, and each further page adds two requests, films and shows, 200 ms, for each search made.
 
@@ -1490,12 +1493,38 @@ When a record was written, the library is read again so that the card of a title
 Each card's buttons carry `back=/ui/search?q=`, the percent-encoded query, `&pages=` past the first page, and the card's id as the fragment, so the add returns to the same search, with as many pages, at the same card, which holds the notice.
 The page changes no list: the add button posts to `/ui/list/add`.
 
+### The collections a search shows
+
+Above the films and shows the page draws the TMDB collections whose name holds the words typed (`ui/collection_search.rs`; rules 11 to 17 of `docs/superpowers/specs/2026-12-22-collections-design.md`).
+`find_collections` asks TMDB's search for collections once, for the query without the year it ends in, keeps in TMDB's order the first three whose names match, and asks for those together how many films each has (`at_most_three_collections_are_shown`).
+A collection of one film, or of none with a name, is then left out, and no fourth is looked for in its place (`a_collection_of_one_film_is_not_shown`).
+A query that is an IMDB number asks for none.
+
+`names_every_word` decides whether a name matches.
+A typed word counts as held when the whole of it is one of the name's words, or a part of one between punctuation, or when each of its own parts is, so "spiderman", "spider man" and "spider-man" all find "Spider-Man Collection".
+The words are compared as titles are (`identification::normalize_title`), so case and accents do not count, and "&" is the word "and".
+Punctuation typed on its own is no word, and a query with no word in it finds no collection.
+TMDB itself also answers "dune" with The Princess Diaries Collection, which this leaves out.
+
+The collections are found beside the films and shows, within the same bound, `Ctx::tmdb_wait`, and the first requests for films and shows take their places in the client's pacing before theirs.
+A slow answer about collections can so hold the page for the whole bound, even when the films came sooner.
+One whose count fails or does not come in time is drawn without it, and when the search for collections fails the page is as it would be with none, with a warning in the log and no word on the page (`a_search_for_collections_that_fails_costs_no_films`).
+When the films and shows fail, the page says so at once, waits for no collection and shows none (`films_that_fail_say_so_whatever_collections_came`).
+When only collections match, their list stands alone, with no view switch and without "Nothing matches that.".
+
+`collection_list` draws them as `ul.collections`, a row for each: a poster 3 rem wide at `w185`, the name as a heading, and "Collection · 3 films, 2017 to 2025", or "Collection" with no count.
+The name and the poster lead to the collection's page, and the poster is kept from a keyboard and a screen reader, as a card's is.
+The name's link is as high as a target, 32 pixels with a mouse and 44 under a thumb.
+The list has no class of a title list, so Grid and Rows leave it alone.
+A row stores nothing: only the collection's own page writes records for its films.
+
 ### Searching as the person types
 
 The Search page's form and a change's search for the right title (`steps::Steps::search`, for `/ui/copy/{id}/change` and `/ui/title/{m|s}/{id}/change`) carry `data-live="results"`, and no other form does.
 Every load of either page draws the results region, `div#results`, after the form, empty with nothing searched for, and beside it the line that announces, `p.said#results-said` with `aria-live="polite"`, always empty (`title_search::results_region`).
-The region holds what the page drew as results: the view switch, the cards and "More results" on the Search page, the links on a change's search, or the sentence drawn in their place.
+The region holds what the page drew as results: the collections, the view switch, the cards and "More results" on the Search page, the links on a change's search, or the sentence drawn in their place.
 Its `data-said` is the sentence a screen reader hears once `app.js` draws it: "1 result." or "12 results." (`title_search::results_said`), counting the cards on the Search page and the lines on a change's search, the title the change would change nothing to among them; where the results are a sentence in place of a list, it is that sentence, `UNAVAILABLE` or what nothing matching says.
+With collections above the cards the Search page counts them first: "1 collection, 5 results.", or "2 collections." when no title matches (`search::said`).
 `app.css` keeps the line out of sight and out of the page's flow (`.said`: absolute, one pixel square, clipped), so a screen reader still reads it.
 The wording checker reads `data-said` with the page's text.
 The Search page's notice of a list change under its heading stays outside the region, as before, and `app.js` takes it away when it draws a region.
@@ -1550,7 +1579,7 @@ A collection with no film left says "TMDB lists no films in this collection." an
 Each film's card is the one the Search page draws (`search::card_for`), and a film with no title record gets one from TMDB's answer, by the same `search::with_records`, which never writes over a record (`a_film_with_no_record_gets_one_and_a_stored_record_stays`).
 The daily maintenance deletes such a record when nothing names it, as it deletes a search's.
 Each card's buttons come back to `/ui/collection/{id}` at the card, and the notice of the change is drawn as on the other pages with cards (under "Watchlist page and list routes" above).
-The page belongs to no entry of the navigation.
+The page belongs to no entry of the navigation: a film's page and a search lead to it.
 
 Between the line of years and the summary stands the page's one filled button, which adds the films the viewer neither lists nor has watched (rules 5 to 9 of the design).
 It counts them: "Add the 3 films not on your list", or "Add the film not on your list" for one (`the_button_counts_the_films_it_adds`).
@@ -1824,6 +1853,7 @@ For "harbours" it finds on the first page what it finds for "harbour", with the 
 With TMDB's year filter it finds those of the titles "harbour" finds that are of that year, Harbour Master for 2018 and nothing for 2021, and its find gives each title it knows for its IMDB number, `tt` and the TMDB id in seven digits, and nothing for any other.
 No more titles than that: the walk loads every poster of a page before each press of it (`the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number`).
 It knows one collection, 9001, "Harbour Collection", of four films in no order of release, of which Alex lists The Quiet Harbour and nobody the others, and it refuses 9002 with a 401; the scenario's JSON gives both pages under `collection`, and the survey visits the first (`the_households_collection_draws_what_the_specs_check`).
+Its search finds that collection for "harbour collection" alone, and Harbour Master with it, which the survey visits as `search-collection`, and the details of the collection's films name it.
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
@@ -1877,7 +1907,7 @@ The specs check, in each of the four projects, that:
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, "More results" leads to one page more as a plain link, My watchlist's filters work as plain links and "Remove" under "Waiting" comes back to that filter with its notice, a count one lower and the line of what left, whose link leads to the whole list with the film under "Left your list in the last 7 days", and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms; a copy's search for the right title, its "Change it", which lands on the copy's page with "Changed: …", and its "Remove the correction", which lands there with "Correction removed: …"; and a member's change of her own film, from "This is not Zuni Mesa?" on its page through the search to "Change it", which lands on the film's page with "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018).";
-- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its button adds the three films the admin does not list, says so under the name and is gone, with the script and without (`no-script.spec.js`); its Grid and Rows switch works; and at 390 pixels the page, in both views and after that press, and the page TMDB gave no answer for, with a notice and without, are no wider than the window (`collection.spec.js`);
+- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its button adds the three films the admin does not list, says so under the name and is gone, with the script and without (`no-script.spec.js`); its Grid and Rows switch works; and at 390 pixels the page, in both views and after that press, and the page TMDB gave no answer for, with a notice and without, are no wider than the window; a film's page leads to its collection, and a search for the collection's name shows it above the film and leads to it, each with the script and without; and Grid and Rows leave that search's collection as it is (`collection.spec.js`);
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - "How it scored" opens from the keyboard under each release that has one, and its rows, like the line of each file's kinds and points on a copy's page, fit a window of 320 pixels (`title.spec.js` and `copy.spec.js`, which keep screenshots of both as `title-releases-scored-*.png` and `copy-pack-scores-*.png`);
 - a Settings save the page refuses marks the refused field and says why beside it;

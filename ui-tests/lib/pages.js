@@ -52,6 +52,8 @@ export const householdPages = [
   // The view of two pages of a search whose second page TMDB refuses, which falls back to the first
   // and says so above "More results" (finding 47 of the follow-up).
   page('search-more-failing', (s) => `/ui/search?q=${s.searches.more_failing}&pages=2`),
+  // The search that finds TMDB's collection above one of its films.
+  page('search-collection', (s) => `/ui/search?q=${encodeURIComponent(s.searches.collection)}`),
   // TMDB's collection of four films, one of which the admin lists.
   page('collection', (s) => s.collection.path),
   ...TITLES.map((key) => page(`title-${key.replaceAll('_', '-')}`, (s) => s.titles[key].path)),

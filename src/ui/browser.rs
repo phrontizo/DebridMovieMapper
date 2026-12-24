@@ -457,11 +457,18 @@ const SEARCH_FAILING: &str = "fail";
 /// gave no answer for more (finding 47 of the follow-up).
 const SEARCH_MORE_FAILING: &str = "harbours";
 
-/// The one collection the TMDB stub knows: its number, its name, and its films in the order TMDB
-/// lists them, which is not that of their release. Alex lists The Quiet Harbour (101).
+/// The one collection the TMDB stub knows: its number, its name, its poster, and its films in the
+/// order TMDB lists them, which is not that of their release. Alex lists The Quiet Harbour (101).
 const COLLECTION: u64 = 9001;
 const COLLECTION_NAME: &str = "Harbour Collection";
+const COLLECTION_POSTER: &str = "/harbour-collection.png";
 const COLLECTION_FILMS: [u64; 4] = [301, 101, 303, 304];
+
+/// The search that finds the collection, and with it one film, Harbour Master. No other search
+/// finds the collection, so that the pages of [`SEARCH_SEVERAL`] stay those of a search that finds
+/// none.
+const SEARCH_COLLECTION: &str = "harbour collection";
+const SEARCH_COLLECTION_FILM: u64 = 301;
 
 /// The collection TMDB refuses to answer for.
 const COLLECTION_FAILING: u64 = 9002;
@@ -486,7 +493,7 @@ fn collection_answer() -> Value {
         "name": COLLECTION_NAME,
         "overview": "Four films set in one harbour town over twenty years, each about another \
                      family that lives by the sea and the work it brings.",
-        "poster_path": "/harbour-collection.png",
+        "poster_path": COLLECTION_POSTER,
         "backdrop_path": null,
         "parts": parts,
     })
@@ -526,6 +533,13 @@ fn details_of(known: &Known) -> Value {
         body["seasons"] = json!([{"season_number": 1, "episode_count": 6}]);
         body["last_episode_to_air"] = json!({"season_number": 1, "episode_number": 6});
         body["next_episode_to_air"] = Value::Null;
+    } else if COLLECTION_FILMS.contains(&known.id) {
+        body["belongs_to_collection"] = json!({
+            "id": COLLECTION,
+            "name": COLLECTION_NAME,
+            "poster_path": COLLECTION_POSTER,
+            "backdrop_path": null,
+        });
     }
     body
 }
@@ -546,8 +560,9 @@ fn result_of(known: &Known) -> Value {
 /// found, on the page each is marked with, with TMDB's totals; with TMDB's year filter it finds
 /// those of that year, all on one page. One for [`SEARCH_FAILING`] is refused with a 401 (a
 /// client error, which the client does not retry), one for [`SEARCH_MORE_FAILING`] finds what the
-/// first finds, with its totals, but has every page past its first refused the same way, and any
-/// other finds nothing. TMDB's find gives
+/// first finds, with its totals, but has every page past its first refused the same way, one for
+/// [`SEARCH_COLLECTION`] finds one film, and any other finds nothing. A search for collections
+/// finds [`COLLECTION`] for [`SEARCH_COLLECTION`] and none for any other words. TMDB's find gives
 /// the title of [`KNOWN`] whose IMDB number it is asked for, and nothing for any other number. The
 /// details of a title with no title record come from [`KNOWN`], and so do the episodes of such
 /// a show's season 1 and of its specials, season 0. Of the collections it knows [`COLLECTION`], and
@@ -576,6 +591,19 @@ async fn tmdb_stub() -> Stub {
             };
         }
         let searched = value("query").map(|q| q.to_lowercase());
+        if path == "/search/collection" {
+            let found: Vec<Value> = (searched.as_deref() == Some(SEARCH_COLLECTION))
+                .then(|| {
+                    json!({
+                        "id": COLLECTION,
+                        "name": COLLECTION_NAME,
+                        "poster_path": COLLECTION_POSTER,
+                    })
+                })
+                .into_iter()
+                .collect();
+            return json_reply(StatusCode::OK, &json!({"page": 1, "results": found}));
+        }
         let search = match path.as_str() {
             "/search/movie" => Some(MediaType::Movie),
             "/search/tv" => Some(MediaType::Show),
@@ -602,10 +630,15 @@ async fn tmdb_stub() -> Stub {
             let found: Vec<(&Known, u32)> = KNOWN
                 .iter()
                 .filter(|k| k.media_type == media_type)
-                .filter(|_| finds.contains(&searched.as_deref()))
                 .filter(|k| year.as_deref().is_none_or(|y| y == k.year))
                 .filter_map(|k| {
-                    let on = k.found?;
+                    let on = if searched.as_deref() == Some(SEARCH_COLLECTION) {
+                        (k.id == SEARCH_COLLECTION_FILM).then_some(1)?
+                    } else if finds.contains(&searched.as_deref()) {
+                        k.found?
+                    } else {
+                        return None;
+                    };
                     Some((k, if year.is_some() { 1 } else { on }))
                 })
                 .collect();
@@ -3031,6 +3064,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
             "none": SEARCH_NONE,
             "failing": SEARCH_FAILING,
             "more_failing": SEARCH_MORE_FAILING,
+            "collection": SEARCH_COLLECTION,
         },
         // The page of TMDB's collection of four films, one of which the admin lists, and that of the
         // one TMDB refuses.
@@ -4617,6 +4651,19 @@ mod tests {
             assert!(card.contains(&format!(">{film} <span")), "{film}: {card}");
             assert_eq!(!card.contains("Add to my list"), listed, "{film}: {card}");
         }
+
+        // The two ways to it: a search that finds it above one film, and that film's page.
+        let link = format!(r#"<a href="{path}">{name}</a>"#);
+        let words = s.json["searches"]["collection"].as_str().unwrap();
+        let address = format!("/ui/search?q={}", urlencoding::encode(words));
+        let search = page_of(&s, "admin", &address).await;
+        assert!(search.contains(&link), "{search}");
+        let line = "Collection · 4 films, 1998 to 2019";
+        assert!(search.contains(line), "{search}");
+        assert_eq!(search.matches("<article").count(), 1, "{search}");
+        let film = s.json["titles"]["search_only"]["path"].as_str().unwrap();
+        let film = page_of(&s, "admin", film).await;
+        assert!(film.contains(&format!("Part of {link}")), "{film}");
     }
 
     /// The ended show is in a state that lasts: its entry counts from setup, after the plays, so
