@@ -471,6 +471,17 @@ pub(crate) mod wording {
     pub(crate) const ABOUT_NAMES: &[&str] =
         &["DebridMovieMapper", "Real-Debrid", "TorBox", "Torrentio"];
 
+    /// The words in which a collection's page, a film's page and the search may speak of TMDB's
+    /// collections of films. A page's test passes the names of the collections it draws beside
+    /// them.
+    pub(crate) const COLLECTION_WORDS: &[&str] = &[
+        "Collection ·",
+        "this collection",
+        "1 collection",
+        "2 collections",
+        "3 collections",
+    ];
+
     /// Each rule what a person reads of `body` breaks, on a page that names nothing
     /// ([`breaks_naming`]).
     pub(crate) fn breaks(body: &str) -> Vec<String> {
@@ -486,8 +497,10 @@ pub(crate) mod wording {
     /// that a download, in any form (finding 38 of the follow-up). `names` are the names this page may use
     /// although they are, or hold, one of those words, such as TorBox and Real-Debrid on the
     /// Settings page ([`SETTINGS_NAMES`]) or DebridMovieMapper on the About page
-    /// ([`ABOUT_NAMES`]); every other page passes none. A torrent of several titles is "a set", and
-    /// a page never calls one a collection (rule 57 of the torrent-holds-files design).
+    /// ([`ABOUT_NAMES`]); every other page passes none. A collection is TMDB's grouping of films,
+    /// and only the pages that show one say the word, in [`COLLECTION_WORDS`] and in its own name.
+    /// A torrent of several titles is "a set", and no page calls one a collection (rule 57 of the
+    /// torrent-holds-files design).
     pub(crate) fn breaks_naming(body: &str, names: &[&str]) -> Vec<String> {
         let text = readable(body);
         let named = names.iter().fold(text.to_lowercase(), |text, name| {
@@ -596,6 +609,18 @@ pub(crate) mod wording {
                 "<p>DMM works with Real-Debrid or TorBox as the debrid service.</p>",
                 ABOUT_NAMES,
             ),
+            (
+                "<p>TMDB lists no films in this collection.</p>",
+                COLLECTION_WORDS,
+            ),
+            (
+                "<p>Collection · 3 films, 2017 to 2025</p>",
+                COLLECTION_WORDS,
+            ),
+            (
+                r#"<div data-said="2 collections, 12 results."></div>"#,
+                COLLECTION_WORDS,
+            ),
         ] {
             assert_eq!(breaks_naming(text, names), Vec::<String>::new(), "{text}");
             assert!(!breaks(text).is_empty(), "{text}");
@@ -603,6 +628,10 @@ pub(crate) mod wording {
         // Leave to use a name is leave for that name only.
         assert!(!breaks_naming("<p>A Real-Debrid torrent</p>", SETTINGS_NAMES).is_empty());
         assert!(!breaks_naming("<p>The Movies/ folder</p>", ABOUT_NAMES).is_empty());
+        for of_a_torrent in ["Part of a collection of 24 films", "In a collection"] {
+            let text = format!("<p>{of_a_torrent}</p>");
+            assert!(!breaks_naming(&text, COLLECTION_WORDS).is_empty(), "{text}");
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below), and `GET` and `POST /ui/title/{m|s}/{id}/change` and `GET /ui/title/s/{id}/started` to the change of a title on one's own list (below).
    `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo`, `/ui/copy/{id}/bad`, `/ui/copy/{id}/keep` and `/ui/copy/{id}/unkeep` go to a copy's page (below).
+   `GET /ui/collection/{id}` goes to a collection's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
    The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
@@ -929,7 +930,7 @@ Beside the way back its address carries what the change did (finding 33), in `di
 `with_fields` keeps the fragment at the end, so a change made from a card redirects to an address such as `/ui/library?did=kept&title=s.1396#card-s-1396`, and the browser lands on the card, with the script and without it.
 The redirect of a change that says nothing of itself, and the link of a refused one, add `card=1` to a way back to the Search page that keeps a card's fragment (`search::at_card`), since the server never sees the fragment; only that page reads the field, and it then leaves its box unfocused.
 "Put back" on My watchlist sends the id of the card its title will have there, `/ui/watchlist#card-m-27205`.
-Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
+Each page a list can be changed on, the library, My watchlist, the search page, a collection's page and a title's page, then draws one notice (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
 `list_notice` gives the notice with the title it is about (`html::TitleNotice`), and `html::place_notice` decides where a page with cards draws it, from the cards it draws (finding 42 of the follow-up).
 When the page draws a card of that title, the notice is drawn in the card, after its buttons, and nowhere else, and the browser lands on the notice by the fragment, near the bottom of the window with the card above it.
 When it does not, because the change took the card out of the view, as a removal does on My watchlist or on the library's "On my list", or an add on its "Leaving", the notice stands under the page's heading, and the browser stays at the top, since the fragment names nothing on the page.
@@ -1446,7 +1447,7 @@ Nothing is cut and nothing is sorted by popularity.
 The address's `pages`, from 1 to 5, and 1 when it is absent, out of range or not a number, says how many of TMDB's pages of 20 each search reads (`pages_of`, `MAX_PAGES`).
 The page reads the first page of each search at once, which gives TMDB's `total_pages` and `total_results`, then at once every further page each search has up to `pages`, never one past TMDB's `total_pages`.
 
-A search, an add, a title's page and its check of what can be fetched wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, which `UiService` holds and hands to the pages in `Ctx` (`Ctx::tmdb_wait`), so a test can make it short (finding 47 of the follow-up, and for the check fix round 1 of task 13, F-1).
+A search, an add, a title's page, its check of what can be fetched and a collection's page wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, which `UiService` holds and hands to the pages in `Ctx` (`Ctx::tmdb_wait`), so a test can make it short (finding 47 of the follow-up, and for the check fix round 1 of task 13, F-1).
 Setup's library step, its finished titles screen and "Finish setup" read TMDB for every title with no such bound.
 The requests of one view share one deadline, 15 seconds from the first, and so do TMDB's find and the read of the show it names.
 When TMDB's find fails or has not answered by then, or the first page of any search has not, the page says "Search got no answer from TMDB. Try again in a minute." and shows no results.
@@ -1531,6 +1532,24 @@ A region drawn is set up as a page that loads is (the view switch shown, the cho
 Each card's add, keep and remove carry the way back of the search drawn, so a change from a card comes back to it.
 Without the script nothing of this happens, and the pages are as before.
 
+## A collection's page
+
+`pages/collection.rs` serves `GET /ui/collection/{id}`, the films of the TMDB collection `id`, to every signed-in user (rules 3, 4 and 10 of `docs/superpowers/specs/2026-12-22-collections-design.md`).
+An `{id}` that is not made of digits only or does not fit a `u64`, anything after it, and any other method answer 404 with the "Not found" page and ask TMDB nothing (`a_collection_tmdb_does_not_know_is_not_found`).
+The page reads the library first, as the Search page does, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made (`a_library_that_cannot_be_read_asks_tmdb_nothing`).
+It then asks TMDB once, `TmdbClient::collection`, for no longer than `Ctx::tmdb_wait`, on every load: DMM keeps no copy of a collection.
+An error `tmdb_client::error_is_permanent` holds for, such as the 404 for a number TMDB does not know, gives the "Not found" page.
+Any other error, an answer with no list of films among them, and no answer in time give a 503 headed "Not read" that says "TMDB gave no answer, so this collection could not be read." with the link "Try again." to the same page (`a_collection_tmdb_gives_no_answer_for_says_so`).
+
+The heading is TMDB's name, or "Collection" when it gives none.
+Under it stand `films_line`, such as "3 films, 2017 to 2025", and TMDB's summary when there is one, then the view switch and the films as `TmdbClient::collection` orders them, in order of release (`tmdb_client.md`).
+`films_line` counts every film and takes the years from those with a date: "2 films, 2019" when all are of one year and "3 films" when none has a date (`films_line_counts_the_films_and_gives_their_years`).
+A collection with no film left says "TMDB lists no films in this collection." and draws neither the line, the view switch nor a list.
+Each film's card is the one the Search page draws (`search::card_for`), and a film with no title record gets one from TMDB's answer, by the same `title_search::store_stubs`, which never writes over a record (`a_film_with_no_record_gets_one_and_a_stored_record_stays`).
+The daily maintenance deletes such a record when nothing names it, as it deletes a search's.
+Each card's buttons come back to `/ui/collection/{id}` at the card, and the notice of the change is drawn as on the other pages with cards (under "Watchlist page and list routes" above).
+The page belongs to no entry of the navigation.
+
 ## About page
 
 `pages/about.rs` serves `GET /ui/about` to a signed-in user; anyone else is sent to sign-in first, as for any other page.
@@ -1605,7 +1624,7 @@ The request can still be running then, and a second press sends a second request
 Each timed form's handler answers a second request without harm: a search shows its results again; a second sign-in makes a second session; a second "Add to my list", admin's "Add" or "Put back" finds the title on the list and says that nothing changed (`ListDone::Had`); a Settings save of values already stored saves nothing and says so, and one that names another account or server asks for a confirmation again; a confirmation of a move can be used once, so a second says it can no longer be used; a second "Add user" is refused as a name already in use, under the lock every user change holds; a second "Link" finds the user changed meanwhile and writes nothing, or, once the first has finished, finds the account already linked; and setup's admin step, users step and connections screen run one after another under the draft lock, so a second admin keeps the admin's id, a second user is refused for the name, and a second save of the same connections tests them again and changes nothing.
 Setup's library step (both buttons), its finished titles screen and "Finish setup" carry `data-busy-long` beside `data-busy` and get no timer: they read Jellyfin's watch state and TMDB for every title, which can rightly take minutes, and a button back at rest meanwhile would read as a failure.
 A stopped request on one of them still needs the page loaded again.
-A search, "More results", an add, "Put back", a title's page and its check of what can be fetched wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, and then answer as when TMDB fails (under "Search" and "A title's page" above); setup's library step, its finished titles screen and "Finish setup" read TMDB with no such bound.
+A search, "More results", an add, "Put back", a title's page, its check of what can be fetched and a collection's page wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, and then answer as when TMDB fails (under "Search", "A title's page" and "A collection's page" above); setup's library step, its finished titles screen and "Finish setup" read TMDB with no such bound.
 Before the bound, a search, "More results", an add and "Put back" held their page for about four minutes while TMDB did not answer (`TmdbClient::fetch_with_retry`, ten attempts of up to 10 seconds with waits between them), and their buttons went back while the request still ran.
 A request still runs when its button goes back only while Jellyfin is slow, whose client gives each request 30 seconds and a reading of a user's watch state takes several, or while a Settings save of a token for another account lists that account, within `connections::LIBRARY_IN_BOUND`, 60 seconds, after its test; a test of a connection ends within `connections::TEST_BOUND`, 15 seconds, and a move to another account within `account_move::SWITCH_BOUND`, 45.
 
@@ -1730,7 +1749,8 @@ The library, watchlist, title, finished titles and setup library pages say "acco
 `html::wording::assert_wording` checks these rules on what a person reads of a page: its text, the `title`, `alt`, `aria-label` and `placeholder` of its elements, and the words `app.js` shows from a form's or a link's `data-busy` and a line's `data-checking` and `data-failed`, with addresses, classes and form values left out.
 It refuses "provider" and "download" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
 It lets a page use no name that is, or holds, one of the words it refuses.
-`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page.
+`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page, and `COLLECTION_WORDS`, with the names of the collections drawn, for a page that shows a TMDB collection.
+Every other page is refused "collection", since a torrent of several titles is "a set".
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
 
 ## The browser suite
@@ -1773,6 +1793,7 @@ The stub of TMDB finds five titles for "harbour" on its first page and one more 
 For "harbours" it finds on the first page what it finds for "harbour", with the same totals, and refuses every later page with a 401 at once, so the view of two pages of that search falls back to its first and says "Search got no answer from TMDB for more results. Try again in a minute." above its count (finding 47 of the follow-up); the survey visits that view, `search-more-failing`, so the screenshots, the contrast and the target specs see it.
 With TMDB's year filter it finds those of the titles "harbour" finds that are of that year, Harbour Master for 2018 and nothing for 2021, and its find gives each title it knows for its IMDB number, `tt` and the TMDB id in seven digits, and nothing for any other.
 No more titles than that: the walk loads every poster of a page before each press of it (`the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number`).
+It knows one collection, 9001, "Harbour Collection", of four films in no order of release, of which Alex lists The Quiet Harbour and nobody the others, and it refuses 9002 with a 401; the scenario's JSON gives both pages under `collection`, and the survey visits the first (`the_households_collection_draws_what_the_specs_check`).
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
@@ -1826,6 +1847,7 @@ The specs check, in each of the four projects, that:
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, "More results" leads to one page more as a plain link, My watchlist's filters work as plain links and "Remove" under "Waiting" comes back to that filter with its notice, a count one lower and the line of what left, whose link leads to the whole list with the film under "Left your list in the last 7 days", and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms; a copy's search for the right title, its "Change it", which lands on the copy's page with "Changed: …", and its "Remove the correction", which lands there with "Correction removed: …"; and a member's change of her own film, from "This is not Zuni Mesa?" on its page through the search to "Change it", which lands on the film's page with "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018).";
+- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its Grid and Rows switch works; and at 390 pixels the page, in both views, and the page TMDB gave no answer for are no wider than the window (`collection.spec.js`);
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - "How it scored" opens from the keyboard under each release that has one, and its rows, like the line of each file's kinds and points on a copy's page, fit a window of 320 pixels (`title.spec.js` and `copy.spec.js`, which keep screenshots of both as `title-releases-scored-*.png` and `copy-pack-scores-*.png`);
 - a Settings save the page refuses marks the refused field and says why beside it;

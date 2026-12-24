@@ -16,7 +16,7 @@ A failed fetch returns the stale record, or `None` when there is none.
 `ensure_title_within` is `ensure_title` for a page, which waits for TMDB `wait` at most (`ui::pages::TMDB_WAIT`, 15 seconds) and, when TMDB has not answered by then, returns what a failed fetch returns, the stored record or `None`.
 Only the read from TMDB is bounded: a card TMDB gave in time is stored whatever the time, and a read dropped at the bound keeps the place it reserved in the client's pacing.
 A list add calls it (`ui.md`); the episode monitor's use of `ensure_title` is not bounded.
-`ensure_title_for_page` is `ensure_title_within` for a title's own page, which shows the next episode, the season coming, the trailer and the watched count out of the aired episodes.
+`ensure_title_for_page` is `ensure_title_within` for a title's own page, which needs the next episode, the season coming, the trailer, the aired episodes the watched count is out of and the collection a film is in.
 It also fetches again a record whose `details_version` is below `TITLE_DETAILS_VERSION`, and one whose next episode has aired since the record was fetched (`current_for_page`, comparing dates in UTC).
 A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
 The list rules and the other pages use `ensure_title` or `ensure_title_within`, so neither rule costs them a request.

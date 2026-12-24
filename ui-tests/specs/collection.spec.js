@@ -1,0 +1,98 @@
+// A collection's page: its films in order of release, a film added from its card, which comes back
+// to that card with the notice of the change in it, the Grid and Rows switch, and the page when TMDB
+// gives no answer. The first two are checked without the pages' script too. The page is also kept as
+// a phone's width shows it, in every project, as shots/<project>/<light|dark>/collection-390.png and
+// collection-rows-390.png, and the page without an answer as collection-failing-390.png.
+import { test, expect } from '@playwright/test';
+import { shotPath } from '../lib/measure.js';
+import { at, end, scenario, signIn, start } from '../lib/scenario.js';
+import { loadImages, theme } from '../lib/survey.js';
+
+const s = scenario(test, 'household');
+
+const FILMS = ['Harbour of Glass (1998)', 'Harbour Bells (2011)', 'Harbour Master (2018)', 'The Quiet Harbour (2019)'];
+
+for (const script of [true, false]) {
+  const how = script ? 'with the script' : 'without the script';
+
+  test.describe(how, () => {
+    test.use({ javaScriptEnabled: script });
+
+    test(`a collection's films stand in order of release (${how})`, async ({ page, context }) => {
+      await signIn(context, s, 'admin');
+      await page.goto(at(s, s.collection.path));
+      await expect(page).toHaveTitle(`${s.collection.name} · DMM`);
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(s.collection.name);
+      await expect(page.locator('.collection .count')).toHaveText('4 films, 1998 to 2019');
+      await expect(page.locator('.titles .card .name')).toHaveText(FILMS);
+      // The admin lists the last of them only.
+      await expect(page.getByRole('button', { name: 'Add to my list' })).toHaveCount(3);
+      await expect(page.locator('#card-m-101').getByRole('button', { name: 'Remove' })).toBeVisible();
+    });
+
+    test(`a film added from its card comes back to that card with the notice (${how})`, async ({ page, context }) => {
+      const h = await start('household');
+      await signIn(context, h, 'admin');
+      await page.goto(at(h, h.collection.path));
+      await page.locator('#card-m-304').getByRole('button', { name: 'Add to my list' }).click();
+      await expect(page).toHaveURL(at(h, `${h.collection.path}?did=added&title=m.304#card-m-304`));
+      const card = page.locator('.titles .card').nth(1);
+      await expect(card.locator('.name')).toHaveText('Harbour Bells (2011)');
+      const notice = card.getByRole('status');
+      await expect(notice).toHaveText('Harbour Bells is on your list.');
+      await expect(notice).toBeInViewport();
+      await expect(page.getByRole('status')).toHaveCount(1);
+      await expect(card.getByRole('button', { name: 'Remove' })).toBeVisible();
+      await end(h);
+    });
+  });
+}
+
+test("the Grid and Rows switch changes a collection's view", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, s.collection.path));
+  const view = page.getByRole('group', { name: 'View' });
+  const titles = page.locator('.titles');
+  await expect(titles).toHaveClass(/\bgrid\b/);
+  await view.getByRole('button', { name: 'Rows' }).click();
+  await expect(titles).toHaveClass(/\brows\b/);
+  await expect(view.getByRole('button', { name: 'Rows' })).toHaveAttribute('aria-pressed', 'true');
+  await view.getByRole('button', { name: 'Grid' }).click();
+  await expect(titles).toHaveClass(/\bgrid\b/);
+});
+
+/** Keep the page as it is now, full length, in light and in dark, as <name>-390.png. */
+async function shots(page, testInfo, name) {
+  await loadImages(page);
+  for (const scheme of ['light', 'dark']) {
+    await theme(page, scheme);
+    await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-390`), fullPage: true });
+  }
+  await theme(page, 'light');
+}
+
+/** Whether the page is no wider than its window. */
+const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+
+test("a collection fits a phone's width in both views, and so does the page TMDB gave no answer for", async ({ page, context }, testInfo) => {
+  await signIn(context, s, 'admin');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(at(s, s.collection.path));
+  expect(await fits(page)).toBe(true);
+  await shots(page, testInfo, 'collection');
+  await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Rows' }).click();
+  await expect(page.locator('.titles')).toHaveClass(/\brows\b/);
+  expect(await fits(page)).toBe(true);
+  await shots(page, testInfo, 'collection-rows');
+
+  const failing = await page.goto(at(s, s.collection.failing));
+  expect(failing.status()).toBe(503);
+  await expect(page.locator('main .problem')).toHaveText('TMDB gave no answer, so this collection could not be read. Try again.');
+  expect(await fits(page)).toBe(true);
+  await shots(page, testInfo, 'collection-failing');
+  const [again] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === s.collection.failing),
+    page.getByRole('link', { name: 'Try again.' }).click(),
+  ]);
+  expect(again.status()).toBe(503);
+});

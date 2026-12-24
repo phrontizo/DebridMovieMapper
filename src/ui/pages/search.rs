@@ -107,7 +107,7 @@ fn more_markup(query: &str, pages: u32, found: &Found, with_year: bool, retried:
 
 /// The card for a hit: the library's when it knows the title, with the viewer's progress when they
 /// list it, and otherwise one that says the library does not hold it.
-fn card_for(hit: &Hit, library: &Library) -> Card {
+pub(super) fn card_for(hit: &Hit, library: &Library) -> Card {
     if let Some(card) = library.card(hit.key.clone()) {
         return card;
     }
@@ -204,8 +204,13 @@ fn search_page(
     )
 }
 
-fn library_unreadable(ctx: &Ctx, e: &crate::error::AppError) -> Response<Body> {
-    warn!("The search page could not read the library: {e}");
+/// The page that says the library could not be read, for the page the log calls `asker`.
+pub(super) fn library_unreadable(
+    ctx: &Ctx,
+    asker: &str,
+    e: &crate::error::AppError,
+) -> Response<Body> {
+    warn!("{asker} could not read the library: {e}");
     message(
         StatusCode::SERVICE_UNAVAILABLE,
         Some(&ctx.user),
@@ -243,7 +248,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
-        Err(e) => return library_unreadable(&ctx, &e),
+        Err(e) => return library_unreadable(&ctx, "The search page", &e),
     };
     let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
     let pages = pages_of(form.as_ref().and_then(|f| f.get("pages")));
@@ -290,7 +295,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         // The library names a title it knows from the records, so read it again.
         library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
             Ok(library) => library,
-            Err(e) => return library_unreadable(&ctx, &e),
+            Err(e) => return library_unreadable(&ctx, "The search page", &e),
         };
     }
     if hits.is_empty() {

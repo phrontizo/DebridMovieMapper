@@ -179,8 +179,9 @@ pub async fn ensure_title_within(
     ensure(store, tmdb, media_type, tmdb_id, now, young, Some(wait)).await
 }
 
-/// [`ensure_title_within`] for a title's own page, which shows the next episode, the season
-/// coming, the trailer and the watched count out of the aired episodes. It also fetches again a
+/// [`ensure_title_within`] for a title's own page, which needs the next episode, the season
+/// coming, the trailer, the aired episodes the watched count is out of and the collection a film
+/// is in. It also fetches again a
 /// record written before those were fetched, and one whose next episode has aired since
 /// (`current_for_page`). The list rules and the other pages use [`ensure_title`] or
 /// [`ensure_title_within`], so neither costs them a request.

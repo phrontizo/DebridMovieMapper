@@ -2026,7 +2026,7 @@ mod tests {
     }
 
     /// A collection's films come in order of release whatever order TMDB lists them in, those with
-    /// no date last and in TMDB's order among themselves.
+    /// no date last. Films of one date, or with none, keep TMDB's order among themselves.
     #[tokio::test]
     async fn a_collections_films_come_in_order_of_release() {
         let cairo = collection_from(
@@ -2056,6 +2056,17 @@ mod tests {
         .unwrap();
         assert_eq!(film_ids(&undated), [5, 8, 2]);
         assert_eq!((undated.overview.as_str(), undated.poster_path), ("", None));
+
+        let same_day = collection_from(
+            r#"{"id":7,"name":"C","parts":[
+                {"id":8,"title":"B","release_date":"2020-01-01"},
+                {"id":5,"title":"C","release_date":"2020-01-01"},
+                {"id":6,"title":"A","release_date":"2020-01-01"},
+                {"id":9,"title":"D","release_date":"2019-12-31"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(film_ids(&same_day), [9, 8, 5, 6]);
     }
 
     /// Of what TMDB lists in a collection, only a film with a name counts, and each film once.

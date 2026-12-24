@@ -1606,6 +1606,32 @@ table.points .under p {
   max-width: 44rem;
 }
 
+/* A collection's page: under its name how many films it has, dim as a card's secondary lines are,
+   then TMDB's summary, as wide as a title's, then the films. */
+.collection h1 {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.collection > .notice {
+  margin-top: var(--space-3);
+}
+
+.collection .count {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--size-small);
+}
+
+.collection .overview {
+  max-width: 44rem;
+  margin: var(--space-3) 0 0;
+}
+
+.collection .toolbar {
+  margin-top: var(--space-4);
+}
+
 .box {
   margin-top: var(--space-5);
   padding: var(--space-3) var(--space-4);

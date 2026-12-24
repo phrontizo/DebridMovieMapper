@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-72 pages, 1276 controls on them, 760 presses.
+73 pages, 1300 controls on them, 775 presses.
 
 ## signin
 
@@ -345,6 +345,29 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Link "Harbour of Glass (1998)" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
 | Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbours&pages=2&did=added&title=m.303#card-m-303 | "Search"; notice: "Harbour of Glass is on your list."; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Done: says the title is on the list |
 | Link "More results" | GET /ui/search?q=harbours&pages=2&again=1 | 200 | /ui/search?q=harbours&pages=2&again=1#card-m-303 | "Search"; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Refused (asks TMDB again for more of what was found) |
+
+## collection
+
+In the `household` scenario, signed in as the admin: 24 controls, 15 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Grid" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
+| Button "Rows" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
+| Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Link "Harbour of Glass (1998)" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.303#card-m-303 | "Harbour Collection"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
+| Link "Harbour Bells Not in the library" (Harbour Bells (2011), hidden from a screen reader) | GET /ui/title/m/304 | 200 | /ui/title/m/304 | "Harbour Bells (2011)" | Done: shows the page it names |
+| Link "Harbour Bells (2011)" (Harbour Bells (2011)) | GET /ui/title/m/304 | 200 | /ui/title/m/304 | "Harbour Bells (2011)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Bells (2011)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.304#card-m-304 | "Harbour Collection"; notice: "Harbour Bells is on your list." | Done: says the title is on the list |
+| Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Link "Harbour Master (2018)" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.301#card-m-301 | "Harbour Collection"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
+| Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/collection/9001?did=kept&title=m.101#card-m-101 | "Harbour Collection"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=removed&title=m.101#card-m-101 | "Harbour Collection"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 
 ## title-listed
 

@@ -52,6 +52,8 @@ export const householdPages = [
   // The view of two pages of a search whose second page TMDB refuses, which falls back to the first
   // and says so above "More results" (finding 47 of the follow-up).
   page('search-more-failing', (s) => `/ui/search?q=${s.searches.more_failing}&pages=2`),
+  // TMDB's collection of four films, one of which the admin lists.
+  page('collection', (s) => s.collection.path),
   ...TITLES.map((key) => page(`title-${key.replaceAll('_', '-')}`, (s) => s.titles[key].path)),
   // A copy's page, which only an admin is given: the item DMM could not identify, and the copy
   // with a file a person corrected. Then the screens of a change of that copy's film file: the

@@ -411,8 +411,11 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
     The line above it says how many titles TMDB has for the search, such as "Showing 40 of 3,004 titles that match.".
     It lands on the last title before the new ones; with a year in the search, while there are more titles of that year, that is the last of them, in the middle of the list, the new ones of that year follow it, and what the words alone found comes again below them, with any new ones of those at the end.
   When nothing matches, the page says "Nothing matches that. Check the spelling, or try the title in its original language.", or, when the search ends in a year, "Nothing matches that. Try it without the year, or in its original language."; an IMDB id TMDB knows no title for gets "Nothing matches that number. Try the title's name."
-  A search, an add, a title's page and its check of what can be fetched each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
+  A search, an add, a title's page, its check of what can be fetched and a collection's page each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
   When TMDB gives no answer, the search asks you to try again in a minute; when it gives no answer for a later page, the list keeps the pages it read, says so above the count, and "More results" asks again.
+- A collection's page, at `/ui/collection/` followed by the collection's number on TMDB, lists the films TMDB groups together, such as the three of The Cairo Trilogy, in order of release.
+  It shows TMDB's summary, how many films there are and their years, and you can add each film to your list from its card.
+  DMM asks TMDB each time the page opens, so it always shows the films TMDB lists now; when TMDB gives no answer, the page says so and offers to try again.
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
   A title someone keeps forever, or a show that is still running, is never listed.

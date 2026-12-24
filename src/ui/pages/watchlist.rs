@@ -188,9 +188,9 @@ fn entry_in<'a>(
 /// service or one a person started watching before its details are read. The list is named by a
 /// lookup of the user `user` names, the viewer's own when it names none or the viewer. A `user`
 /// that is not shaped as a user id or names no user, a read that fails, and a `did` or a `title`
-/// the pages do not know, draw nothing. The library, My watchlist, the search page and a title's
-/// page draw it; the notice carries its title, so that a page with cards draws it in the title's
-/// card when it has one (`html::place_notice`, finding 42 of the follow-up).
+/// the pages do not know, draw nothing. The library, My watchlist, the search page, a collection's
+/// page and a title's page draw it; the notice carries its title, so that a page with cards draws
+/// it in the title's card when it has one (`html::place_notice`, finding 42 of the follow-up).
 pub(crate) async fn list_notice(
     ctx: &Ctx,
     query: Option<&str>,
