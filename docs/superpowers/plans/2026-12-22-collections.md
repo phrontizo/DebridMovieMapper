@@ -32,7 +32,7 @@ A new module, `ui/collection_search.rs`, finds the collections a search shows, b
 - When the person's watch state cannot be read, the page cannot tell which films they have watched, so it draws no button and says "Your progress could not be read just now." Each card keeps its own button.
 - A search takes the first three collections whose names match, then leaves out those of one film. It does not look for a fourth in their place.
 - A collection in a search is a row with a small poster, its name and its line, in a list of its own. The Grid and Rows switch does not change it.
-- While TMDB is slow the search page waits for the collections up to its 15 seconds, even when the films came sooner (rule 15 gives them one limit).
+- While TMDB is slow the search page waits for the collections at most 2 seconds after the films came, and never past its 15 seconds (rule 15, changed on 24 December 2026; this plan first gave them the whole 15).
 
 ## Review focus
 

@@ -314,7 +314,7 @@ The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or 
 `all_fetch_misses` returns them as a map, and `record_fetch_miss` adds one miss and stamps the time in one transaction.
 `record_no_imdb_id` does the same for a try that found no IMDB id, recording a mark; a miss counts from one over a record of the other kind, and a mark counts on from the highest-counted mark of the slot's title, on whichever of its slots, and from one when the title has none (`FetchMiss::after`).
 A row either of them cannot decode is written over as a first miss or mark and its slot is logged at warn, so it cannot stop that slot's back-off for good.
-`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops every mark of a slot's title in one transaction and leaves its misses and its rows that do not decode, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
+`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops every mark of a slot's title in one transaction and leaves its misses and its rows that do not decode, and `clear_fetch_misses_for` drops, for each title it is given and in one transaction, a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
 `episode_of_slot` reads an `episode_slot` key back into the show's TMDB id, the season and the episode, and gives `None` for a film's slot or a key of any other shape.
 The `episode_plans` table holds an `EpisodePlan` per show as JSON, keyed by the show's TMDB id in decimal: the episodes the episode monitor last planned to fetch for it, and when (`tasks.md`).
 `ensure_schema` creates it when the database is opened, with no schema bump.

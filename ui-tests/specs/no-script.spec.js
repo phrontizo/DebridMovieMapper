@@ -344,6 +344,18 @@ test('a form posts and redirects', async ({ page, context }) => {
   await expect(card.getByRole('button', { name: 'Remove' })).toBeVisible();
 });
 
+test("a collection's button posts and redirects", async ({ page, context }) => {
+  // A household of its own, since the test changes a list the file's other tests share.
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  const { path } = h.collection;
+  await page.goto(at(h, path));
+  const added = await answer(page, 'POST', `${path}/add`, () => page.getByRole('button', { name: 'Add the 3 films not on your list' }).click());
+  expect(added).toEqual({ status: 303, location: `${path}?added=303%2C304%2C301` });
+  await expect(page.getByRole('status')).toHaveText('Added 3 films to your list.');
+  await expect(page.getByRole('button', { name: /^Add/ })).toHaveCount(0);
+});
+
 test("My watchlist's filters work as plain links, and a removal under one comes back to it", async ({ page, context }) => {
   // A household of its own, since the test changes a list the file's other tests share.
   const h = await start('household');

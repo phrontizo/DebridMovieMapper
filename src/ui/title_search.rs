@@ -276,7 +276,7 @@ pub(crate) async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
     match store.put_titles_if_absent(stubs).await {
         Ok(written) => written > 0,
         Err(e) => {
-            warn!("The search results' title records could not be stored: {e}");
+            warn!("The title records of what TMDB found could not be stored: {e}");
             false
         }
     }

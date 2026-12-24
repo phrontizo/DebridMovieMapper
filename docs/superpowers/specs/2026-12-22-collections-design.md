@@ -70,7 +70,7 @@ The Cairo Trilogy
 12. At most three are shown (my call): TMDB has 112 for "love".
 13. A collection is shown only when its name holds every word typed, ignoring case, accents and punctuation (my call). TMDB also answers "dune" with The Princess Diaries Collection.
 14. A year at the end of the search is left out when looking for collections.
-15. TMDB's search does not say how many films a collection has, so each one shown costs one more request. The collections share the search's time limit. One whose count does not come in time is shown without it, and when the search for collections fails, the films and shows are drawn as today.
+15. TMDB's search does not say how many films a collection has, so each one shown costs one more request. The collections share the search's time limit. Once the films and shows are there, the page waits at most 2 seconds more for the collections (my call, 24 December 2026). One whose count does not come in time is shown without it, and when the search for collections fails, the films and shows are drawn as today.
 16. A collection of one film is not shown in a search (my call).
 17. A search by IMDB number shows no collections.
 

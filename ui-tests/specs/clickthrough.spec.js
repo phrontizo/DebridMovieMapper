@@ -246,6 +246,13 @@ const LEADS_TO = [
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },
   { says: 'says the title is on the list', when: post('/ui/list/add'), holds: listNotice(/ is (back )?on (your|.+'s) list\.$/) },
+  {
+    // The rest of a collection's films leads back to the collection, which counts what it added.
+    says: 'says how many films it added',
+    when: post(/^\/ui\/collection\/\d+\/add$/),
+    holds: (a, c, w) =>
+      (a.noticeGood && fresh(a, w) && /^Added (1 film|\d+ films) to your list\.$/.test(a.notice)) || `no notice says it: ${a.notice ?? 'none'}`,
+  },
   { says: 'says the title is off the list', when: post('/ui/list/remove'), holds: listNotice(/ is off (your|.+'s) list\.$/) },
   {
     says: 'says the title is kept forever',

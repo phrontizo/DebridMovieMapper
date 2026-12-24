@@ -1627,6 +1627,12 @@ async fn show(
                     }
                     div.about {
                         p.kind { (kind) }
+                        @if let Some(collection) = record.as_ref().and_then(|r| r.collection.as_ref()) {
+                            p.part-of {
+                                "Part of "
+                                a href=(super::collection::collection_path(collection.id)) { (collection.name) }
+                            }
+                        }
                         @if let Some(text) = &yours {
                             p.progress { (text) }
                         }
@@ -6371,6 +6377,53 @@ mod tests {
         assert!(body.contains(heading), "{body}");
         assert!(body.contains(r#"<p class="kind">Film</p>"#), "{body}");
         reads_as_a_page_should(&body);
+    }
+
+    /// A film in a TMDB collection says which under its kind, in a line that leads to the
+    /// collection's page. The wording test gives the page leave to say the collection's name and
+    /// nothing more.
+    #[tokio::test]
+    async fn a_films_page_names_its_collection() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let record = |collection: Option<&str>| TitleRecord {
+            title: "Alpha".into(),
+            imdb_id: Some("tt0000002".into()),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            collection: collection.map(|name| crate::tmdb_client::CollectionRef {
+                id: 1729197,
+                name: name.into(),
+            }),
+            ..Default::default()
+        };
+        for (id, name, drawn) in [
+            (2, "The Cairo Trilogy", "The Cairo Trilogy"),
+            (
+                3,
+                "Love & <b>War</b> Collection",
+                "Love &amp; &lt;b&gt;War&lt;/b&gt; Collection",
+            ),
+        ] {
+            r.store
+                .put_title(MediaType::Movie, id, record(Some(name)))
+                .await
+                .unwrap();
+            let (_, body) = r.page(&format!("/ui/title/m/{id}")).await;
+            let line = format!(
+                r#"<p class="kind">Film</p><p class="part-of">Part of <a href="/ui/collection/1729197">{drawn}</a></p>"#
+            );
+            assert!(body.contains(&line), "{line}: {body}");
+            crate::ui::html::wording::assert_wording_naming(&body, &[name]);
+        }
+        for media_type in [MediaType::Movie, MediaType::Show] {
+            let path = crate::ui::html::title_path(&(media_type.clone(), 4));
+            r.store
+                .put_title(media_type, 4, record(None))
+                .await
+                .unwrap();
+            let (_, body) = r.page(&path).await;
+            assert!(!body.contains("Part of"), "{path}: {body}");
+        }
     }
 
     /// A show TMDB lists 14 regular episodes of, 8 of them aired, as the owner reported. A viewer

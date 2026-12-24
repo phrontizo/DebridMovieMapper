@@ -71,7 +71,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `setup.rs` | First-start setup |
 | `jellyfin_sync.rs` | Jellyfin watch state, Webhook events |
 | `jellyfin_move.rs` | The move to another Jellyfin server, and writing the stored watch state to a new server |
-| `ui/` | The web UI under `/ui` |
+| `ui/` | The web UI under `/ui`: a module for each page in `ui/pages/`, and what several of them share, such as the search for titles (`title_search.rs`) and the TMDB collections a search shows (`collection_search.rs`) |
 | `jellyfin_client.rs` | Optional Jellyfin client |
 | `torrents.rs` | `TorrentRecord`: a torrent's record, the placements of its files and the view of it as one title's copy, `TitleCopy`; `Origin` |
 | `corrections.rs` | `Correction`: what a person said a file of a release is, found again in either debrid service's listing; what a release's corrections moved away from a title (`away_from`) |

@@ -226,6 +226,37 @@ pub struct TitleCard {
     pub next_episode: Option<NextEpisode>,
     /// The YouTube id of the title's trailer, when TMDB lists one.
     pub trailer_key: Option<String>,
+    /// The collection a film is in; `None` for a show.
+    pub collection: Option<CollectionRef>,
+}
+
+/// The collection a film is in, from its `belongs_to_collection`. It is stored in a title record
+/// (`titles::TitleRecord`), so its fields follow the rule on stored types in `store.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CollectionRef {
+    pub id: u64,
+    /// Never blank.
+    pub name: String,
+}
+
+/// A collection as TMDB lists it now.
+#[derive(Debug, Clone)]
+pub struct Collection {
+    pub id: u64,
+    /// Empty when TMDB gives none.
+    pub name: String,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    /// In order of release, those with no date last.
+    pub films: Vec<TmdbSearchResult>,
+}
+
+/// A collection a search found. TMDB's search does not say how many films it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionFound {
+    pub id: u64,
+    pub name: String,
+    pub poster_path: Option<String>,
 }
 
 /// A show's next episode, from TMDB's `next_episode_to_air`. It is stored in a title record
@@ -551,6 +582,44 @@ impl TmdbClient {
             })
             .await?;
         Ok(parse_title_card(&v, kind))
+    }
+
+    /// The collection `id` as TMDB lists it now, from `/collection/{id}`. A number TMDB has no
+    /// collection for is an error that [`error_is_permanent`] holds for. An answer with no list of
+    /// films is a transient one, as in [`Self::season_episodes`].
+    pub async fn collection(&self, id: u64) -> Result<Collection, reqwest::Error> {
+        let url = format!("{}/collection/{}", self.base_url, id);
+        let v = self
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
+            })
+            .await?;
+        parse_collection(&v, id).ok_or_else(|| {
+            crate::provider::synthetic_bad_gateway(b"TMDB's answer for a collection holds no films")
+        })
+    }
+
+    /// The collections TMDB finds for `words`, in its order: the first page of
+    /// `/search/collection`. An answer with no list of results is an error, as in
+    /// [`Self::collection`]. A failure is not counted by [`track_search_failures`], which is about
+    /// identifying a title.
+    pub async fn search_collections(
+        &self,
+        words: &str,
+    ) -> Result<Vec<CollectionFound>, reqwest::Error> {
+        let url = format!("{}/search/collection", self.base_url);
+        let v = self
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client
+                    .get(&url)
+                    .query(&[("api_key", key), ("query", words)])
+            })
+            .await?;
+        parse_collections_found(&v).ok_or_else(|| {
+            crate::provider::synthetic_bad_gateway(
+                b"TMDB's answer to a search for collections holds no results",
+            )
+        })
     }
 
     /// Fetch a poster image from the image host. A plain GET with the client's timeout: the CDN has
@@ -1080,13 +1149,7 @@ fn parse_trailer_key(v: &serde_json::Value) -> Option<String> {
 /// Parse a TMDB `/movie/{id}` or `/tv/{id}` response (with `external_ids` and `videos` appended)
 /// into a [`TitleCard`]. Missing fields become empty; an empty IMDB id or poster path is `None`.
 pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaType) -> TitleCard {
-    let text = |key: &str| {
-        v.get(key)
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(String::from)
-    };
+    let text = |key: &str| text_field(v, key);
     let is_show = matches!(kind, crate::vfs::MediaType::Show);
     let (name_key, date_key) = if is_show {
         ("name", "first_air_date")
@@ -1127,7 +1190,72 @@ pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaTyp
         last_season,
         next_episode: is_show.then(|| parse_next_episode(v)).flatten(),
         trailer_key: parse_trailer_key(v),
+        collection: v
+            .get("belongs_to_collection")
+            .filter(|_| !is_show)
+            .and_then(parse_collection_ref),
     }
+}
+
+/// The text of `v` under `key`, trimmed; `None` when it has none or a blank one.
+fn text_field(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+}
+
+/// A film's `belongs_to_collection`, when it has an id and a name.
+fn parse_collection_ref(v: &serde_json::Value) -> Option<CollectionRef> {
+    Some(CollectionRef {
+        id: v.get("id")?.as_u64()?,
+        name: text_field(v, "name")?,
+    })
+}
+
+/// Parse TMDB's `/collection/{id}` into the collection `id`. Its films are the `parts` that decode
+/// as a search result and have a name, each id once and none that TMDB marks as a show, in order of
+/// release. Those with no date come last, and films of one day, or with none, keep TMDB's order.
+/// `None` when there is no array of parts.
+fn parse_collection(v: &serde_json::Value, id: u64) -> Option<Collection> {
+    let parts = v.get("parts")?.as_array()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut films: Vec<TmdbSearchResult> = parts
+        .iter()
+        .filter(|part| part.get("media_type").and_then(|t| t.as_str()) != Some("tv"))
+        .filter_map(|part| serde_json::from_value::<TmdbSearchResult>(part.clone()).ok())
+        .filter(|film| !film.title.trim().is_empty() && seen.insert(film.id))
+        .collect();
+    films.sort_by_cached_key(|film| {
+        let date = film.release_date.as_deref().unwrap_or("").trim();
+        (date.is_empty(), date.to_string())
+    });
+    Some(Collection {
+        id,
+        name: text_field(v, "name").unwrap_or_default(),
+        overview: text_field(v, "overview").unwrap_or_default(),
+        poster_path: text_field(v, "poster_path"),
+        films,
+    })
+}
+
+/// Parse TMDB's `/search/collection` into the collections it found, in its order. A result with no
+/// id or no name is left out. `None` when there is no array of results.
+fn parse_collections_found(v: &serde_json::Value) -> Option<Vec<CollectionFound>> {
+    let found = v
+        .get("results")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            Some(CollectionFound {
+                id: row.get("id")?.as_u64()?,
+                name: text_field(row, "name")?,
+                poster_path: text_field(row, "poster_path"),
+            })
+        })
+        .collect();
+    Some(found)
 }
 
 /// An entry of a show's `seasons`: its number, 0 when it has none.
@@ -1376,6 +1504,8 @@ mod tests {
         refused(client.show_season_numbers(1).await.unwrap_err());
         refused(client.season_episodes(1, 1).await.unwrap_err());
         refused(client.show_season_counts(1).await.unwrap_err());
+        refused(client.collection(1).await.unwrap_err());
+        refused(client.search_collections("Films").await.unwrap_err());
         for tv in [false, true] {
             let (outcome, failed) = track_search_failures(async {
                 if tv {
@@ -1851,6 +1981,182 @@ mod tests {
         assert_eq!(card.imdb_id.as_deref(), Some("tt1727587"));
         assert_eq!(card.trailer_key.as_deref(), Some("eRsGyueVLvQ"));
         assert_eq!(server.requests().len(), 1);
+    }
+
+    /// A film's card holds the collection TMDB names for it, when that has an id and a name. A
+    /// show has none, whatever its answer holds.
+    #[test]
+    fn parse_title_card_reads_the_collection_of_a_film() {
+        let of = |answer: &str, kind: MediaType| {
+            parse_title_card(&serde_json::from_str(answer).unwrap(), kind).collection
+        };
+        let in_one = r#"{"title":"Eagles of the Republic",
+            "belongs_to_collection":{"id":1729197,"name":"The Cairo Trilogy"}}"#;
+        assert_eq!(
+            of(in_one, MediaType::Movie),
+            Some(CollectionRef {
+                id: 1729197,
+                name: "The Cairo Trilogy".into()
+            })
+        );
+        assert_eq!(of(in_one, MediaType::Show), None);
+        for in_none in [
+            r#"{"title":"A","belongs_to_collection":null}"#,
+            r#"{"title":"A"}"#,
+            r#"{"title":"A","belongs_to_collection":{"id":7,"name":"  "}}"#,
+            r#"{"title":"A","belongs_to_collection":{"id":7}}"#,
+            r#"{"title":"A","belongs_to_collection":{"name":"The Cairo Trilogy"}}"#,
+        ] {
+            assert_eq!(of(in_none, MediaType::Movie), None, "{in_none}");
+        }
+    }
+
+    /// The collection 7 a client reads when TMDB answers `body` for it.
+    async fn collection_from(body: &str) -> Result<Collection, reqwest::Error> {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![("/collection/7?api_key=k", Reply::json(body))]).await;
+        TmdbClient::with_base_url("k".into(), server.base_url.clone())
+            .unwrap()
+            .collection(7)
+            .await
+    }
+
+    fn film_ids(collection: &Collection) -> Vec<u64> {
+        collection.films.iter().map(|f| f.id).collect()
+    }
+
+    /// A collection's films come in order of release whatever order TMDB lists them in, those with
+    /// no date last. Films of one date, or with none, keep TMDB's order among themselves.
+    #[tokio::test]
+    async fn a_collections_films_come_in_order_of_release() {
+        let cairo = collection_from(
+            r#"{"id":7,"name":"The Cairo Trilogy","overview":"Three films.","poster_path":"/c.jpg",
+                "parts":[
+                {"id":4,"title":"Eagles of the Republic","release_date":"2025-08-15","media_type":"movie"},
+                {"id":9,"title":"The Fourth","release_date":"","media_type":"movie"},
+                {"id":1,"title":"The Nile Hilton Incident","release_date":"2017-08-25","media_type":"movie"},
+                {"id":3,"title":"Cairo Conspiracy","release_date":"2022-05-20","media_type":"movie"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(film_ids(&cairo), [1, 3, 4, 9]);
+        assert_eq!(
+            (cairo.id, cairo.name.as_str(), cairo.overview.as_str()),
+            (7, "The Cairo Trilogy", "Three films.")
+        );
+        assert_eq!(cairo.poster_path.as_deref(), Some("/c.jpg"));
+
+        let undated = collection_from(
+            r#"{"id":7,"name":"C","overview":null,"poster_path":null,"parts":[
+                {"id":8,"title":"Later","release_date":null},
+                {"id":2,"title":"Sooner"},
+                {"id":5,"title":"Dated","release_date":"2020-01-01"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(film_ids(&undated), [5, 8, 2]);
+        assert_eq!((undated.overview.as_str(), undated.poster_path), ("", None));
+
+        let same_day = collection_from(
+            r#"{"id":7,"name":"C","parts":[
+                {"id":8,"title":"B","release_date":"2020-01-01"},
+                {"id":5,"title":"C","release_date":"2020-01-01"},
+                {"id":6,"title":"A","release_date":"2020-01-01"},
+                {"id":9,"title":"D","release_date":"2019-12-31"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(film_ids(&same_day), [9, 8, 5, 6]);
+    }
+
+    /// Of what TMDB lists in a collection, only a film with a name counts, and each film once.
+    #[tokio::test]
+    async fn a_part_with_no_name_a_repeat_or_a_show_is_left_out() {
+        let collection = collection_from(
+            r#"{"id":7,"name":"C","parts":[
+                {"id":1,"title":"A","media_type":"movie"},
+                {"id":1,"title":"A","media_type":"movie"},
+                {"id":2,"title":null,"media_type":"movie"},
+                {"id":3,"name":"C","media_type":"tv"},
+                {"id":4,"title":"D","media_type":"movie"},
+                {"id":5,"title":" ","media_type":"movie"},
+                {"id":6,"media_type":"movie"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(film_ids(&collection), [1, 4]);
+    }
+
+    /// TMDB's 404 for a number it has no collection for is a verdict on that number: it is asked
+    /// once, and the caller can tell it from an outage.
+    #[tokio::test]
+    async fn a_collection_tmdb_does_not_know_is_a_permanent_error() {
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let e = tmdb.collection(7).await.unwrap_err();
+        assert!(error_is_permanent(&e), "{e}");
+        assert_eq!(server.requests(), ["/collection/7?api_key=k"]);
+    }
+
+    /// An answer with no list in it is a failed read, for a collection and for a search, so it
+    /// never passes for a collection of no films or a search that found nothing.
+    #[tokio::test]
+    async fn a_collection_answer_with_no_list_is_an_error_and_an_empty_list_is_not() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let e = collection_from(r#"{"id":7,"name":"C"}"#).await.unwrap_err();
+        assert!(!error_is_permanent(&e), "{e}");
+        let empty = collection_from(r#"{"id":7,"name":"C","parts":[]}"#).await;
+        assert!(empty.unwrap().films.is_empty());
+
+        let server = spawn(vec![
+            ("/search/collection?api_key=k&query=a", Reply::json("{}")),
+            (
+                "/search/collection?api_key=k&query=b",
+                Reply::json(r#"{"results":[]}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let e = tmdb.search_collections("a").await.unwrap_err();
+        assert!(!error_is_permanent(&e), "{e}");
+        assert!(tmdb.search_collections("b").await.unwrap().is_empty());
+    }
+
+    /// A search for collections asks TMDB once, with the words as they are given, and keeps
+    /// TMDB's order. A result with no name or no id is left out.
+    #[tokio::test]
+    async fn a_search_for_collections_reads_its_first_page() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let target = "/search/collection?api_key=k&query=cairo+trilogy";
+        let server = spawn(vec![(
+            target,
+            Reply::json(
+                r#"{"page":1,"total_pages":2,"total_results":23,"results":[
+                    {"id":1729197,"name":"The Cairo Trilogy","poster_path":"/c.jpg"},
+                    {"id":11,"name":" ","poster_path":null},
+                    {"name":"No number"},
+                    {"id":12,"name":"Cairo Trilogy","poster_path":null}]}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let found = tmdb.search_collections("cairo trilogy").await.unwrap();
+        assert_eq!(
+            found,
+            [
+                CollectionFound {
+                    id: 1729197,
+                    name: "The Cairo Trilogy".into(),
+                    poster_path: Some("/c.jpg".into()),
+                },
+                CollectionFound {
+                    id: 12,
+                    name: "Cairo Trilogy".into(),
+                    poster_path: None,
+                },
+            ]
+        );
+        assert_eq!(server.requests(), [target]);
     }
 
     #[tokio::test]

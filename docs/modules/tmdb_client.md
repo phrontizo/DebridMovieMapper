@@ -30,6 +30,7 @@ TMDB's reference for the find documents the five arrays of its answer and not th
 For a show the card carries the next episode, from `next_episode_to_air`, when that has a season, an episode and a real date.
 It carries the YouTube id of a trailer from the appended videos: the first YouTube trailer TMDB marks official, else the first YouTube trailer, in TMDB's order.
 A key that is not made of a YouTube id's characters, or is longer than 20, is passed over (`is_youtube_key`), because the key goes into a link.
+For a film it carries the collection the film is in, a `CollectionRef` with TMDB's id and name, from `belongs_to_collection` when that has both (`parse_title_card_reads_the_collection_of_a_film`).
 A movie's year comes from `release_date` and a show's from `first_air_date`.
 A movie has no status, no episode count and no aired count.
 A show's `episode_count` is the sum of `seasons[].episode_count` over seasons numbered above 0, and `None` when the response lists no seasons.
@@ -49,6 +50,14 @@ A show with nothing aired gives season 0 with none more to air, and the season a
 A season listed with no count counts 0.
 For both, an answer with no list in it is an error that `error_is_permanent` counts as transient, so it never passes for a season or a show with nothing in it, and an empty list is an empty answer (`an_answer_with_no_list_is_an_error_and_an_empty_list_is_not`).
 Cinemeta names episodes by these ids, and `renumber.rs` calls both functions to draw a show's translation (`renumber.md`).
+`collection(id)` reads `/collection/{id}` into a `Collection`: its name, overview and poster path, and its films as search results.
+The films come in order of release, those with no date last, and films TMDB gives the same date, or none, keep its order (`a_collections_films_come_in_order_of_release`).
+A part that does not decode, has no name or is marked as a show is left out, and so is a film listed a second time (`a_part_with_no_name_a_repeat_or_a_show_is_left_out`).
+`error_is_permanent` holds for the 404 TMDB answers a number it has no collection for (`a_collection_tmdb_does_not_know_is_a_permanent_error`).
+`search_collections(words)` gives the first page of `/search/collection` as `CollectionFound`s, in TMDB's order: the id, name and poster path of each, leaving out one with no id or no name (`a_search_for_collections_reads_its_first_page`).
+TMDB does not say there how many films a collection has.
+A failed search for collections is an error to its caller and does not count for `track_search_failures`.
+For both reads an answer with no list in it is a transient error, as for a season (`a_collection_answer_with_no_list_is_an_error_and_an_empty_list_is_not`).
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.
