@@ -67,8 +67,14 @@ The swap writes the slot, and with that the pick has ended (`store.md`), also wh
 When the debrid service fails to delete the picked copy, the release found ranks above it and keeps the slot, and a later scan deletes the picked copy as the duplicate (`a_pick_whose_delete_fails_once_goes_with_the_next_scan`, `a_pick_that_can_never_be_deleted_costs_one_add`).
 On the film path the picked copy alone sets the bar, and the swap replaces the pick and every copy that is no upgrade on it.
 A better copy, such as one in a set that rule 40 keeps for another film, does not set the bar and is not replaced.
-It stays beside the new copy, though, and once the swap has ended the pick, dedup would remove the new copy if the better one ranks at least as high.
-So a release that would lose to a copy above the pick is not staged ("Nothing is staged that dedup would remove again", below), and the pick keeps its slot (ruling 13 of the releases plan, `the_pick_is_judged_against_its_own_score`).
+When a release turns up that may replace a pick and a better copy is in the library already, nothing is fetched and that copy takes the slot (rule 12 of the points design, `give_to_a_better_copy`, `the_pick_is_judged_against_its_own_score`, `a_better_copy_takes_the_slot_of_a_pick_when_a_release_may_replace_it`).
+The film path, both episode phases, a pack in place of a pack and consolidation ask so once they have a release that improves on the pick and that it did not pass over.
+So a pick ends no sooner than when the release itself would have replaced it.
+The copy is the one the selection repoint would choose if nobody had picked (`selection::better_copy_than_the_pick`), and it must be checked, of no ruled-out kind and not of a release the pick passed over.
+A copy nobody has read, an unchecked one, a dub, one with the wrong sound, one turned away and one on "Never" take no slot, and the release is judged as if they were not asked (`no_other_copy_takes_the_slot_of_a_pick`).
+The write ends the pick, and dedup then deletes the picked copy as the duplicate.
+Of a picked pack only the pick of that episode ends: the pack stays for the others.
+The pick of an episode other than the one it was made on can end on the first day, for a release the list of that one never held, as it could before (`the_pick_of_one_episode_of_a_pack_ends_for_a_release_its_list_never_held`).
 Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`, `a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade`).
 While the cached file lists cannot be read, nothing is staged (`may_stage`, `no_pick_is_replaced_while_the_file_lists_cannot_be_read`).
 The per-episode phases already judge an episode at the copy its slot names, which is the pick.
@@ -91,9 +97,10 @@ A picked pack goes as any other pack does: whole for a pack that covers it ("A p
 It stays in the account for an episode that nothing found may take, and serves that one alone (`a_picked_pack_on_never_is_replaced_though_it_stays_for_another_episode`, `a_pack_found_that_falls_short_for_one_episode_costs_no_file_of_it`).
 No scan gives a slot back to a copy of a ruled-out kind while an allowed one holds it, so a picked copy that could not be deleted costs one add in all (`a_picked_pack_on_never_that_stays_gets_no_slot_back`, `a_consolidation_of_picks_on_never_whose_deletes_fail_is_made_once`).
 The pick passed over every release the list ranked, so it stays while only those are allowed, while the candidate is not ready, and when it fails its probe (`a_pick_on_never_stays_while_every_allowed_release_was_passed_over`, `a_pick_on_never_stays_while_the_candidate_is_not_ready`, `a_pick_on_never_stays_when_the_candidate_fails_its_probe`).
-Its replacement costs no better copy: another copy of the film goes with it only where the new one makes it redundant, and no release is staged that such a copy would make redundant itself (`a_pick_of_a_resolution_on_never_costs_no_better_copy_beside_it`).
-Another copy of a ruled-out kind goes with it (`another_copy_on_never_is_pruned_with_the_pick`), and so does an allowed copy that is worse than the release (`a_pick_on_never_beside_an_allowed_copy_is_replaced_with_it`).
-Dedup still keeps the picked copy and deletes an allowed one beside it, as for any pick, until the pass finds a release (`a_pick_of_a_resolution_on_never_goes_once_beside_an_allowed_copy`).
+Its replacement costs no better copy: another copy of the film goes with it only where the new one makes it redundant, and beside any allowed copy no release is staged, since that copy takes the slot (`a_pick_of_a_resolution_on_never_costs_no_better_copy_beside_it`).
+Another copy of a ruled-out kind goes with it (`another_copy_on_never_is_pruned_with_the_pick`).
+Every allowed copy beside such a pick would serve before it, so dedup keeps each of them, and the best takes the slot once a release turns up (`a_pick_of_a_resolution_on_never_goes_once_beside_an_allowed_copy`).
+Where that release is worth the step over the copy, the copy is upgraded on a later pass as any other.
 A picked pack that serves an episode's slot and is on "Never" holds back no single, where an allowed one does for its points (`a_pick_on_never_serving_an_episode_does_not_hold_back_a_singleton`, `a_singleton_s_upgrade_moves_no_slot_off_a_better_2160p_copy`).
 When the picks cannot be read, the pass visits no title.
 The steps that go on without them (`decided_if_read`) then read the tables no more that pass, so the warning is not repeated at each, while a title's visit still reads them again (`a_pass_whose_picks_cannot_be_read_warns_once`).

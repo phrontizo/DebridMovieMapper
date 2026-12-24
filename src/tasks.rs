@@ -3519,8 +3519,9 @@ pub(crate) struct DedupPlan {
 /// makes no other copy redundant, and any copy that is not turned away makes it so when the
 /// languages of the two files allow it (below): it stays beside a copy nobody has read, and when it
 /// passed also beside one that did not, or that states no wanted language where it does. A copy a
-/// live mark names for the slot serves it better than any other, so it makes every other copy of it
-/// redundant, and its torrent is never removed. Nor is a torrent turned away for something it
+/// live mark names for the slot holds it, and its torrent is never removed. It makes every other copy
+/// of it redundant that would not serve before it without the pick (rule 12 of the points design,
+/// [`WeighedCopy::would_serve_before_the_pick`]). Nor is a torrent turned away for something it
 /// holds while a `selection` slot names it: it keeps serving until its slots have moved to
 /// replacements. An open pick's copy serves nothing here, so it is neither removed nor makes the
 /// copy it is to replace redundant before the pick job swaps it in. A torrent with a file an admin
@@ -3589,7 +3590,7 @@ pub(crate) fn plan_dedup(
 ///
 /// Copies are compared as [`plan_dedup`] compares them under `decided`: a copy turned away for what
 /// it holds serves it worse than any other copy, a live mark's copy serves its slot better than any
-/// other, an open pick's copy serves nothing, and the languages of the two files come before their
+/// that would not serve before it without the pick, an open pick's copy serves nothing, and the languages of the two files come before their
 /// quality.
 pub(crate) fn needed_torrents(
     records: &[(String, crate::torrents::TorrentRecord)],
@@ -3781,7 +3782,9 @@ pub(crate) fn irreplaceable_torrents(
         let is_moved = slot.is_some_and(|entry| is_staged(&entry.hash));
         left.iter().any(|(staged, copies)| {
             let takes_the_place = |new: &WeighedCopy, old: &WeighedCopy| {
-                if *staged && is_moved && old.serves {
+                // The swap of a pick replaces every file the torrent holds of it, a better one too
+                // (rule 12 of the points design).
+                if *staged && is_moved && (old.serves || new.picked) {
                     !new.turned_away
                         && !old.newly_wrong
                         && crate::languages::may_replace(new.standing, old.standing)
@@ -3908,7 +3911,7 @@ struct WeighedCopy {
     /// that is not (rule 25 of the releases design).
     turned_away: bool,
     /// A live mark names the torrent for the film's or the episode's slot, and it is not turned
-    /// away for it: it serves it better than any other copy (rule 18).
+    /// away for it: it holds the slot whatever stands beside it (rule 18).
     picked: bool,
 }
 
@@ -4023,7 +4026,8 @@ impl WeighedCopy {
     /// turned away for it never does, and none does as well as a picked one. Nor does one whose
     /// sound and subtitles do not let it cost `mine` ([`crate::languages::may_replace`]): a copy
     /// with the wrong sound, one nobody has read or a kept one never does, and one that did not pass
-    /// does not serve as well as one that did. A picked copy does as well as any other left.
+    /// does not serve as well as one that did. A picked copy does as well as any other left that
+    /// would not serve before it without the pick ([`Self::would_serve_before_the_pick`]).
     /// Otherwise it does when both files were read for their picture (rule 19 of the points design),
     /// its rank is the same or better, it is no copy DMM cannot check beside a checked one that a
     /// slot would not leave for it (ruling 37 of the points plan,
@@ -4038,9 +4042,27 @@ impl WeighedCopy {
             && !mine.picked
             && !mine.newly_wrong
             && crate::languages::may_replace(self.standing, mine.standing)
-            && (self.picked
+            && ((self.picked && !mine.would_serve_before_the_pick(self))
                 || wrong_sound
                 || ((mine.turned_away || ranks_as_high) && (!self.dub || mine.dub)))
+    }
+
+    /// Whether this copy would serve its film or episode before the picked copy `pick` if nobody
+    /// had picked that, as the selection repoint gives a slot
+    /// ([`crate::selection::plan_selection_repoints`]). A pick costs no such copy its place (rule 12
+    /// of the points design). A file nobody has read may turn out to be one, so it counts as one
+    /// until it is read, and so does a copy beside a pick whose own file is still to be read.
+    fn would_serve_before_the_pick(&self, pick: &WeighedCopy) -> bool {
+        use crate::languages::Standing;
+        if self.turned_away {
+            return false;
+        }
+        if self.standing == Standing::Due || self.weight.is_due() {
+            return true;
+        }
+        let by_points = || pick.weight.is_due() || self.weight.takes_slot_from(&pick.weight);
+        !self.dub
+            && crate::languages::takes_slot(self.standing, pick.standing).unwrap_or_else(by_points)
     }
 }
 
@@ -11745,8 +11767,10 @@ mod tests {
         ))
     }
 
-    /// Decision 20 of the releases plan: a live mark makes its copy the best for its slot, so a
-    /// better copy of the film is the one removed, unless it holds another kept title.
+    /// Decision 20 of the releases plan: a live mark holds its slot, so a better copy of the film
+    /// never costs the picked one its place. Nor does the pick cost a better copy its place, alone or
+    /// in a set (rule 12 of the points design). A copy that is no better goes for the pick, unless it
+    /// holds another kept title.
     #[test]
     fn a_picked_copy_is_kept_over_a_better_one() {
         let records = recs(vec![
@@ -11768,26 +11792,27 @@ mod tests {
             vec![(crate::store::movie_slot(SKYFALL), "pick")],
             &[],
         );
-        assert_eq!(dedup_decided(&records, &kept, &slots, &picked), ["better"]);
+        assert!(dedup_decided(&records, &kept, &slots, &picked).is_empty());
 
-        // A better copy that also holds another kept film stays for it.
-        let records = recs(vec![
-            (
-                "pick",
-                films(Origin::Fetched, &[(SKYFALL, qs(1080, 3_000))]),
-            ),
-            (
-                "set",
-                films(
-                    Origin::AddedDirectly,
-                    &[(SKYFALL, qs(2160, 8_000)), (QUANTUM, qs(2160, 8_000))],
+        for (of_the_set, goes) in [(qs(2160, 8_000), false), (qs(1080, 3_000), true)] {
+            let records = recs(vec![
+                (
+                    "pick",
+                    films(Origin::Fetched, &[(SKYFALL, qs(1080, 3_000))]),
                 ),
-            ),
-        ]);
-        assert!(
-            dedup_decided(&records, &[movie(SKYFALL), movie(QUANTUM)], &slots, &picked).is_empty()
-        );
-        assert_eq!(dedup_decided(&records, &kept, &slots, &picked), ["set"]);
+                (
+                    "set",
+                    films(
+                        Origin::AddedDirectly,
+                        &[(SKYFALL, of_the_set), (QUANTUM, qs(2160, 8_000))],
+                    ),
+                ),
+            ]);
+            let both = [movie(SKYFALL), movie(QUANTUM)];
+            assert!(dedup_decided(&records, &both, &slots, &picked).is_empty());
+            let removed = dedup_decided(&records, &kept, &slots, &picked);
+            assert_eq!(removed == ["set"], goes, "{removed:?}");
+        }
     }
 
     /// Decision 20: a copy of an open pick is left alone. It is not removed, and it does not make
@@ -20597,10 +20622,10 @@ mod dedup_owned_tests {
         .await;
     }
 
-    /// Rule 18 through the store: the copy a live mark names is kept, and the better copy of the
-    /// film is the one deleted.
+    /// Rule 18 of the releases design and rule 12 of the points design through the store: the copy a
+    /// live mark names is kept, and so is the better copy of the film, which the pick passed over.
     #[tokio::test]
-    async fn dedup_keeps_the_picked_copy_and_deletes_the_better_one() {
+    async fn dedup_keeps_the_picked_copy_and_the_better_one() {
         let (store, deleted, torrents, provider) = fixture().await;
         store
             .put_selection(
@@ -20632,12 +20657,13 @@ mod dedup_owned_tests {
             app.config.get().dedup_remove_duplicates,
         )
         .await;
-        assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(store.get_owned("better".into()).await.is_some());
         assert!(store.get_owned("worse".into()).await.is_some());
     }
 
     /// Rule 12 of the points design: dedup keeps a pick marked by the build before "Never" replaced
-    /// the highest resolution in its slot like any other, and deletes the better copy.
+    /// the highest resolution in its slot like any other, and keeps the better copy beside it.
     #[tokio::test]
     async fn dedup_keeps_a_pick_of_the_build_before_in_its_slot() {
         let (store, deleted, torrents, provider) = fixture().await;
@@ -20667,7 +20693,8 @@ mod dedup_owned_tests {
             app.config.get().dedup_remove_duplicates,
         )
         .await;
-        assert_eq!(*deleted.lock().unwrap(), vec!["t_better".to_string()]);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(store.get_owned("better".into()).await.is_some());
         assert!(store.get_owned("worse".into()).await.is_some());
         assert_eq!(
             store.get_selection(movie_slot(27205)).await.unwrap().hash,
