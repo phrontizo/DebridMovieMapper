@@ -484,7 +484,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
 
     // Prefer an explicit `\d{3,4}p` resolution over a bare `4k`/`uhd` tag REGARDLESS of position: a
     // plain leftmost `captures()` would read a "4K Remastered" tag preceding an actually-`1080p`
-    // release as 2160 (then wrongly exclude it under a 1080 ceiling). Take the first digit resolution
+    // release as 2160 (then wrongly exclude it with 2160p on "Never"). Take the first digit resolution
     // if any; otherwise fall back to a `4k`/`uhd` bareword → 2160.
     let resolution = {
         let mut digit_res = None;

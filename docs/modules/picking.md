@@ -12,6 +12,7 @@ It holds the `PickScope`, the release's hash in lower case, what the release hol
 `check_put_off_at`, also `#[serde(default)]`, is when the request was first put off (below).
 A build that had a highest resolution also stored `over_the_cap`, in a request and in a mark, for a release picked above it; this build reads past the field and does not write it (rule 12 of the points design, `store.md`).
 A pick of a release of a ruled-out kind is stored like any other, since whether a kind is ruled out is asked each time it matters.
+When an admin goes back to a build with a highest resolution while such a pick above it is still waiting, that build fails the pick with "the search no longer offers this release", and only the pick is lost.
 A `PickScope` is the title (`torrents::TitleRef`) and, for a show, the episode searched.
 `key` gives its key in `pick_requests`: `m|<id>` for a film, and `s|<id>|<season>|<episode>` for an episode.
 There is one request per key.

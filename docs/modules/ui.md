@@ -485,7 +485,7 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 | debrid | "The debrid service and release search settings are saved and in use from now." |
 | tmdb | "The TMDB key is saved and in use from now." |
 | jellyfin | "The Jellyfin settings are saved and in use from now." |
-| quality | "The quality settings are saved. They apply from the next run of each job." |
+| quality | "The language settings are saved. They apply from the next run of each job." |
 | points | "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." |
 | library | "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." |
 | upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
@@ -556,7 +556,7 @@ The group "Points" stands after "Languages" and holds four tables, "Resolution",
 A row is a kind, with the points a new database starts with beside its name, its number and its tick "Never" (`the_group_shows_the_stored_points`).
 A kind's number asks for no number pad, since a phone's may have no minus.
 A sentence about a kind, and what is wrong with its number or its tick, stands on a line of its own under the kind's row, and the field's `aria-describedby` names it.
-The resolutions have one sentence between them, under the last of them, which every one of their fields names: "A resolution on Never is not fetched, and DMM replaces the copies it has of it." (rule 26).
+The resolutions have one sentence between them, under the last of them, which every one of their fields names: "A resolution on Never is not fetched, and the upgrade engine replaces the copies DMM has of it." (rule 26).
 Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
 
 A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).

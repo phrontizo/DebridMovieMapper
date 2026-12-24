@@ -7661,7 +7661,7 @@ async fn replace_wrong_sound_packs(
                 out.ended = PackPhase::Busy;
                 return out;
             }
-            PackReplaced::Waits => out.waiting = true,
+            PackReplaced::Waits => out.waiting.push(pack_hash.clone()),
             PackReplaced::Replaced | PackReplaced::Searched => {}
         }
     }
@@ -7672,16 +7672,16 @@ async fn replace_wrong_sound_packs(
 #[derive(Debug)]
 struct WrongSoundPacks {
     ended: PackPhase,
-    /// A pack waits for a later pass: a copy of it is being read, or a read of a file of its
+    /// The packs that wait for a later pass: a copy of it is being read, or a read of a file of its
     /// replacement gave no answer.
-    waiting: bool,
+    waiting: Vec<String>,
 }
 
 impl Default for WrongSoundPacks {
     fn default() -> Self {
         WrongSoundPacks {
             ended: PackPhase::Done,
-            waiting: false,
+            waiting: Vec::new(),
         }
     }
 }
@@ -7960,6 +7960,8 @@ async fn replace_pack(
         debug!("upgrade: tmdb {tmdb_id} s{season}: the readings could not be read; deferring");
         return PackReplaced::Deferred;
     };
+    // Asked before the first candidate that could be staged.
+    let mut kept: Option<KeptAfterSwap> = None;
     for cand in rank_cached_pack_candidates(&raws, &order, exclude_hashes, &readings) {
         let hash = cand.info_hash.to_ascii_lowercase();
         if search.blacklist.contains(&hash) {
@@ -8011,6 +8013,25 @@ async fn replace_pack(
             .await
             .is_some()
         {
+            continue;
+        }
+        // Ruling 29: nor one whose every episode has a copy in another torrent that dedup would
+        // keep in its place. The swap replaces this pack alone.
+        if kept.is_none() {
+            let others: Vec<String> = (exclude_hashes.iter())
+                .filter(|h| !h.eq_ignore_ascii_case(pack_hash))
+                .cloned()
+                .collect();
+            let staying = Staying {
+                torrents: &others,
+                ..Default::default()
+            };
+            let title = (MediaType::Show, tmdb_id);
+            let replaced = [pack_hash.to_string()];
+            let episodes = Replacing::Episodes(&rec.provides);
+            kept = Some(kept_after_swap(app, &title, &replaced, staying, episodes).await);
+        }
+        if (kept.as_ref()).is_some_and(|kept| !kept.worth_staging(tmdb_id, &cand, prefs)) {
             continue;
         }
         if being_read(app, &copies, idle_window).await {
@@ -8366,7 +8387,7 @@ async fn upgrade_show_episodes_and_packs(
             }
         }
     }
-    waiting |= whole.waiting;
+    waiting |= !whole.waiting.is_empty();
     if !tick.adopted.is_empty() {
         let current = current_show_hashes(app, tmdb_id).await;
         owned.retain(|(h, _)| current.contains(&h.to_ascii_lowercase()));
@@ -8816,7 +8837,8 @@ async fn upgrade_show_episodes_and_packs(
                     EpisodeUpgrade::Unsettled => searched = false,
                 }
             }
-            if searched && found_nothing {
+            // A pack that waits is searched for again by the next pass, not in a week.
+            if searched && found_nothing && !whole.waiting.contains(pack_hash) {
                 note_searched(app, pack_hash, path).await;
             }
         }
@@ -8833,6 +8855,9 @@ async fn upgrade_show_episodes_and_packs(
         // with none the episode monitor fetches the episode as a missing one, as for an episode
         // only a turned-away singleton serves.
         let mut served: Vec<((u32, u32), ServedFile)> = Vec::new();
+        // Those it serves with a file of a ruled-out kind whose week is not over. None is searched
+        // for, and a pack in place of this one has to improve on them too.
+        let mut in_their_week: Vec<((u32, u32), ServedFile)> = Vec::new();
         // The pack's file of each such episode that waits a week once a search for it found
         // nothing: one that was read and is unchecked, or is of a ruled-out kind. By episode.
         let mut waits_for: std::collections::BTreeMap<(u32, u32), String> = Default::default();
@@ -8887,7 +8912,12 @@ async fn upgrade_show_episodes_and_packs(
                 })
                 .unwrap_or((String::new(), Standing::Unjudged));
             // One nothing can read, such as an AVI, waits so too (ruling 52).
-            if goes || (q.unverified && stays_unchecked(standing, &q)) {
+            let waits_a_week = goes || (q.unverified && stays_unchecked(standing, &q));
+            let file = ServedFile {
+                quality: q,
+                standing,
+            };
+            if waits_a_week {
                 if !due_a_search(app, decided, pack_hash, &path, goes) {
                     debug!(
                         "upgrade: tmdb {tmdb_id} pack {} s{season}e{episode}: a replacement for its ruled-out kind or unchecked tracks was searched for less than a week ago",
@@ -8895,6 +8925,7 @@ async fn upgrade_show_episodes_and_packs(
                     );
                     if goes {
                         app.note_nothing_replaces(pack_hash, &path);
+                        in_their_week.push(((season, episode), file));
                     }
                     continue;
                 }
@@ -8903,10 +8934,6 @@ async fn upgrade_show_episodes_and_packs(
                     ruled_out.insert((season, episode));
                 }
             }
-            let file = ServedFile {
-                quality: q,
-                standing,
-            };
             served.push(((season, episode), file));
         }
         let prefs = &app.config.acquisition.prefs;
@@ -8921,7 +8948,7 @@ async fn upgrade_show_episodes_and_packs(
             ruled_out,
             searched: Default::default(),
             found_nothing: Default::default(),
-            a_pack_waits: false,
+            a_pack_waits: whole.waiting.contains(pack_hash),
         };
         for (i, ((season, episode), file)) in served.iter().cloned().enumerate() {
             if worth_searching
@@ -8963,11 +8990,13 @@ async fn upgrade_show_episodes_and_packs(
             // Rule 24: a pack that improves on every file replaces the pack whole. Asked only of a
             // pack each episode of which is among those served here, with a file that was read and
             // is due a search, or has a slot that names another copy in the account, which it keeps
-            // (ruling 53 of the points plan).
+            // (ruling 53 of the points plan). A file of a ruled-out kind counts in its week too,
+            // since the weeks of a pack's files can start on different days. The pack is looked for
+            // among what this search found.
+            let bars: Vec<_> = served.iter().chain(&in_their_week).cloned().collect();
             let ask_for_a_pack = i == 0
                 && !packs.is_empty()
-                && serves_the_rest_elsewhere(app, tmdb_id, (pack_hash, rec), &served, &present)
-                    .await;
+                && serves_the_rest_elsewhere(app, tmdb_id, (pack_hash, rec), &bars, &present).await;
             if ask_for_a_pack {
                 let may_go = may_replace_whole(app, decided, tmdb_id, pack_hash, rec).await;
                 if let Some(season) = may_go {
@@ -8987,7 +9016,7 @@ async fn upgrade_show_episodes_and_packs(
                         hash: pack_hash,
                         rec,
                         season,
-                        bars: served.clone(),
+                        bars,
                         found: Some((episode, packs)),
                     };
                     match replace_pack(app, pack_search, target, &mut tick.adopted).await {
@@ -9019,6 +9048,28 @@ async fn upgrade_show_episodes_and_packs(
             (tick.not_singles).extend(found_to_be_packs(app, (tmdb_id, season), &raws));
             ranked
                 .retain(|cand| !(tick.not_singles).contains(&cand.info_hash.to_ascii_lowercase()));
+            // Ruling 29, as in phase (a): the bar says nothing of a better copy of the episode in
+            // another torrent, which the swap leaves.
+            if !ranked.is_empty() {
+                let others: Vec<String> = (owned.iter())
+                    .filter(|(h, copy)| {
+                        h != pack_hash && copy.provides.contains(&(season, episode))
+                    })
+                    .map(|(h, _)| h.clone())
+                    .collect();
+                let kept = kept_after_swap(
+                    app,
+                    &(MediaType::Show, tmdb_id),
+                    &[],
+                    Staying {
+                        torrents: &others,
+                        ..Default::default()
+                    },
+                    Replacing::Episodes(&[(season, episode)]),
+                )
+                .await;
+                ranked.retain(|cand| kept.worth_staging(tmdb_id, cand, prefs));
+            }
             if ranked.is_empty() {
                 // A search that failed says nothing of what there is.
                 if !answered && i == 0 {
@@ -15888,7 +15939,62 @@ mod tests {
         }
     }
 
-    /// The candidates after a dropped one are tried: the next release replaces the copy of a
+    /// The next release is taken in the pass that dropped the one before it. Both are HEVC by their
+    /// names. The first is read as H.264, which costs 50 points here, so a copy that arrives during
+    /// its check makes it redundant. The second has more points than that copy.
+    #[tokio::test]
+    async fn a_release_dropped_before_its_swap_is_followed_by_the_next_in_the_same_pass() {
+        for holding in [Holding::Film, Holding::Episode, Holding::Pack] {
+            let case = format!("{holding:?}");
+            let episodes = &[E1, E2][..holding.slots().len()];
+            let held = |hash: &'static str, quality: QualitySummary| match holding {
+                Holding::Film => film_copy_at(hash, SET_FILM, quality, english()),
+                _ => {
+                    let files = episodes.iter().map(|&e| (e, quality.clone(), english()));
+                    let (_, record, reads) = Shelf::episodes(&files.collect::<Vec<_>>());
+                    (hash.to_string(), record, reads)
+                }
+            };
+            let copies = [
+                held("hold", q2160_remux()),
+                held("harrived", hevc(q1080_bluray())),
+            ];
+            let offers = ["hfirst", "hsecond"].map(|hash| {
+                let name = "1080p.BluRay.REMUX";
+                match holding {
+                    Holding::Film => offer(FILM_WANTED, hash, name, english()),
+                    Holding::Episode => offer(episode_wanted(E1), hash, name, english()),
+                    Holding::Pack => pack_offer(hash, name, &in_english_pack(episodes)),
+                }
+            });
+            let shelf = Shelf::with_slots(by_name(&copies), offers.into()).await;
+            let store = &shelf.app.store;
+            store.forget_torrent("harrived".into()).await.unwrap();
+            let arrived = Box::new(copies[1].1.clone());
+            let arrives = Meanwhile::ACopyArrives("harrived", arrived);
+            shelf.prober.meanwhile(store, arrives);
+            for index in 0..episodes.len() {
+                let url = match holding {
+                    Holding::Pack => pack_file_url("hfirst", index),
+                    _ => "https://cdn/hfirst".to_string(),
+                };
+                let h264 = crate::points::Codec::H264;
+                shelf.prober.codecs.lock().unwrap().insert(url, h264);
+            }
+            shelf
+                .change_config(|c| c.acquisition.prefs.points.h264.points = -50)
+                .await;
+            shelf.pass().await;
+            let holds = shelf.holds().await;
+            assert_eq!(shelf.added(), ["hfirst", "hsecond"], "{case}: {holds:?}");
+            assert_eq!(holds, ["harrived", "hsecond"], "{case}");
+            for slot in holding.slots() {
+                assert_eq!(shelf.serves(slot).await, "hsecond", "{case}");
+            }
+        }
+    }
+
+    /// A release dropped so on an earlier pass is skipped, and the next one replaces the copy of a
     /// resolution on "Never".
     #[tokio::test]
     async fn the_release_after_a_dropped_one_is_tried() {
@@ -18341,6 +18447,131 @@ mod tests {
                 let (holds, slots) = left_of(&shelf, &season(3)).await;
                 assert_eq!(holds, ["hbetter", "hnew"], "{case}");
                 assert_eq!(slots, ["hnew", "hnew", "hbetter"], "{case}");
+            }
+        }
+    }
+
+    /// `days` days of `shelf`, whose search for each file of `hold` ages with them. Gives how many
+    /// searches were made, and each release added with its day.
+    async fn over_days(shelf: &Shelf, days: u64) -> (usize, Vec<(u64, String)>) {
+        let store = &shelf.app.store;
+        let (mut searches, mut added) = (0, Vec::new());
+        for day in 1..=days {
+            if day > 1 {
+                days_pass_in_memory(&shelf.app, 1);
+                let readings = store.all_readings().await.remove("hold");
+                for (path, reading) in readings.unwrap_or_default() {
+                    if let Some(at) = reading.searched_at {
+                        shelf.searched_ago(&path, now_secs() - at + DAY).await;
+                    }
+                }
+            }
+            shelf.asked();
+            let before = shelf.added().len();
+            shelf.day().await;
+            searches += shelf.asked().len();
+            let new = shelf.added().split_off(before);
+            added.extend(new.into_iter().map(|hash| (day, hash)));
+        }
+        (searches, added)
+    }
+
+    /// Rules 24 and 28: the files of a pack on "Never" can wait their weeks from different days,
+    /// here the first since yesterday, the second for 3 days and the third for 5. The first of them
+    /// that is due a search then asks for a pack for them all, picked or not. With nothing to be
+    /// had, or only a pack that lacks an episode, each file is still searched for once a week, and
+    /// that pack is added once.
+    #[tokio::test]
+    async fn a_pack_whose_files_wait_from_different_days_is_still_replaced_whole() {
+        let episodes = [E1, E2, E3];
+        // On day 3 the third file is due, on day 5 the second and on day 7 the first.
+        let whole = &in_english_pack(&episodes)[..];
+        let on_day_3 = vec![(3, "hnew".to_string())];
+        for (case, finds, days, expected) in [
+            ("a pack", Some(whole), 3, (1, on_day_3.clone())),
+            ("nothing", None, 30, (12, vec![])),
+            ("a pack short of one", Some(&whole[..2]), 30, (12, on_day_3)),
+        ] {
+            for picked in [true, false] {
+                let case = format!("{case}, picked: {picked}");
+                let held = Shelf::episodes(&episodes.map(|e| (e, q2160_remux(), english())));
+                // The search for any episode finds the pack.
+                let found = |files| {
+                    episodes.map(|e| Offer {
+                        wanted: episode_wanted(e),
+                        ..pack_offer("hnew", "1080p.BluRay", files)
+                    })
+                };
+                let offers = finds.map(found).into_iter().flatten().collect();
+                let shelf = Shelf::with_slots(vec![held], offers).await;
+                for (episode, ago) in episodes.into_iter().zip([1, 3, 5]) {
+                    if picked {
+                        pick(&shelf.app.store, slot_of(episode), "hold", &[]).await;
+                    }
+                    shelf
+                        .searched_ago(&Shelf::old_path(episode), ago * DAY)
+                        .await;
+                }
+                assert_eq!(over_days(&shelf, days).await, expected, "{case}");
+                let left = if days == 3 { "hnew" } else { "hold" };
+                let (holds, slots) = left_of(&shelf, &episodes).await;
+                assert_eq!(holds, [left], "{case}");
+                assert_eq!(slots, [left; 3], "{case}");
+            }
+        }
+    }
+
+    /// Ruling 29 in phase (a2) and for a pack in place of a pack: `hold`, a 2160p pack picked for
+    /// the first of its episodes, sits beside `hother`, a 1080p BluRay pack that holds both and a
+    /// third, and plays the others. Dedup would delete every release that is no better than that,
+    /// so of eight such singles and four such packs none is added on any of 30 days, and with no
+    /// pick neither. A better single or pack lasts, and is taken on the first day.
+    #[tokio::test]
+    async fn no_release_is_staged_for_a_pack_on_never_beside_a_better_copy_that_stays() {
+        let single_of = |hash: &str, name| offer(episode_wanted(E1), hash, name, english());
+        let pack_of = |hash: &str, name| pack_offer(hash, name, &in_english_pack(&[E1, E2]));
+        for best in [None, Some("a single"), Some("a pack")] {
+            for picked in [true, false] {
+                let case = format!("{best:?}, picked: {picked}");
+                let held = Shelf::episodes(&[E1, E2].map(|e| (e, q2160_remux(), english())));
+                let files = [E1, E2, E3].map(|e| (e, q1080_bluray(), english()));
+                let (_, other, reads) = Shelf::episodes(&files);
+                let mut offers: Vec<Offer> = (1..=8)
+                    .map(|n| single_of(&format!("hsingle{n}"), "1080p.WEB-DL"))
+                    .chain((1..=4).map(|n| pack_of(&format!("hpack{n}"), "1080p.WEB-DL")))
+                    .collect();
+                match best {
+                    Some("a single") => offers.push(single_of("hbest", "1080p.BluRay.REMUX")),
+                    Some(_) => offers.push(pack_of("hbest", "1080p.BluRay.REMUX")),
+                    None => {}
+                }
+                let shelf = Shelf::with_slots(vec![("hother", other, reads), held], offers).await;
+                let store = &shelf.app.store;
+                let on_hold = SelectionEntry {
+                    hash: "hold".into(),
+                    file_path: Shelf::old_path(E1),
+                };
+                store.put_selection(slot_of(E1), on_hold).await.unwrap();
+                if picked {
+                    pick(store, slot_of(E1), "hold", &[]).await;
+                }
+                let days = if best.is_some() { 1 } else { 30 };
+                let (searches, added) = over_days(&shelf, days).await;
+                let holds = shelf.holds().await;
+                if best.is_some() && picked {
+                    assert_eq!(added, [(1, "hbest".to_string())], "{case}");
+                    assert_eq!(shelf.serves(slot_of(E1)).await, "hbest", "{case}");
+                    assert_eq!(holds, ["hbest", "hother"], "{case}");
+                    continue;
+                }
+                assert_eq!(added, [], "{case}");
+                if best.is_none() {
+                    // One a day for the pack that stays, and one a week for the pick.
+                    assert_eq!(searches, if picked { 35 } else { 30 }, "{case}");
+                }
+                let holds_the_pick: &[&str] = &["hold", "hother"];
+                let left = &holds_the_pick[usize::from(!picked)..];
+                assert_eq!(holds, left, "{case}");
             }
         }
     }
@@ -23235,8 +23466,8 @@ mod tests {
 
     /// Rule 28 and ruling AC: a read that gives no answer defers the pack, which is neither
     /// blacklisted nor deleted from the search. The visit goes on to search for each file with
-    /// the wrong sound by itself, and notes the searches that found nothing. Once a week has gone
-    /// by, the next visit reads only the files it has no reading of.
+    /// the wrong sound by itself, and notes none of those searches. The visit of the next day reads
+    /// only the files it has no reading of.
     #[tokio::test]
     async fn a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing() {
         let episodes = season(3);
@@ -23257,8 +23488,7 @@ mod tests {
         assert_eq!(shelf.asked(), asked, "the pack, then each file by itself");
         for &episode in &episodes {
             let path = Shelf::old_path(episode);
-            assert!(shelf.searched(&path).await.is_some(), "{episode:?}");
-            shelf.searched_ago(&path, 8 * 86_400).await;
+            assert_eq!(shelf.searched(&path).await, None, "{episode:?}");
         }
         shelf.prober.silent.lock().unwrap().clear();
         shelf.day().await;
@@ -23268,8 +23498,9 @@ mod tests {
     }
 
     /// Ruling AC: a pack whose file never answers waits, and the rest of the show goes on. The
-    /// third episode, a single, gets its upgrade the same day, and the pack is not searched for
-    /// again before a week is out.
+    /// third episode, a single, gets its upgrade the same day. The pack is tried again on each of
+    /// the next two days, and after those three passes without an answer it is not searched for
+    /// before a week is out.
     #[tokio::test]
     async fn a_pack_whose_file_never_answers_waits_while_the_rest_of_the_show_goes_on() {
         let pair = [E1, E2];
@@ -23291,12 +23522,21 @@ mod tests {
         assert_eq!(holds, ["hnew3", "hold"]);
         assert_eq!(slots, ["hold", "hold", "hnew3"]);
         assert!(!shelf.blacklisted("hpack").await);
-        for day in 2..=3 {
+        // On day 4 the pack is passed over, and that search is the one that found nothing.
+        for (day, searched, times) in [
+            (2, true, 2),
+            (3, true, 3),
+            (4, true, 3),
+            (5, false, 3),
+            (6, false, 3),
+        ] {
             shelf.asked();
             shelf.day().await;
-            assert_eq!(shelf.added(), ["hpack", "hnew3"], "day {day}");
+            let added = shelf.added();
+            let packs = added.iter().filter(|h| *h == "hpack").count();
+            assert_eq!((packs, added.len()), (times, times + 1), "day {day}");
             let searched_e1 = shelf.asked().contains(&episode_wanted(E1));
-            assert!(!searched_e1, "day {day}: not before its time");
+            assert_eq!(searched_e1, searched, "day {day}");
         }
     }
 

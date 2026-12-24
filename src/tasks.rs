@@ -2265,8 +2265,8 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 /// (an axis the file name tags wins). The codec and the picture are read from the names of its
 /// folders too, before the torrent's ([`crate::release::NamedKinds`]). A resolution or a source
 /// neither name tags is recorded as 0 — UNKNOWN, the lowest at its resolution (see
-/// [`crate::points::is_unknown_quality`]), so a known cached release may replace it. A file ABOVE
-/// the resolution ceiling keeps its real resolution, whose points it is compared by like any other
+/// [`crate::points::is_unknown_quality`]), so a known cached release may replace it. A file of
+/// a resolution on "Never" keeps its real resolution, whose points it is compared by like any other
 /// (rule 26 of the points design).
 ///
 /// A summary is flagged `unverified` iff the file isn't MKV/MP4 — a container the probe can never
@@ -2366,8 +2366,8 @@ pub(crate) struct Backfilled {
 /// quality, which [`Store::place_unread`] gives to the title's copy once the scan places the files.
 ///
 /// A copy with NO quality, whatever its torrent's origin, takes the reading: one version 9 recorded
-/// before quality capture or as `None` for sitting above the ceiling, a fetched row the step to
-/// version 10 carried with a null quality, or a record waiting for TMDB to place its files.
+/// before quality capture or as `None` for sitting above the highest resolution, a fetched row the
+/// step to version 10 carried with a null quality, or a record waiting for TMDB to place its files.
 /// Without one it reads as unknown-lowest, and the upgrade engine would replace a 2160p copy with
 /// any release of a known kind.
 ///
@@ -2978,9 +2978,9 @@ pub(crate) async fn record_mirror_owned(
         }
     }
     // Copies with NO quality (mirrored before quality capture existed, recorded `None` for being
-    // above the ceiling, or carried by the step with none), and copies added directly with an axis
-    // an older parser left untagged, get their quality read from their file names, so the dedup
-    // pass that follows this one in the scan tick ranks them by what they really are.
+    // above the highest resolution, or carried by the step with none), and copies added directly
+    // with an axis an older parser left untagged, get their quality read from their file names, so
+    // the dedup pass that follows this one in the scan tick ranks them by what they really are.
     let infos: Vec<&crate::rd_client::TorrentInfo> =
         current_data.iter().map(|shown| &shown.info).collect();
     let backfilled = backfill_owned_quality(store, &records, &infos, stop).await;
@@ -7520,10 +7520,10 @@ mod tests {
     }
 
     /// Existing `quality: None` records (account-mirror copies recorded before their quality was
-    /// derived, or recorded `None` for being above the ceiling) get their quality re-derived from
-    /// their copy's own file — so an over-ceiling copy is recognised as such instead of reading as
-    /// unknown-lowest. Only `Verified` records with no quality are filled (the heal of an untagged
-    /// mirror quality has its own test).
+    /// derived, or recorded `None` for being above the highest resolution) get their quality
+    /// re-derived from their copy's own file, so a copy on "Never" is recognised as such instead of
+    /// reading as unknown-lowest. Only `Verified` records with no quality are filled (the heal of
+    /// an untagged mirror quality has its own test).
     #[tokio::test]
     async fn backfill_owned_quality_re_derives_missing_qualities_from_file_names() {
         let store = Store::in_memory();
@@ -17020,9 +17020,9 @@ mod reconcile_wanted_tests {
     }
 
     /// Review focus 3: a reconcile run fetches every title under the configuration it took when it
-    /// started. Two listed movies each have a 1080p and a 2160p release, and the ceiling is 1080p;
-    /// a save that raises it to 2160p lands during the first search, and the second movie is still
-    /// fetched under the 1080p ceiling.
+    /// started. Two listed movies each have a 1080p and a 2160p release, and 2160p is on "Never"; a
+    /// save that takes it off lands during the first search, and the second movie is still fetched
+    /// at 1080p.
     #[tokio::test]
     async fn a_reconcile_run_fetches_every_title_under_the_configuration_it_started_with() {
         use super::test_support::{candidate_at, SavesDuringSearch};
@@ -19046,8 +19046,8 @@ mod monitor_episodes_tests {
 
     /// Review focus 3: an episode monitor run fetches every episode under the configuration it
     /// took when it started. Show 7's two aired episodes each have a 1080p and a 2160p release,
-    /// and the ceiling is 1080p; a save that raises it to 2160p lands during the first search, and
-    /// the second episode is still fetched under the 1080p ceiling.
+    /// and 2160p is on "Never"; a save that takes it off lands during the first search, and the
+    /// second episode is still fetched at 1080p.
     #[tokio::test]
     async fn an_episode_run_fetches_under_the_configuration_it_started_with() {
         use super::test_support::{candidate_at, SavesDuringSearch};

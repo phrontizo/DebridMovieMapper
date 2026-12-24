@@ -362,8 +362,9 @@ It takes a pack that is `Verified`, holds one season and could be deleted by the
 Files of a ruled-out kind may stand beside those with the wrong sound, since neither is worth keeping (`a_pack_of_wrong_sound_and_ruled_out_files_is_replaced_by_one_pack`).
 It searches as pack correction does and shares its body (`replace_pack`), against a bar of unknown quality for the wrong sound (`a_russian_season_is_replaced_by_one_english_pack`, `a_russian_season_is_replaced_by_one_english_pack_at_a_lower_resolution`).
 A pack it does not replace goes on to phase (2) in the same visit, whose single searches note the files searched for (`with_no_pack_ready_its_episodes_are_replaced_one_at_a_time`).
-So does a pack whose replacement gives no answer to a read, or a copy of which is being played: that pack waits for a later visit, phase (2) searches for its files one at a time, the show's other episodes are upgraded, and a search that found nothing is noted as for any file (`a_pack_whose_file_never_answers_waits_while_the_rest_of_the_show_goes_on`).
-A pack replaced whole under rule 24 of the points design (below) waits the same way for a replacement that gives no answer, but the searches for its files are not noted as having found nothing, so the next pass looks again (`PackSearches::a_pack_waits`, `a_pack_found_that_holds_the_episode_twice_is_not_passed_over_for_half_a_reading`).
+So does a pack whose replacement gives no answer to a read, or a copy of which is being played: that pack waits for a later visit, phase (2) searches for its files one at a time, and the show's other episodes are upgraded.
+The searches for its files are not noted as having found nothing, so the next pass looks again, and once the replacement has given no answer in three passes the pack waits its week (`WrongSoundPacks::waiting`, `a_pack_whose_file_never_answers_waits_while_the_rest_of_the_show_goes_on`).
+A pack replaced whole under rule 24 of the points design (below) waits the same way for a replacement that gives no answer (`PackSearches::a_pack_waits`, `a_pack_found_that_holds_the_episode_twice_is_not_passed_over_for_half_a_reading`).
 A pack with a file that passes, or one an episode of which another copy serves, goes one file at a time (`a_pack_with_one_good_file_goes_one_at_a_time`, `a_pack_half_replaced_is_not_searched_for_as_a_pack`).
 So does a pack of two seasons, and one the swap could not delete, from the start (`a_pack_of_two_seasons_and_one_that_cannot_be_deleted_never_stage_a_pack`).
 
@@ -372,6 +373,7 @@ Every episode the old pack serves has to gain at least the step at its own file,
 When one does not, the episodes go one at a time (`a_pack_with_one_better_file_goes_one_episode_at_a_time`).
 Phase (2) asks this with what its search for the sample found, so it costs no search of its own.
 It asks only when the swap could delete the pack (`may_replace_whole`) and every file the pack serves was read, is kept by nobody and is due a search.
+A file of a ruled-out kind counts in its week too: it is not searched for, and it is among the files the new pack must improve on, since the weeks of a pack's files can start on different days (`a_pack_whose_files_wait_from_different_days_is_still_replaced_whole`).
 An episode whose slot names another copy in the account does not hold the pack back and keeps its slot (`serves_the_rest_elsewhere`, ruling 53 of the points plan, `a_pack_beside_a_better_single_is_replaced_whole`).
 The swap then deletes the old pack only when its own file of that episode is worth no more than a copy left ("The languages of a replaced copy", above).
 One the pack does not serve for any other reason does (`an_episode_left_out_for_another_reason_keeps_the_pack`).
@@ -460,19 +462,21 @@ Dedup ranks copies by what their files show, at `selection::served_quality`, and
 So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at least as high as the new one's, dedup deletes the new copy once its fresh window is over, and the next pass stages the same release again.
 A consolidation pack that ranks no higher than singles that all stay can do this.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
-Before the film pass, phase (1) and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
+Before the film pass, phases (1) and (2), a swap of one pack for another and consolidation stage a candidate, they ask `kept_after_swap` which of the torrents the swap would replace rule 40 keeps (`prunable_after_swap` over the pass's listing, `UpgradePass::listing`), and what dedup weighs in them of each film or episode the swap replaces, read from their records then.
 A candidate is not staged when each of those films or episodes has a copy in a kept torrent that makes the candidate's redundant, as dedup asks it (`KeptAfterSwap::worth_staging`, `points::Weight::makes_redundant`), and that is logged at debug.
 The candidate counts at its release's quality, or at its file's where DMM read it before, capped by the file the search result names.
 The film pass asks about the torrents the swap would replace, and with a live pick also counts each copy above the pick that dedup counts as serving, which the swap does not replace, as staying.
 Phase (1) asks about the singleton, and consolidation, before its first candidate of a season is staged, about each owned copy all of whose episodes are aired ones of the season, judged over those aired episodes.
 Consolidation counts the show's other copies of the season as staying too, since no pack of the season replaces them.
+Phase (2) counts the other copies of the episode as staying, and a swap of one pack for another those of each episode the old pack holds (`no_release_is_staged_for_a_pack_on_never_beside_a_better_copy_that_stays`).
+A pack is staged when one of those episodes has no such copy, and what it holds beyond them is not known yet and does not count.
 A copy turned away for the film or episode, or an open pick's copy, gives no rank, since dedup weighs neither against a new copy (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`).
 Nor does a copy whose file has the wrong sound or is unchecked, since dedup lets neither cost the new one, which passes its check (`a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
 The question deletes nothing, so it takes no lock: the swap asks rule 40 again under `AppState::redundant_removal`.
 A visit knows the languages of a release only once it is staged, so `apply_upgrade` asks again between the check and the swap, for a film, a single episode and a pack replaced whole, and consolidation asks the same once its pack is recorded (`judge_the_swap`, ruling V of the unread-files plan).
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
-When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `the_release_after_a_dropped_one_is_tried`).
-That happens when a better copy arrives in the account while the release is checked.
+When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `a_release_dropped_before_its_swap_is_followed_by_the_next_in_the_same_pass`, `the_release_after_a_dropped_one_is_tried`).
+That happens when a better copy arrives in the account while the release is checked, or when the file read is worse than the release's name says and a copy that stays is better than it.
 The engine remembers the dropped release for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.
 It is remembered for what it was found for: the film, the single of an episode, the pack in place of one pack, or the pack that gathers a season (`acquire::FoundFor`, `a_pack_found_that_was_dropped_for_one_pack_is_still_taken_for_another`).
 After the week it is tried again, since the copy it lost to may have gone (ruling 78 of the points plan, `a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`).

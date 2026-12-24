@@ -439,8 +439,8 @@ impl Points {
 
     /// Turn the highest resolution these points stand for to `to`, as an admin set it in a build
     /// without the points: "Never" on every resolution above `to`, and on none from the highest
-    /// allowed one up to it. The resolutions below keep what they have, and nothing changes where
-    /// the points stand for `to` already.
+    /// allowed one up to it, nor on `to` itself. The resolutions below keep what they have, and
+    /// nothing changes where the points stand for `to` already.
     pub(crate) fn turn_limit(&mut self, to: MaxResolution) {
         if self.limit() == to {
             return;
@@ -453,11 +453,9 @@ impl Points {
                 self.resolution_mut(of).never = false;
             }
         }
-        // Lowered to a resolution that was itself on "Never".
-        if self.limit() != to {
-            if let Some(of) = Resolution::of(to.height()) {
-                self.resolution_mut(of).never = false;
-            }
+        // Lowered to a resolution that was itself on "Never" (ruling 171).
+        if let Some(of) = Resolution::of(to.height()) {
+            self.resolution_mut(of).never = false;
         }
     }
 
@@ -1117,8 +1115,13 @@ mod tests {
             (vec![], To1080, vec![P2160, P1440]),
             (vec![P480], To720, vec![P2160, P1440, P1080, P480]),
             (vec![P2160], To720, vec![P2160, P1440, P1080]),
-            (vec![P720], To720, vec![P2160, P1440, P1080, P720]),
-            // The new limit itself is allowed.
+            // The new limit itself is allowed (ruling 171).
+            (vec![P720], To720, vec![P2160, P1440, P1080]),
+            (
+                vec![P2160, P1440, P720, P576, P480],
+                To720,
+                vec![P2160, P1440, P1080, P576, P480],
+            ),
             (vec![P1080, P720], To1080, vec![P2160, P1440, P720]),
         ] {
             let mut points = never_on(&was);
@@ -1132,9 +1135,13 @@ mod tests {
         }
     }
 
+    /// Ruling 171, over every set of resolutions and each limit: points that are turned stand for
+    /// the new limit, and that resolution is allowed. Points that stand for it already stay.
     #[test]
     fn a_limit_that_is_turned_is_the_one_the_points_stand_for() {
-        for ruled_out in every_set_of_resolutions() {
+        let sets: Vec<_> = every_set_of_resolutions().collect();
+        assert_eq!(sets.len(), 64);
+        for ruled_out in sets {
             let was = never_on(&ruled_out);
             for (to, _) in crate::config::MAX_RESOLUTION_WORDS {
                 let mut points = was.clone();
@@ -1142,7 +1149,10 @@ mod tests {
                 assert_eq!(points.limit(), to, "{ruled_out:?} to {to:?}");
                 if was.limit() == to {
                     assert_eq!(points, was, "{ruled_out:?}: nothing is turned");
+                    continue;
                 }
+                let of = AKind::Resolution(Resolution::of(to.height()).unwrap());
+                assert!(!points.is_never(of), "{ruled_out:?} to {to:?}");
             }
         }
     }

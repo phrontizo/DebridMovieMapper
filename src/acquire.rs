@@ -33,7 +33,7 @@ pub enum AcquireOutcome {
     /// This candidate was added and recorded `Pending`; `observe` resolves it (title check, probe)
     /// once its files appear.
     Pending(String),
-    /// No non-blacklisted candidate within the ceiling and filters could be added: none scraped or
+    /// No non-blacklisted candidate the filters let through could be added: none scraped or
     /// all filtered/blacklisted, every remaining candidate already in the account (rule 37) or, for
     /// a film, a release of several films none of whose files is named after it, the
     /// `MAX_ACQUIRE_ATTEMPTS` add attempts all spent, or the request names no episode for a show.
@@ -5137,8 +5137,8 @@ mod tests {
     }
 
     /// The engine takes its preferences from the configuration when it ranks, not from the
-    /// configuration it was built with: once the ceiling is raised to 2160p, the 2160p candidate the
-    /// 1080p ceiling left out ranks first, for `rank_candidates` and for `acquire`.
+    /// configuration it was built with: once 2160p is taken off "Never", the 2160p candidate that
+    /// was left out ranks first, for `rank_candidates` and for `acquire`.
     #[tokio::test]
     async fn the_engine_ranks_with_the_preferences_set_after_it_was_built() {
         let config = config_with(prefs(), 5, 1800, 600);
@@ -7804,7 +7804,7 @@ mod tests {
     }
 
     /// Rule 33: the set ranks first, yet the single film is fetched while one passes. The set is
-    /// fetched when the single's resolution is past the ceiling, or when it was rejected.
+    /// fetched when the single's resolution is on "Never", or when it was rejected.
     #[tokio::test]
     async fn a_set_is_fetched_only_when_no_single_film_release_passes() {
         let over_ceiling = RawCandidate {
@@ -10793,7 +10793,7 @@ mod tests {
     }
 
     /// A show request naming no episode — the shape of an account-mirror series record (and of an
-    /// over-ceiling pack replacement built from one).
+    /// replacement for a pack on "Never" built from one).
     fn episodeless_series_req() -> AcquireRequest {
         AcquireRequest {
             kind: MediaKind::Series,

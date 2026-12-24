@@ -60,8 +60,8 @@ pub(super) const LEAD: &str =
 const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
      it has, or stays without one until another release appears.";
 /// Beside the resolutions (rules 22 and 26).
-const RESOLUTION_HINT: &str =
-    "A resolution on Never is not fetched, and DMM replaces the copies it has of it.";
+const RESOLUTION_HINT: &str = "A resolution on Never is not fetched, and the upgrade engine \
+     replaces the copies DMM has of it.";
 /// Beside AV1 (rule 34).
 const AV1_HINT: &str = "Many players cannot play it.";
 /// Beside the two kinds of Dolby Vision.
@@ -1141,7 +1141,7 @@ mod tests {
              a release that is ready before one that is not, and then the one with the most \
              points. The upgrade engine replaces a copy in the library when a ready release scores \
              enough more. The languages and what an admin chose for a title come before the points.",
-            ">A resolution on Never is not fetched, and DMM replaces the copies it has of it.</p>",
+            ">A resolution on Never is not fetched, and the upgrade engine replaces the copies DMM has of it.</p>",
             ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
             "Many players cannot play it.",

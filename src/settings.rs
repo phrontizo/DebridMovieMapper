@@ -5215,7 +5215,8 @@ mod tests {
     }
 
     /// Rule 26: a limit an admin set in the build before is applied to the kept points when this
-    /// build starts again, and a "Never" the admin set on a lower resolution stays.
+    /// build starts again, and a "Never" the admin set on a lower resolution stays. A second trip
+    /// there and back does the same.
     #[tokio::test]
     async fn a_limit_turned_in_the_build_before_is_applied_to_the_kept_points() {
         for (word, never) in [
@@ -5243,6 +5244,18 @@ mod tests {
             assert_eq!(forward.points.as_ref().unwrap().remux.points, 90);
             assert_eq!(forward.quality.max_resolution, word);
             assert_eq!(load(&store).await.unwrap(), Some(forward));
+
+            // The build before reads the limit it was left with, and a second trip turns it back.
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let mut back: SettingsBefore = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.quality.max_resolution, word);
+            back.quality.max_resolution = "1080p".into();
+            saved_by_the_build_before(&store, &back).await;
+            let again = load_or_seed(&store, &env(&[])).await.unwrap();
+            let never = ["2160p", "1440p", "480p and lower"];
+            assert_eq!(never_fetched(&again), never, "{word} and back");
+            assert_eq!(again.points.as_ref().unwrap().remux.points, 90);
+            assert_eq!(again.quality.max_resolution, "1080p");
         }
     }
 

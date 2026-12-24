@@ -32,7 +32,7 @@ A build that does not know the field drops it when it writes the record.
 Every save therefore writes the points a second time, in the row `points_kept`, in the transaction that writes the record (`every_save_of_the_record_keeps_its_points`).
 When a later start finds a record without points, it takes them from that row (`going_back_and_forward_keeps_the_points`).
 A switch in the record that differs from what the kept points stand for was turned in the older build, so it is turned in them too, and every other kind and the step stay as kept (`the_kept_points_win_over_the_switches`).
-The highest resolution goes the same way: one raised or lowered there takes "Never" off the resolutions between or puts it on them, and a "Never" on 480p stays (`Points::turn_limit`, `a_limit_turned_in_the_build_before_is_applied_to_the_kept_points`).
+The highest resolution goes the same way: one raised or lowered there takes "Never" off the resolutions between or puts it on them, the resolution it names is allowed (ruling 171), and a "Never" on a lower one stays (`Points::turn_limit`, `a_limit_turned_in_the_build_before_is_applied_to_the_kept_points`).
 An older build that saved nothing leaves no mark, so coming forward again notes no change and gives no day of hold.
 
 A record can also hold points and a highest resolution that is not the one they stand for: a build that knew the points and still had the limit wrote it.
@@ -48,7 +48,7 @@ A kept row that does not decode is passed over with a warning, and one that cann
 When the filled record cannot be written, the start stops with "The points of the kinds of release could not be stored, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space."
 
 The record goes on holding `prefer_hevc`, `prefer_hdr` and `max_resolution` for a build that goes back.
-They are written as the points stand for them (`Points::switches`, `Points::limit`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has, and the highest resolution that is not on "Never" (`the_build_before_reads_a_record_with_points`).
+They are written as the points stand for them (`Points::switches`, `Points::limit`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has, and as the limit the greatest of 720p, 1080p and 2160p that is not above the highest allowed resolution, so 1080p where that is 1440p (`the_build_before_reads_a_record_with_points`).
 `load` and `to_config` derive the two switches the same way, and read the stored two only when there are no points.
 No page shows the two switches, so only an older build turns one, and the kept points then follow it when this build starts again (`Points::turn_switches`, `a_switch_turned_in_an_older_build_sets_its_points`).
 HEVC gets 15 or 0.
