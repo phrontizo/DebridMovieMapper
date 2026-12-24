@@ -3687,8 +3687,8 @@ pub(crate) fn plan_dedup(
 ///
 /// Copies are compared as [`plan_dedup`] compares them under `decided`: a copy turned away for what
 /// it holds serves it worse than any other copy, a live mark's copy serves its slot better than any
-/// that would not serve before it without the pick, an open pick's copy serves nothing, and the languages of the two files come before their
-/// quality.
+/// that would not serve before it without the pick, an open pick's copy serves nothing, and the
+/// languages of the two files come before their quality.
 pub(crate) fn needed_torrents(
     records: &[(String, crate::torrents::TorrentRecord)],
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
@@ -3747,7 +3747,9 @@ pub(crate) struct AfterTheSwap<'a> {
 /// ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that happens to be there
 /// costs no checked one. A copy left is one of a counting `Verified` record outside `replaced`, not
 /// turned away for the film or the episode, whose torrent is the staged one, or is there to serve
-/// and no open pick's. The hashes are lowercased.
+/// and no open pick's. One the staged copy makes redundant takes no place either, since the next
+/// scan deletes it: whether one copy may cost another does not carry over, as the last check of
+/// [`dedup_owned`] says. The hashes are lowercased.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3878,6 +3880,15 @@ pub(crate) fn irreplaceable_torrents(
             left.push((staged, copies_of(&hash, rec, !staged)));
         }
     }
+    // Whether the staged copy makes `new` redundant, another copy left of the same film or episode.
+    let goes_for_the_staged = |copy: &CopyOf, new: &[WeighedCopy]| {
+        let staged = left.iter().filter(|(staged, _)| *staged);
+        let mut staged = staged.filter_map(|(_, copies)| copies.get(copy)).flatten();
+        staged.any(|staged| {
+            let mut new = new.iter();
+            staged.serves && new.all(|new| !new.protects_its_torrent_from(staged))
+        })
+    };
     let replaceable = |copy: &CopyOf, old: &[WeighedCopy]| {
         let slot = slots.get(copy.slot().as_str());
         let is_moved = slot.is_some_and(|entry| is_staged(&entry.hash));
@@ -3895,6 +3906,7 @@ pub(crate) fn irreplaceable_torrents(
             };
             copies.get(copy).is_some_and(|new| {
                 !new.is_empty()
+                    && (*staged || !goes_for_the_staged(copy, new))
                     && new
                         .iter()
                         .all(|new| old.iter().all(|old| takes_the_place(new, old)))
@@ -4131,13 +4143,14 @@ impl WeighedCopy {
     /// with the wrong sound, one nobody has read or a kept one never does, and one that did not pass
     /// does not serve as well as one that did. A picked copy does as well as any other left that
     /// would not serve before it without the pick ([`Self::would_serve_before_the_pick`]).
-    /// Otherwise it does when both files were read for their picture (rule 19 of the points design),
-    /// its rank is the same or better, it is no copy DMM cannot check beside a checked one that a
-    /// slot would not leave for it (ruling 37 of the points plan,
-    /// [`crate::points::Weight::makes_redundant`]), and it is no dub unless `mine` is one too. A `mine` turned
-    /// away or with the wrong sound ranks below every other copy, and with the wrong sound it is
-    /// worse than any dub, except in the day after a file of a torrent added by hand was read with
-    /// it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
+    /// Otherwise it does when both files were read for their picture, and for their sound while that
+    /// can make a difference (rules 19 and 40 of the points design), its rank is the same or better,
+    /// it is no copy DMM cannot check beside a checked one that a slot would not leave for it
+    /// (ruling 37 of the points plan, [`crate::points::Weight::makes_redundant`]), and it is no dub
+    /// unless `mine` is one too. A `mine` turned away or with the wrong sound ranks below every other
+    /// copy, and with the wrong sound it is worse than any dub, except in the day after a file of a
+    /// torrent added by hand was read with it ([`WeighedCopy::newly_wrong`]): then no copy serves as
+    /// well.
     fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
         let wrong_sound = mine.standing == crate::languages::Standing::WrongSound;
         let ranks_as_high = self.weight.makes_redundant(&mine.weight);
@@ -14013,6 +14026,146 @@ mod tests {
         let mut aac_first = no_dts.clone();
         aac_first.points.aac.points = 1;
         assert_eq!(of(&[both, stereo], &aac_first), ["stereo"]);
+    }
+
+    /// Rules 38 and 40 of the points design, as a swap deletes by them. The new copy states no
+    /// language, so it costs the copy it replaced nothing, and only the third copy may. That one does
+    /// by its better sound once both files were read for it, and at once while the sound counts for
+    /// nothing. An AVI costs the old copy its place by its resolution, but not where the new copy
+    /// costs it its own by a sound as good as the one its name gives.
+    #[test]
+    fn a_swap_deletes_the_old_copy_for_the_sound_of_another_once_that_was_read() {
+        use crate::points::Sound::{Dd, TrueHd};
+        let before_the_sound = |read: &Reading| {
+            let mut read = Reading {
+                sound_read: false,
+                ..read.clone()
+            };
+            for track in &mut read.tracks {
+                (track.format, track.channels) = (None, None);
+            }
+            read
+        };
+        let unstated = |sound| {
+            let mut read = heard(sound, None);
+            read.tracks[0].language = None;
+            read.tracks.remove(1);
+            read
+        };
+        let [dd, truehd] = [(Dd, 2), (TrueHd, 8)].map(|sound| heard(sound, None));
+        let [new_dd, new_truehd] = [(Dd, 2), (TrueHd, 8)].map(unstated);
+        let (mkv, avi) = ("Third.mkv", "Third.TrueHD.7.1.avi");
+        for (case, old, third, new, counts, stays) in [
+            (
+                "read",
+                &dd,
+                (mkv, Some(truehd.clone())),
+                &new_dd,
+                true,
+                false,
+            ),
+            (
+                "no better",
+                &truehd,
+                (mkv, Some(dd.clone())),
+                &new_dd,
+                true,
+                true,
+            ),
+            (
+                "third unread",
+                &dd,
+                (mkv, Some(before_the_sound(&truehd))),
+                &new_dd,
+                true,
+                true,
+            ),
+            (
+                "old unread",
+                &before_the_sound(&dd),
+                (mkv, Some(truehd.clone())),
+                &new_dd,
+                true,
+                true,
+            ),
+            (
+                "third unread, at 0",
+                &dd,
+                (mkv, Some(before_the_sound(&truehd))),
+                &new_dd,
+                false,
+                false,
+            ),
+            (
+                "old unread, at 0",
+                &before_the_sound(&dd),
+                (mkv, Some(truehd.clone())),
+                &new_dd,
+                false,
+                false,
+            ),
+            // The old copy is a 720p one beside an AVI, which costs it its place by its resolution.
+            ("an AVI", &dd, (avi, None), &new_dd, true, false),
+            (
+                "an AVI the new copy costs",
+                &dd,
+                (avi, None),
+                &new_truehd,
+                true,
+                true,
+            ),
+            (
+                "an AVI, new unread",
+                &dd,
+                (avi, None),
+                &before_the_sound(&new_truehd),
+                true,
+                false,
+            ),
+        ] {
+            let mut prefs = crate::languages::fixtures::prefs();
+            if counts {
+                (prefs.points.truehd.points, prefs.points.seven_one.points) = (30, 30);
+            }
+            let records = recs(vec![
+                (
+                    "old",
+                    skyfall_at("Old.mkv", if third.0 == avi { 720 } else { 1080 }),
+                ),
+                ("third", skyfall_at(third.0, 1080)),
+                ("new", skyfall_at("New.mkv", 1080)),
+            ]);
+            let mut rows = vec![
+                ("old", "Old.mkv", old.clone()),
+                ("new", "New.mkv", new.clone()),
+            ];
+            rows.extend(third.1.map(|read| ("third", third.0, read)));
+            let tables = crate::selection::DecidedTables {
+                judged: Judged::of(&records, &readings(rows), &Keeps::new(), &prefs),
+                ..Default::default()
+            };
+            let listing = listing_of(&records);
+            let entry = |hash: &str, path: &str| {
+                let (hash, file_path) = (hash.to_string(), path.to_string());
+                let slot = crate::store::movie_slot(SKYFALL);
+                [(slot, crate::store::SelectionEntry { hash, file_path })]
+            };
+            let needed = irreplaceable_torrents(
+                &(MediaType::Movie, SKYFALL),
+                &hset(&["old"]),
+                AfterTheSwap {
+                    records: &records,
+                    selection: &entry("new", "New.mkv"),
+                    taken_from: &entry("old", "Old.mkv"),
+                    staged: "new",
+                    present: &hset(&["old", "third", "new"]),
+                    files: &files_of(&listing),
+                    prefs: &prefs,
+                    decided: tables.decided(),
+                },
+            );
+            assert_eq!(!needed.is_empty(), stays, "{case}");
+        }
     }
 
     /// The third global constraint of the plan for sound and channels, at dedup's planner: with
