@@ -107,6 +107,7 @@ A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so
 A name never turns one basic format into another.
 Where a track of the file has the basic format the names give, they speak of that track, and add nothing to one of another format: with `TrueHD Atmos` in the name, a DD+ track beside the TrueHD one is DD+.
 DTS is the exception, since names often give it beside TrueHD: `NamedSound::dts` keeps which kind of DTS they give, and every DTS track of the file is of that kind (`a_dts_track_is_of_the_kind_the_name_gives_beside_another_format`).
+A track whose container says that it is DTS Express or DTS-HD HRA (`Track::plain_dts`) stays DTS.
 The answer holds the track as it was read too, which says what came from a name.
 
 ## Which copy may replace which

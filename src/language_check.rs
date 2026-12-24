@@ -36,6 +36,15 @@ const TRIES_BEFORE_A_WAIT: u32 = 3;
 /// How long a file waits for its next try after [`TRIES_BEFORE_A_WAIT`] of them.
 const WAIT_SECS: u64 = 86_400;
 
+/// How many files that already gave no answer [`TRIES_BEFORE_A_WAIT`] times one run asks for. Fewer
+/// than [`SILENT_FILES_END_A_RUN`], so that such files alone never end a run, however many they are.
+const RETRIES_PER_RUN: u32 = 2;
+
+/// For how long after a busy answer a file that had more than [`TRIES_BEFORE_A_WAIT`] of them goes
+/// behind every other. Then it has a try again, so one that is always busy ends a run in an hour,
+/// and one that was asked for while the service was throttling is read soon after.
+const BUSY_SECS: u64 = 3_600;
+
 /// For how long a file has to give no answer before the job's log line counts it (ruling 72 of the
 /// points plan).
 const SILENT_SECS: u64 = 7 * 86_400;
@@ -67,6 +76,8 @@ struct Tried {
     /// How many were answered with busy. A 429 can be about this file alone, and it ends the run,
     /// so the file goes behind those not asked yet.
     busy: u32,
+    /// When the last of those was.
+    busy_at: u64,
 }
 
 impl Tries {
@@ -101,6 +112,13 @@ impl Tries {
             .saturating_add(self.of(hash, path).busy)
     }
 
+    /// Whether the file has been busy so often, and so lately, that it goes behind every other
+    /// ([`unread`]).
+    fn is_too_busy(&self, hash: &str, path: &str, now: u64) -> bool {
+        let tried = self.of(hash, path);
+        tried.busy > TRIES_BEFORE_A_WAIT && now.saturating_sub(tried.busy_at) < BUSY_SECS
+    }
+
     /// Whether the file is waiting out the day after its last try with no answer.
     fn waits(&self, hash: &str, path: &str, now: u64) -> bool {
         self.count(hash, path) >= TRIES_BEFORE_A_WAIT
@@ -122,7 +140,7 @@ impl Tries {
             at: now,
             since: tried.since.or(Some(now)),
             unparsed: 0,
-            busy: tried.busy,
+            ..*tried
         };
     }
 
@@ -137,10 +155,11 @@ impl Tries {
 
     /// Count a busy answer, which moves the file back in the order ([`Self::place`]) and does
     /// nothing else.
-    fn note_busy(&self, hash: &str, path: &str) {
+    fn note_busy(&self, hash: &str, path: &str, now: u64) {
         let mut all = self.all();
         let tried = all.entry((hash.to_string(), path.to_string())).or_default();
         tried.busy = tried.busy.saturating_add(1);
+        tried.busy_at = now;
     }
 
     /// Forget the file, which was read.
@@ -214,8 +233,9 @@ pub(crate) fn due_files(
 /// ones of torrents added by hand, and then those of the torrent that came to the library last.
 ///
 /// The ones due for their sound alone come after all these, also after one that waited out the day
-/// after its last try. Only a file that was busy more than [`TRIES_BEFORE_A_WAIT`] times goes among
-/// them, by its tries: nothing makes it wait, and it would end every run before it reached them.
+/// after its last try. Only a file that was busy again and again goes among them, by its tries, for
+/// an hour after the last time ([`Tries::is_too_busy`]): it would end every run before it reached
+/// them.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -238,7 +258,7 @@ fn unread<'a>(
             continue;
         }
         let place = tries.place(&hash, path);
-        let group = if sound_alone || tries.of(&hash, path).busy > TRIES_BEFORE_A_WAIT {
+        let group = if sound_alone || tries.is_too_busy(&hash, path, now) {
             Group::Sound
         } else if picture_alone || place >= TRIES_BEFORE_A_WAIT {
             Group::Picture
@@ -333,9 +353,10 @@ fn reading_of<'a>(readings: &'a Readings, hash: &str, path: &str) -> Option<&'a 
 /// debrid account waits. It does nothing before setup is finished, while no provider or no TMDB key
 /// is set, when the records, the lists or the corrections cannot be read, or on a suspect empty
 /// listing. It lists the account only when the records say a file is to be read. A file that gives
-/// no answer is asked for once a run and noted in `tries`. Three of them in a row end the run, and
-/// so does a service or a CDN that throttles, which only moves the file it was asked for behind
-/// those not asked yet. A file that cannot be parsed is stored with no tracks once three runs in a
+/// no answer is asked for once a run and noted in `tries`, and of those that gave none three times
+/// before a run asks for [`RETRIES_PER_RUN`]. Three with no answer in a row end the run, and so does
+/// a service or a CDN that throttles, which only moves the file it was asked for behind those not
+/// asked yet. A file that cannot be parsed is stored with no tracks once three runs in a
 /// row found that. The files are read by the probe and not through WebDAV, so they never count as
 /// playback (`AppState::read_activity`), and the run waits for no idle library: it deletes nothing.
 pub async fn run_once(app: &AppState, tries: &Tries) -> usize {
@@ -456,6 +477,8 @@ where
     let (mut asked, mut read) = (0, 0);
     let (mut wrong_sound, mut no_subtitles, mut no_picture) = (0, 0, 0);
     let mut silent_in_a_row = 0;
+    // How many files that gave no answer often enough to wait a day it asked for again.
+    let mut retried = 0;
     // Set once a file tried in this run has given no answer for a week.
     let mut long_silent = false;
     let note_try = |file: &DueFile| {
@@ -498,6 +521,12 @@ where
         if move_waits() {
             break;
         }
+        if tries.count(&file.hash, &file.path) >= TRIES_BEFORE_A_WAIT {
+            if retried == RETRIES_PER_RUN {
+                continue;
+            }
+            retried += 1;
+        }
         asked += 1;
         let mut answer = app.engine.read_tracks(&locator, file.bytes).await;
         if answer == TrackRead::Unparsed
@@ -534,7 +563,7 @@ where
                 }
             }
             TrackRead::Busy => {
-                tries.note_busy(&file.hash, &file.path);
+                tries.note_busy(&file.hash, &file.path, now);
                 debug!("languages: the debrid service is busy; the run ends here");
                 break;
             }
@@ -844,7 +873,7 @@ mod tests {
         let before_the_pictures = [untried, &["Film.4.mkv"], &pictures].concat();
         let behind_them = [untried, &pictures, &["Film.4.mkv"]].concat();
         for due in [&before_the_pictures, &before_the_pictures, &behind_them] {
-            given.tries.note_busy("dd", "Film.4.mkv");
+            given.tries.note_busy("dd", "Film.4.mkv", NOW);
             assert_eq!(given.due(), *due);
         }
 
@@ -895,10 +924,10 @@ mod tests {
 
         for _ in 0..3 {
             assert_eq!(given.due(), in_order);
-            given.tries.note_busy("bb", &bb);
+            given.tries.note_busy("bb", &bb, NOW);
         }
         assert_eq!(given.due(), in_order);
-        given.tries.note_busy("bb", &bb);
+        given.tries.note_busy("bb", &bb, NOW);
         assert_eq!(given.due(), [&dd, &aa, &cc, &bb].map(String::as_str));
 
         given.read("aa", &aa);
@@ -907,8 +936,8 @@ mod tests {
 
     /// A file due for its languages or its picture that never answers is tried once a day, before
     /// the files due for their sound alone, however often it was tried: else its title would wait
-    /// for days longer than before the sound was read. A busy one still goes behind them, since
-    /// nothing makes it wait and it ends every run.
+    /// for days longer than before the sound was read. One that is busy again and again goes behind
+    /// them for an hour, since it ends every run.
     #[test]
     fn a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone() {
         let mut given = Given::of(vec![
@@ -940,10 +969,53 @@ mod tests {
         assert_eq!(due, in_order);
 
         for busy in 1..=4 {
-            given.tries.note_busy("cc", &languages);
+            given.tries.note_busy("cc", &languages, given.now);
             let due = given.due();
             assert_eq!(due[2] == languages, busy == 4, "busy {busy} times: {due:?}");
         }
+
+        // It gets a try before the sound an hour after its last busy answer, however many it had,
+        // so it blocks a run in an hour and does not wait for the whole backlog.
+        for _ in 0..3 {
+            given.now += 3_599;
+            assert_eq!(given.due()[2], languages);
+            given.now += 1;
+            assert_eq!(given.due()[2], sound);
+            given.tries.note_busy("cc", &languages, given.now);
+        }
+    }
+
+    /// Of the files that waited out their day after three tries with no answer a run asks for two,
+    /// so that they never end a run, however many they are: the files due for their sound alone
+    /// come after them. Files not tried so often end a run as before.
+    #[tokio::test]
+    async fn a_run_asks_for_two_files_that_never_answer() {
+        let reader = Arc::new(Reader::default());
+        for id in 1..=5 {
+            reader.fail(&path_of(id), Some(ProbeError::Transient));
+        }
+        let (app, _) = app_with(films(1..=7), unchanged, reader.clone()).await;
+        for id in 6..=7 {
+            let before = Reading {
+                sound_read: false,
+                ..reading(&["eng"], &["eng"])
+            };
+            let row = serde_json::to_vec(&before).unwrap();
+            let key = format!("h{id:03}|{}", path_of(id));
+            app.store.put_raw_row("file_languages", &key, &row);
+        }
+        let tries = Tries::default();
+        for id in 1..=5 {
+            for _ in 0..3 {
+                tries.note(&format!("h{id:03}"), &path_of(id), 1);
+            }
+        }
+        assert_eq!(run_once(&app, &tries).await, 2);
+        let two_and_the_sound = ["Film.1.mkv", "Film.2.mkv", "Film.6.mkv", "Film.7.mkv"];
+        assert_eq!(reader.read(), two_and_the_sound);
+        // The two wait their day, and the next run asks for two others.
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(reader.read()[4..], ["Film.3.mkv", "Film.4.mkv"]);
     }
 
     /// A film that came along in the torrent of another counts as a file of a pack.
@@ -1121,19 +1193,19 @@ mod tests {
         let given = Given::of(vec![("aa", by_hand(1)), ("bb", by_hand(2))]);
         let tries = &given.tries;
         for _ in 0..4 {
-            tries.note_busy("aa", "Film.1.mkv");
+            tries.note_busy("aa", "Film.1.mkv", NOW);
             assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
         }
 
         assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 1);
-        tries.note_busy("aa", "Film.1.mkv");
+        tries.note_busy("aa", "Film.1.mkv", NOW);
         assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
         assert_eq!(tries.note_unparsed("aa", "Film.1.mkv"), 2);
 
         for _ in 0..2 {
             tries.note("aa", "Film.1.mkv", NOW);
         }
-        tries.note_busy("aa", "Film.1.mkv");
+        tries.note_busy("aa", "Film.1.mkv", NOW);
         assert_eq!(given.due(), ["Film.2.mkv", "Film.1.mkv"]);
         tries.note("aa", "Film.1.mkv", NOW);
         assert_eq!(given.due(), ["Film.2.mkv"]);

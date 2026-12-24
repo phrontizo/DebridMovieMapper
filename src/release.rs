@@ -535,6 +535,11 @@ static UNIT_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
 static YEAR_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[ .-](?:(?:19|20)\d{2}(?:[^0-9p]|$)|\d{2}(?:[^0-9a-z]|$))").unwrap()
 });
+// Two digits after them that are no day but a depth or a rate (`5.1 10-bit`, `5.1 60 fps`,
+// `5.1 23.976`). `24.720p` is a day and a resolution.
+static NO_DAY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ .-]\d{2}(?:[ .-]?(?:bit|fps)|\.\d{2,3}(?:[^0-9pi]|$))").unwrap()
+});
 // What makes them another number than the channels: a year, or the word before them.
 static ANOTHER_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -550,18 +555,24 @@ fn is_among_tags(lower: &str, at: usize) -> bool {
     QUALITY_TAG_RE.is_match(&lower[line..at])
 }
 
-/// Whether the byte `at` of the (lowercased) name/description comes after a year, an episode or a
-/// tag of its line, or stands in brackets, so that a format there is no word of the title, as it is
-/// in `The.DTS.Story.2019` and `Atmos.2020`.
+/// Whether a format at the byte `at` of the (lowercased) name/description is no word of the title,
+/// as it is in `The.DTS.Story.2019` and `Atmos.2020`: no year and no episode comes after it on its
+/// line, or one comes before it, or a tag does, or it stands in brackets. So a title with neither
+/// (`The.DTS.Story`) gives its word as a format, which ends once the file is read, while a file
+/// that never is (`Film.AC3.DVDRip.avi`) keeps its real one.
 fn is_past_the_title(lower: &str, at: usize) -> bool {
-    let line = lower[..at].rfind('\n').map_or(0, |end| end + 1);
-    let before = &lower[line..at];
+    let (before, after) = lower.split_at(at);
+    let before = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
+    let after = after.lines().next().unwrap_or_default();
     let in_brackets = before.rfind(['[', '(']) > before.rfind([']', ')']);
-    in_brackets || TAGS_START_RE.is_match(before) || is_among_tags(lower, at)
+    !TAGS_START_RE.is_match(after)
+        || in_brackets
+        || TAGS_START_RE.is_match(before)
+        || is_among_tags(lower, at)
 }
 
 /// Each format of sound the (lowercased) name/description states, without a mention of Atmos, and
-/// where its tag ends. One counts only past the title of its line, or with channels after it.
+/// where its tag ends. A word of the title counts only with channels after it.
 fn sound_tags(lower: &str) -> Vec<(Sound, usize)> {
     let mut tags = Vec::new();
     let mut found = |sound: Sound, tag: Option<regex::Match>, in_place: fn(&str, usize) -> bool| {
@@ -620,7 +631,8 @@ fn lone_channels(lower: &str) -> impl Iterator<Item = u32> + '_ {
         let (whole, digit) = (cap.get(0)?, cap.get(1)?);
         let (before, rest) = (&lower[..whole.start()], &lower[whole.end()..]);
         let glued = rest.starts_with(|c: char| c.is_alphanumeric());
-        let is_another = YEAR_AFTER_RE.is_match(rest) || ANOTHER_NUMBER_RE.is_match(before);
+        let is_date = YEAR_AFTER_RE.is_match(rest) && !NO_DAY_AFTER_RE.is_match(rest);
+        let is_another = is_date || ANOTHER_NUMBER_RE.is_match(before);
         if glued || is_another || !is_among_tags(lower, digit.start()) {
             return None;
         }
@@ -3536,11 +3548,54 @@ mod tests {
                 "Atmos.2020.1080p.WEB.DDP5.1.H.264-GRP".into(),
                 is(DdPlus, FiveOne),
             ),
-            ("The.DTS.Story".into(), none),
+            ("The.DTS.Story.S01E02.1080p.WEB.x264-GRP".into(), none),
+            // With no year and no episode after it nothing says it is the title.
+            ("The.DTS.Story".into(), (Some(Dts), None)),
+            ("AAC.Story".into(), (Some(Aac), None)),
+            (
+                "Movie.Name.AC3.DVDRip.XviD-GRP.avi".into(),
+                (Some(Dd), None),
+            ),
+            ("Show.5x01.AC3.DVDRip.avi".into(), (Some(Dd), None)),
+            (
+                "Movie.Name.DTS.1080p.BluRay.x264-GRP.mkv".into(),
+                (Some(Dts), None),
+            ),
+            (
+                "Show.Complete.DTS.1080p.BluRay/01.mkv".into(),
+                (Some(Dts), None),
+            ),
+            ("Film.BDRemux.DTS-HD.MA.mkv".into(), (Some(DtsHdMa), None)),
+            (
+                "Movie.Name.TrueHD.Atmos.2160p.REMUX.mkv".into(),
+                (Some(TrueHdAtmos), None),
+            ),
+            ("[Grp] Show - 05 AAC.mkv".into(), (Some(Aac), None)),
+            ("Фильм DTS.mkv".into(), (Some(Dts), None)),
+            // More of the same kind.
+            (
+                "Movie Name MP3 DVDRip XviD.avi".into(),
+                (Some(Another), None),
+            ),
+            (
+                "Show - 05 [Grp] FLAC BD 1080p.mkv".into(),
+                (Some(Lossless), None),
+            ),
+            (
+                "Movie.Name.EAC3.1080p.WEB-DL.mkv".into(),
+                (Some(DdPlus), None),
+            ),
+            (
+                "Movie.Name.Atmos.2160p.WEB-DL.mkv".into(),
+                (Some(DdPlusAtmos), None),
+            ),
+            ("Movie.Name.DTS-X.2160p.mkv".into(), (Some(DtsX), None)),
+            // The year or the episode comes last, so the format reads as the title's.
+            ("Movie.Name.AC3.DVDRip.2005.avi".into(), none),
+            ("Show.AAC.S01E05.mkv".into(), none),
             ("The.DTS.Story.2019.1080p.WEB.x264-GRP".into(), none),
             ("Flac.2019.1080p.WEB.x264-GRP".into(), none),
             ("PCM.2019.1080p.WEB.x264-GRP".into(), none),
-            ("AAC.Story".into(), none),
             ("Show.S01E01.AAC.mkv".into(), (Some(Aac), None)),
             (
                 "[Grp] Show - 01 [FLAC 1080p]".into(),
@@ -3555,6 +3610,28 @@ mod tests {
             ("Movie.2020.1080p.WEB.Part.2.1-GRP".into(), none),
             ("Show 1080p WEB 5.1.24".into(), none),
             ("Show 1080p WEB 5.1.24 x264".into(), none),
+            ("Show.1080p.WEB.5.1.24.720p".into(), none),
+            // A depth or a rate after the channels is no day.
+            (
+                "Movie 2020 WEB H264 5.1 10-bit".into(),
+                (None, Some(FiveOne)),
+            ),
+            (
+                "Movie.2020.WEB.x265.5.1.10.bit".into(),
+                (None, Some(FiveOne)),
+            ),
+            (
+                "Movie 2020 WEB x264 5.1 60 fps".into(),
+                (None, Some(FiveOne)),
+            ),
+            (
+                "Movie 2020 WEB x264 5.1 23.976".into(),
+                (None, Some(FiveOne)),
+            ),
+            (
+                "Movie 2020 WEB x264 5.1 29.97 fps".into(),
+                (None, Some(FiveOne)),
+            ),
             // The first digit of a resolution or a depth is no count.
             ("Movie 2020 BluRay DTS 5 1080p".into(), (Some(Dts), None)),
             ("Movie 2020 WEB AAC 5 10bit".into(), (Some(Aac), None)),
@@ -3585,6 +3662,15 @@ mod tests {
             let r = parse(&raw("Torrentio\n1080p", description, "h", None));
             assert_eq!(r.channels, sound, "{description}");
         }
+    }
+
+    /// Each line of a search result is read by itself: a format on a line of its own, with no year
+    /// on it, is no word of a title.
+    #[test]
+    fn a_search_result_may_give_its_sound_on_a_line_of_its_own() {
+        let description = "Movie.2020.1080p.WEB\nDTS | 10bit\n👤 5 💾 5 GB";
+        let r = parse(&raw("Addon\n1080p", description, "h", None));
+        assert_eq!(r.sound, Some(Sound::Dts));
     }
 
     /// Rule 36: the file's own name comes before its folders' and the release's, for each of the

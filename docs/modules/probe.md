@@ -94,6 +94,9 @@ In an MP4 the format is the type of the first sample entry of `stsd`:
 Where such a box is missing or does not say them, the channels are the entry's own.
 A count of 1 or 2 there says nothing for a track of any format but `Lossless` and `Another`, because many programs write 2 for all of them.
 HE-AAC with one channel can be played as two, which only the stream shows, so its channels are not said.
+
+`A_DTS`, `dtsc`, `dtsh` and the `esds` type 0xA9 can be the core of DTS-HD MA or DTS:X, which a name then says.
+`A_DTS/EXPRESS`, `dtse` and the `esds` types 0xAA (DTS-HD HRA) and 0xAC (DTS Express) cannot, and set `Track::plain_dts` (`dts_express_and_hra_say_which_dts_they_are`).
 An entry of QuickTime's second layout is read without its boxes, and one of the third without channels either.
 
 Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).
