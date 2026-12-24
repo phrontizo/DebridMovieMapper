@@ -8,7 +8,7 @@ use crate::acquire::{lang_req, TrackRead};
 use crate::app_state::AppState;
 use crate::config::AudioReq;
 use crate::keeping::TitleKey;
-use crate::languages::{files_to_read, judge, Readings, Standing, Why};
+use crate::languages::{files_to_read, files_to_see, judge, Reading, Readings, Standing, Why};
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
 use crate::store::AcquireRequest;
@@ -36,6 +36,10 @@ const TRIES_BEFORE_A_WAIT: u32 = 3;
 /// How long a file waits for its next try after [`TRIES_BEFORE_A_WAIT`] of them.
 const WAIT_SECS: u64 = 86_400;
 
+/// For how long a file has to give no answer before the job's log line counts it (ruling 72 of the
+/// points plan).
+const SILENT_SECS: u64 = 7 * 86_400;
+
 /// How many files in a row with no answer end a run: the service, or the way to it, is out then.
 const SILENT_FILES_END_A_RUN: u32 = 3;
 
@@ -43,8 +47,8 @@ const SILENT_FILES_END_A_RUN: u32 = 3;
 /// it is stored as one with no tracks. One failed request inside the probe can look the same.
 const READS_OF_AN_UNPARSED_FILE: u32 = 3;
 
-/// The files that were tried and have no reading, by lowercased hash and path. Kept in memory, so
-/// a restart forgets them.
+/// The files that were tried and not read, for their languages or for their picture alone, by
+/// lowercased hash and path. Kept in memory, so a restart forgets them.
 #[derive(Default)]
 pub struct Tries(Mutex<HashMap<(String, String), Tried>>);
 
@@ -55,6 +59,8 @@ struct Tried {
     no_answer: u32,
     /// When the last of those was.
     at: u64,
+    /// When the first of those was that no answer came after.
+    since: Option<u64>,
     /// How many of the last reads in a row found nothing to parse. A try with no answer sets it
     /// back to 0.
     unparsed: u32,
@@ -101,6 +107,12 @@ impl Tries {
             && now.saturating_sub(self.of(hash, path).at) < WAIT_SECS
     }
 
+    /// Whether every try of the file has given no answer for a week.
+    fn silent_for_a_week(&self, hash: &str, path: &str, now: u64) -> bool {
+        let since = self.of(hash, path).since;
+        since.is_some_and(|since| now >= since.saturating_add(SILENT_SECS))
+    }
+
     /// Count a try at `now` that gave no answer.
     fn note(&self, hash: &str, path: &str, now: u64) {
         let mut all = self.all();
@@ -108,6 +120,7 @@ impl Tries {
         *tried = Tried {
             no_answer: tried.no_answer.saturating_add(1),
             at: now,
+            since: tried.since.or(Some(now)),
             unparsed: 0,
             busy: tried.busy,
         };
@@ -117,6 +130,7 @@ impl Tries {
     fn note_unparsed(&self, hash: &str, path: &str) -> u32 {
         let mut all = self.all();
         let tried = all.entry((hash.to_string(), path.to_string())).or_default();
+        tried.since = None;
         tried.unparsed = tried.unparsed.saturating_add(1);
         tried.unparsed
     }
@@ -145,6 +159,8 @@ pub(crate) struct DueFile {
     /// The title the file is placed on.
     pub kind: MediaKind,
     pub tmdb_id: u64,
+    /// It is due for its languages, and not for its picture alone.
+    pub for_languages: bool,
 }
 
 /// The files to read, in the order to read them (rules 1 to 3, 5 and 6): those of [`unread`] that
@@ -169,7 +185,7 @@ pub(crate) fn due_files(
         now,
     )
     .into_iter()
-    .filter_map(|(hash, path, title)| {
+    .filter_map(|(hash, path, title, for_languages)| {
         let listed = emittable_video_files(serving.get(&hash)?)
             .into_iter()
             .find(|f| f.path == path)?;
@@ -179,16 +195,23 @@ pub(crate) fn due_files(
             bytes: listed.bytes,
             kind: title.kind,
             tmdb_id: title.tmdb_id,
+            for_languages,
         })
     })
     .collect()
 }
 
 /// What the records alone say is to be read: the lowercased hash, the path and the title of each
-/// file the job reads ([`files_to_read`]) that has no reading, unless its title is leaving, its
-/// release's corrections cannot be read, or it waits for its next try. A file with fewer tries that
-/// gave no answer or a busy one comes first ([`Tries::place`]), then those of the torrents added by
-/// hand, then those of the torrent that came to the library last.
+/// file the job still has to read, and whether it is due for its languages, unless its title is
+/// leaving, its release's corrections cannot be read, or it waits for its next try. It is due for
+/// its languages when the job reads it for them ([`files_to_read`]) and it has no reading, and else
+/// for its picture alone ([`files_to_see`]).
+///
+/// The ones due for their languages come first (rule 16 of the points design), but for one that
+/// gave [`TRIES_BEFORE_A_WAIT`] times no answer or a busy one: that one goes behind the ones due
+/// for their picture, which it would otherwise keep unread by ending every run. Within each, a file
+/// with fewer such tries comes first ([`Tries::place`]), then, of those due for their languages, the
+/// ones of torrents added by hand, and then those of the torrent that came to the library last.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -196,38 +219,88 @@ fn unread<'a>(
     unreadable_corrections: &HashSet<String>,
     tries: &Tries,
     now: u64,
-) -> Vec<(String, &'a str, TitleRef)> {
+) -> Vec<(String, &'a str, TitleRef, bool)> {
     let mut unread = Vec::new();
+    for file in still_to_read(records, readings, leaving, unreadable_corrections) {
+        let StillToRead {
+            hash,
+            record,
+            path,
+            title,
+            picture_alone,
+        } = file;
+        if tries.waits(&hash, path, now) {
+            continue;
+        }
+        let place = tries.place(&hash, path);
+        let order = (
+            picture_alone || place >= TRIES_BEFORE_A_WAIT,
+            place,
+            picture_alone,
+            !picture_alone && record.origin == Origin::Fetched,
+            Reverse(record.in_library_since()),
+        );
+        unread.push((order, (hash, path, title, !picture_alone)));
+    }
+    unread.sort_by_key(|(order, _)| *order);
+    unread.into_iter().map(|(_, file)| file).collect()
+}
+
+/// A file the job still has to read, by what the records alone say.
+struct StillToRead<'a> {
+    /// The torrent's hash, in lower case.
+    hash: String,
+    record: &'a TorrentRecord,
+    path: &'a str,
+    /// The title the file is placed on.
+    title: TitleRef,
+    /// It is due for its picture and not for its languages.
+    picture_alone: bool,
+}
+
+/// The files of [`unread`] in no order, with those that wait for their next try.
+fn still_to_read<'a>(
+    records: &'a [(String, TorrentRecord)],
+    readings: &Readings,
+    leaving: &HashSet<TitleKey>,
+    unreadable_corrections: &HashSet<String>,
+) -> Vec<StillToRead<'a>> {
+    let mut files = Vec::new();
     for (hash, record) in records {
         let hash = hash.to_ascii_lowercase();
         if unreadable_corrections.contains(&hash) {
             continue;
         }
         let read = readings.get(&hash);
-        for file in files_to_read(record, read) {
+        let for_languages = files_to_read(record, read);
+        // A file with no reading has no video either, so these are all the files to read.
+        for file in files_to_see(record, read) {
             let Some(title) = file.placement.title() else {
                 continue;
             };
-            if read.is_some_and(|files| files.get(&file.path).is_some_and(Option::is_some))
-                || leaving.contains(&(media_type_of(title.kind), title.tmdb_id))
-                || tries.waits(&hash, &file.path, now)
-            {
+            if leaving.contains(&(media_type_of(title.kind), title.tmdb_id)) {
                 continue;
             }
-            let order = (
-                tries.place(&hash, &file.path),
-                record.origin == Origin::Fetched,
-                Reverse(record.in_library_since()),
-            );
-            unread.push((order, (hash.clone(), file.path.as_str(), title)));
+            files.push(StillToRead {
+                hash: hash.clone(),
+                record,
+                path: &file.path,
+                title,
+                picture_alone: reading_of(readings, &hash, &file.path).is_some()
+                    || !for_languages.iter().any(|f| f.path == file.path),
+            });
         }
     }
-    unread.sort_by_key(|(order, _)| *order);
-    unread.into_iter().map(|(_, file)| file).collect()
+    files
+}
+
+/// What was read from the file `path` of the release `hash`, in lower case, when that decodes.
+fn reading_of<'a>(readings: &'a Readings, hash: &str, path: &str) -> Option<&'a Reading> {
+    readings.get(hash)?.get(path)?.as_ref()
 }
 
 /// Read up to [`FILES_PER_RUN`] of the library's files that nobody has read, one after another, and
-/// store their tracks. Returns how many were read.
+/// store their tracks and their video. Returns how many were read.
 ///
 /// It holds `AppState::run_gate` for reading and ends at the next file while a switch to another
 /// debrid account waits. It does nothing before setup is finished, while no provider or no TMDB key
@@ -353,8 +426,15 @@ where
         }
         waits
     };
-    let (mut asked, mut read, mut wrong_sound, mut no_subtitles) = (0, 0, 0, 0);
+    let (mut asked, mut read) = (0, 0);
+    let (mut wrong_sound, mut no_subtitles, mut no_picture) = (0, 0, 0);
     let mut silent_in_a_row = 0;
+    // Set once a file tried in this run has given no answer for a week.
+    let mut long_silent = false;
+    let note_try = |file: &DueFile| {
+        tries.note(&file.hash, &file.path, now);
+        tries.silent_for_a_week(&file.hash, &file.path, now)
+    };
     for file in &due {
         if asked == FILES_PER_RUN || move_waits() {
             break;
@@ -365,9 +445,17 @@ where
         else {
             continue;
         };
-        // Only the title's own sound needs the title's languages.
-        let request = if prefs.audio == AudioReq::Original {
-            titles.request(file).await
+        // Only the title's own sound needs the title's languages, and only a file with no reading,
+        // which is judged by them from now on. One due for its picture alone is read without them
+        // when TMDB refuses its title (ruling 42 of the points plan).
+        let known = reading_of(&readings, &file.hash, &file.path);
+        let request = if prefs.audio == AudioReq::Original && known.is_none() {
+            match titles.request(file).await {
+                Err(NoLanguages::Refused) if !file.for_languages => {
+                    titles.recorded(file).ok_or(NoLanguages::NotNow)
+                }
+                answer => answer,
+            }
         } else {
             titles.recorded(file).ok_or(NoLanguages::NotNow)
         };
@@ -375,7 +463,7 @@ where
             Ok(request) => request,
             Err(NoLanguages::NotNow) => continue,
             Err(NoLanguages::Refused) => {
-                tries.note(&file.hash, &file.path, now);
+                long_silent |= note_try(file);
                 continue;
             }
         };
@@ -388,18 +476,20 @@ where
         if answer == TrackRead::Unparsed
             && tries.note_unparsed(&file.hash, &file.path) >= READS_OF_AN_UNPARSED_FILE
         {
-            answer = app
-                .engine
-                .store_tracks(&locator, file.bytes, Vec::new())
-                .await;
+            answer = app.engine.store_unparsed(&locator, file.bytes).await;
+            // The file keeps the languages it had.
+            if let (TrackRead::Read(probed), Some(known)) = (&mut answer, known) {
+                probed.tracks.clone_from(&known.tracks);
+            }
         }
         match answer {
-            TrackRead::Read(tracks) => {
+            TrackRead::Read(probed) => {
                 tries.forget(&file.hash, &file.path);
                 silent_in_a_row = 0;
                 read += 1;
+                no_picture += usize::from(probed.video.picture.is_none());
                 let unknown = app.engine.audio_unchecked(prefs, &request);
-                match judge(&tracks, &lang_req(prefs, &request), unknown) {
+                match judge(&probed.tracks, &lang_req(prefs, &request), unknown) {
                     Standing::WrongSound => wrong_sound += 1,
                     Standing::Unchecked(Why::Subtitles) => no_subtitles += 1,
                     _ => {}
@@ -409,7 +499,7 @@ where
             TrackRead::NoAnswer => {
                 // Noted for the files that end the run too: else the same three would come first in
                 // every run, and three files that never answer would keep all others unread.
-                tries.note(&file.hash, &file.path, now);
+                long_silent |= note_try(file);
                 silent_in_a_row += 1;
                 if silent_in_a_row == SILENT_FILES_END_A_RUN {
                     debug!("languages: {silent_in_a_row} files in a row gave no answer; the run ends here");
@@ -423,26 +513,43 @@ where
             }
         }
     }
+    // A file that never answers keeps the comparisons of its film or episode waiting (ruling 72 of
+    // the points plan), so the log counts them all, those that wait for their next try too.
+    let silent = || {
+        still_to_read(&records, &readings, &leaving, &unreadable)
+            .iter()
+            .filter(|file| serving.contains_key(&file.hash))
+            .filter(|file| tries.silent_for_a_week(&file.hash, file.path, now))
+            .count()
+    };
     if read > 0 {
+        let silent = match silent() {
+            0 => String::new(),
+            silent => format!("; {silent} gave no answer for a week"),
+        };
         info!(
-            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles; {} still due",
+            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {} still due{silent}",
             read,
             wrong_sound,
             no_subtitles,
+            no_picture,
             due.len() - read
         );
+    } else if long_silent {
+        info!("languages: {} file(s) gave no answer for a week", silent());
     }
     read
 }
 
-/// Why a title's files are not read in a run: under the title's own sound, a file is read only once
-/// the languages to judge it by are known (rule 12).
+/// Why a title's files are not read in a run: under the title's own sound, a file with no reading is
+/// read only once the languages to judge it by are known (rule 12).
 #[derive(Clone, Copy)]
 enum NoLanguages {
     /// TMDB could not be reached.
     NotNow,
-    /// TMDB refuses the title, as it does an id it does not know. It counts as a try of each file,
-    /// so after a few runs the title is asked about once a day and not at every run.
+    /// TMDB refuses the title, as it does an id it does not know. It counts as a try of each file
+    /// due for its languages, so after a few runs the title is asked about once a day and not at
+    /// every run. A file due for its picture alone is read all the same.
     Refused,
 }
 
@@ -514,7 +621,9 @@ mod tests {
     use crate::acquire::{AcquisitionEngine, Prober, TmdbTitleValidator};
     use crate::config::SubReq;
     use crate::languages::fixtures::{mkv, reading};
-    use crate::probe::{ProbeError, Track};
+    use crate::languages::{Judged, Keeps};
+    use crate::points::{Codec, Picture};
+    use crate::probe::{ProbeError, Probed, Track, Video};
     use crate::provider::{synthetic_status_error, MockProvider};
     use crate::rd_client::{Torrent, TorrentFile};
     use crate::store::{ListTable, OwnedStatus, Store};
@@ -644,25 +753,86 @@ mod tests {
         }
     }
 
+    /// A torrent DMM fetched that holds the one film `tmdb_id`.
+    fn fetched_single(tmdb_id: u64) -> TorrentRecord {
+        let file = film_file(&path_of(tmdb_id), 900 * MB, tmdb_id);
+        fetched(&a_film(tmdb_id), vec![a_film(tmdb_id)], vec![file])
+    }
+
+    /// The single is due for its picture alone (rule 16 of the points design), so it comes last
+    /// although it is the newer one.
     #[test]
-    fn a_mirrored_mkv_is_due_and_a_fetched_single_is_not() {
-        let title = a_film(2);
-        let single = fetched(
+    fn a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it() {
+        let single = TorrentRecord {
+            added_at: by_hand(1).added_at + 1,
+            ..fetched_single(2)
+        };
+        let given = Given::of(vec![("aa", by_hand(1)), ("bb", single)]);
+        let file = |hash: &str, tmdb_id, for_languages| DueFile {
+            hash: hash.into(),
+            path: path_of(tmdb_id),
+            bytes: 900 * MB,
+            kind: MediaKind::Movie,
+            tmdb_id,
+            for_languages,
+        };
+        let due = [file("aa", 1, true), file("bb", 2, false)];
+        assert_eq!(given.due_files(), due);
+    }
+
+    /// Rule 16 of the points design. The files due for their picture alone come newest first,
+    /// whoever added them. A file due for its languages stays before them until it was tried three
+    /// times (ruling 16 of the points plan), so one bad file does not keep the pictures unread.
+    #[test]
+    fn files_never_read_come_before_those_read_without_their_picture() {
+        let at = |rec: TorrentRecord, added_at: u64| TorrentRecord { added_at, ..rec };
+        let title = a_show();
+        let pack = fetched(
             &title,
             vec![title.clone()],
-            vec![film_file("Fetched.mkv", 900 * MB, 2)],
+            vec![
+                episode_file("S01E01.mkv", MB, 7, &[(1, 1)]),
+                episode_file("S01E02.mkv", MB, 7, &[(1, 2)]),
+            ],
         );
-        let given = Given::of(vec![("aa", by_hand(1)), ("bb", single)]);
-        assert_eq!(
-            given.due_files(),
-            [DueFile {
-                hash: "aa".into(),
-                path: "Film.1.mkv".into(),
-                bytes: 900 * MB,
-                kind: MediaKind::Movie,
-                tmdb_id: 1,
-            }]
-        );
+        let mut given = Given::of(vec![
+            ("aa", at(by_hand(1), 800)),
+            ("bb", at(fetched_single(2), 900)),
+            ("cc", at(by_hand(3), 700)),
+            ("dd", at(by_hand(4), 10)),
+            ("ee", at(pack, 20)),
+        ]);
+        for (hash, path) in [("aa", "Film.1.mkv"), ("cc", "Film.3.mkv")] {
+            given.read(hash, path);
+            let rows = given.readings.get_mut(hash).unwrap();
+            rows.get_mut(path).unwrap().as_mut().unwrap().video = None;
+        }
+        let pictures = ["Film.2.mkv", "Film.1.mkv", "Film.3.mkv"];
+        let due = [&["Film.4.mkv", "S01E01.mkv", "S01E02.mkv"][..], &pictures].concat();
+        assert_eq!(given.due(), due);
+
+        let untried = &["S01E01.mkv", "S01E02.mkv"][..];
+        let before_the_pictures = [untried, &["Film.4.mkv"], &pictures].concat();
+        let behind_them = [untried, &pictures, &["Film.4.mkv"]].concat();
+        for due in [&before_the_pictures, &before_the_pictures, &behind_them] {
+            given.tries.note_busy("dd", "Film.4.mkv");
+            assert_eq!(given.due(), *due);
+        }
+
+        // Tries with no answer count the same, and after the day's wait too.
+        given.tries.forget("dd", "Film.4.mkv");
+        given.tries.note("dd", "Film.4.mkv", NOW);
+        given.tries.note("dd", "Film.4.mkv", NOW);
+        assert_eq!(given.due(), before_the_pictures);
+        given.tries.note("dd", "Film.4.mkv", NOW);
+        assert_eq!(given.due(), [untried, &pictures].concat());
+        given.now = NOW + DAY;
+        assert_eq!(given.due(), behind_them);
+        given.now = NOW;
+
+        // A file read with its picture is read no more.
+        given.read("aa", "Film.1.mkv");
+        assert!(!given.due().contains(&path_of(1)));
     }
 
     /// A film that came along in the torrent of another counts as a file of a pack.
@@ -914,11 +1084,12 @@ mod tests {
         assert_eq!(due(&unselected), 0);
     }
 
-    /// A prober that gives the tracks set for an address, and English sound and subtitles for any
-    /// other.
+    /// A prober that gives the tracks and the video set for an address, and for any other English
+    /// sound and subtitles and nothing of the picture.
     #[derive(Default)]
     struct Reader {
         tracks: HashMap<String, Vec<Track>>,
+        videos: HashMap<String, Video>,
         /// The paths whose probe fails, and how.
         fails: Mutex<HashMap<String, ProbeError>>,
         /// The paths probed, in order.
@@ -956,7 +1127,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Prober for Reader {
-        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
             let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_at_once.fetch_max(running, Ordering::SeqCst);
             let path = url.trim_start_matches("cdn:").to_string();
@@ -970,11 +1141,14 @@ mod tests {
             if let Some(&failed) = self.fails.lock().unwrap().get(&path) {
                 return Err(failed);
             }
-            Ok(self
-                .tracks
-                .get(&path)
-                .cloned()
-                .unwrap_or_else(|| mkv(&["eng"], &["eng"])))
+            Ok(Probed {
+                tracks: self
+                    .tracks
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| mkv(&["eng"], &["eng"])),
+                video: self.videos.get(&path).copied().unwrap_or_default(),
+            })
         }
     }
 
@@ -1221,26 +1395,233 @@ mod tests {
     }
 
     /// Rule 11 and ruling T: a reading that does not decode is read again, also of the one copy of a
-    /// torrent DMM fetched, which the job reads for no other reason, and the new one replaces it.
+    /// torrent DMM fetched, and the new one replaces it. That copy is due for its languages then, so
+    /// it comes before one the job reads for its picture alone, the newer one here.
     #[tokio::test]
     async fn a_reading_that_does_not_decode_is_read_again_once() {
-        let title = a_film(1);
-        let single = |id: u64| {
-            let file = film_file(&path_of(id), 900 * MB, id);
-            fetched(&title, vec![a_film(id)], vec![file])
+        let newer = TorrentRecord {
+            added_at: fetched_single(1).added_at + 1,
+            ..fetched_single(2)
         };
-        let records = vec![("h001".to_string(), single(1)), ("h002".into(), single(2))];
+        let records = vec![
+            ("h001".to_string(), fetched_single(1)),
+            ("h002".into(), newer),
+        ];
         let reader = Arc::new(Reader::default());
         let (app, _) = app_with(records, unchanged, reader.clone()).await;
         app.store
             .put_raw_row("file_languages", "h001|Film.1.mkv", b"not a reading");
         let tries = Tries::default();
 
-        assert_eq!(run_once(&app, &tries).await, 1);
+        assert_eq!(run_once(&app, &tries).await, 2);
         let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
         assert_eq!(film.tracks, mkv(&["eng"], &["eng"]));
         assert_eq!(run_once(&app, &tries).await, 0);
-        assert_eq!(reader.read(), ["Film.1.mkv"]);
+        assert_eq!(reader.read(), ["Film.1.mkv", "Film.2.mkv"]);
+    }
+
+    /// Ruling 16 of the points plan: a file due for its languages whose answer is always busy ends
+    /// three runs, and the files due for their picture are read in the next. It ends the runs after
+    /// that only once they are read.
+    #[tokio::test]
+    async fn a_file_that_is_always_busy_does_not_keep_the_pictures_unread() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Busy));
+        let (app, _) = app_with(films(1..=3), unchanged, reader.clone()).await;
+        put_reading_from_before(&app, 2);
+        put_reading_from_before(&app, 3);
+        let tries = Tries::default();
+        for run in 1..=3 {
+            assert_eq!(run_once(&app, &tries).await, 0, "run {run}");
+        }
+        assert_eq!(reader.read(), ["Film.1.mkv"; 3]);
+        assert_eq!(run_once(&app, &tries).await, 2);
+        assert_eq!(reader.read()[3..5], ["Film.2.mkv", "Film.3.mkv"]);
+    }
+
+    /// A file that has a reading is due for its picture alone, so it is read while TMDB is down and
+    /// when TMDB refuses its title. The single copy of a fetched torrent that has none is judged for
+    /// its languages from then on, so it waits while TMDB is down, and is read without them only
+    /// when TMDB refuses the title: else a single of a title TMDB does not know would wait for ever
+    /// and hold back every comparison with it (ruling 42 of the points plan). A file due for its
+    /// languages waits for them.
+    #[tokio::test]
+    async fn a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages() {
+        let unfetched = |mut rec: TorrentRecord| {
+            for title in &mut rec.titles {
+                title.spoken_languages = None;
+            }
+            rec
+        };
+        for (status, files, titles) in [
+            (503, vec!["Film.1.mkv"], vec![2]),
+            (404, vec!["Film.1.mkv", "Film.3.mkv"], vec![2, 3]),
+        ] {
+            let library = vec![
+                ("h001".to_string(), unfetched(by_hand(1))),
+                ("h002".to_string(), unfetched(by_hand(2))),
+                ("h003".to_string(), unfetched(fetched_single(3))),
+            ];
+            let reader = Arc::new(Reader::default());
+            let (app, _) = app_with(library, unchanged, reader.clone()).await;
+            put_reading_from_before(&app, 1);
+            let asked = Mutex::new(HashSet::new());
+            let failing = |tmdb_id: u64, _: MediaType| {
+                asked.lock().unwrap().insert(tmdb_id);
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                std::future::ready(Err(synthetic_status_error(status, b"no languages")))
+            };
+            let read = run_once_with(&app, &Tries::default(), failing).await;
+            assert_eq!(read, files.len(), "{status}");
+            assert_eq!(reader.read(), files, "{status}");
+            let asked = asked.into_inner().unwrap();
+            assert_eq!(asked, titles.into_iter().collect(), "{status}");
+        }
+    }
+
+    /// Ruling 42 of the points plan: a fetched single in English of a Finnish film whose spoken
+    /// languages were never fetched is judged by those once it is read, so it stays a checked copy.
+    #[tokio::test]
+    async fn a_fetched_single_stays_checked_once_it_is_read() {
+        let mut single = fetched_single(1);
+        single.titles[0].original_language = Some("fi".into());
+        single.titles[0].spoken_languages = None;
+        let library = vec![("h001".to_string(), single)];
+        let (app, _) = app_with(library, unchanged, Arc::new(Reader::default())).await;
+        let standing = async || {
+            let store = &app.store;
+            let records = store.all_torrents().await;
+            let readings = store.all_readings().await;
+            let readings = readings
+                .into_iter()
+                .map(|(hash, files)| {
+                    let files = files.into_iter().map(|(path, r)| (path, Some(r)));
+                    (hash, files.collect())
+                })
+                .collect();
+            let prefs = &app.config.get().acquisition.prefs;
+            let judged = Judged::of(&records, &readings, &Keeps::new(), prefs);
+            judged.standing("h001", "Film.1.mkv", &crate::store::movie_slot(1))
+        };
+        assert_eq!(standing().await, Standing::Passed { stated: true });
+        let known = |_, _| {
+            std::future::ready(Ok(TitleDetails {
+                title: "Film".into(),
+                year: None,
+                original_language: Some("fi".into()),
+                spoken_languages: vec!["en".into()],
+            }))
+        };
+        assert_eq!(run_once_with(&app, &Tries::default(), known).await, 1);
+        assert_eq!(standing().await, Standing::Passed { stated: true });
+    }
+
+    /// Rule 16 of the points design and decision 1 of its plan: the one copy of a torrent DMM
+    /// fetched is read too, and its languages and its video are stored.
+    #[tokio::test]
+    async fn a_fetched_single_is_read_for_its_picture() {
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            width: 3840,
+            height: 1600,
+        };
+        let mut reader = Reader::default();
+        reader.videos.insert(path_of(1), video);
+        let reader = Arc::new(reader);
+        let records = vec![("h001".to_string(), fetched_single(1))];
+        let (app, _) = app_with(records, unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 1);
+        let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+        assert_eq!(film.video, Some(video));
+        assert_eq!(film.tracks, mkv(&["eng"], &["eng"]));
+        assert_eq!(run_once(&app, &tries).await, 0);
+    }
+
+    /// The file is judged by its name then. Both a file whose languages are known and one nobody has
+    /// read are asked for once.
+    #[tokio::test]
+    async fn a_file_that_states_no_picture_is_read_once() {
+        let reader = Arc::new(Reader::default());
+        let (app, provider) = app_with(films(1..=2), unchanged, reader.clone()).await;
+        put_reading_from_before(&app, 1);
+        let tries = Tries::default();
+        assert_eq!(run_once(&app, &tries).await, 2);
+        assert_eq!(run_once(&app, &tries).await, 0);
+        assert_eq!(reader.read(), ["Film.2.mkv", "Film.1.mkv"]);
+        assert_eq!(provider.resolve_calls.lock().unwrap().len(), 2);
+        let readings = app.store.all_readings().await;
+        for id in 1..=2 {
+            let film = &readings[&format!("h{id:03}")][&path_of(id)];
+            assert_eq!(film.video, Some(Video::default()), "{id}");
+        }
+    }
+
+    /// Store a reading in Russian, as the build before the picture was read wrote it, of the film
+    /// `id` of [`films`].
+    fn put_reading_from_before(app: &AppState, id: u64) {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus"}]}"#;
+        let key = format!("h{id:03}|{}", path_of(id));
+        app.store
+            .put_raw_row("file_languages", &key, row.as_bytes());
+    }
+
+    /// The one copy of a torrent DMM fetched passed the check of its fetch. A read for its picture
+    /// that finds nothing to parse in three runs costs it nothing, and it is not read again.
+    #[tokio::test]
+    async fn a_fetched_single_that_no_longer_parses_still_counts_as_its_fetch_left_it() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::TracksNotFound));
+        let records = vec![("h001".to_string(), fetched_single(1))];
+        let (app, _) = app_with(records.clone(), unchanged, reader.clone()).await;
+        let standing = async || {
+            let readings = app.store.try_all_readings().await.unwrap();
+            let prefs = &app.config.get().acquisition.prefs;
+            Judged::of(&records, &readings, &Default::default(), prefs).standing(
+                "h001",
+                "Film.1.mkv",
+                &crate::store::movie_slot(1),
+            )
+        };
+        let tries = Tries::default();
+        for run in 1..=5 {
+            run_once(&app, &tries).await;
+            assert_eq!(
+                standing().await,
+                Standing::Passed { stated: true },
+                "run {run}"
+            );
+        }
+        assert_eq!(stored(&app).await, 1);
+        assert_eq!(reader.read().len(), 3);
+    }
+
+    /// Rule 16 of the points design: the languages stored for a file stay valid when the read for
+    /// its picture finds nothing to parse. That is stored after three runs, as for any file.
+    #[tokio::test]
+    async fn a_file_that_no_longer_parses_keeps_its_languages() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::TracksNotFound));
+        let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+        put_reading_from_before(&app, 1);
+        let tries = Tries::default();
+        for (run, read, video) in [
+            (1, 0, None),
+            (2, 0, None),
+            (3, 1, Some(Video::default())),
+            (4, 0, Some(Video::default())),
+        ] {
+            let (did, logs) = capture_async(tracing::Level::INFO, run_once(&app, &tries)).await;
+            assert_eq!(did, read, "run {run}");
+            // The line counts the languages the file keeps, not the tracks nobody could read.
+            let counted = "read 1 file(s): 1 with the wrong sound, 0 without the wanted subtitles, 1 that state no picture; 0 still due";
+            assert_eq!(logs.contains(counted), read == 1, "run {run}: {logs}");
+            let film = &app.store.all_readings().await["h001"]["Film.1.mkv"];
+            assert_eq!(film.tracks, mkv(&["rus"], &[]), "run {run}");
+            assert_eq!(film.video, video, "run {run}");
+        }
+        assert_eq!(reader.read().len(), 3);
     }
 
     /// While the readings table cannot be read it is not known what is unread, so nothing is.
@@ -1548,13 +1929,22 @@ mod tests {
         }
         // Unchecked for its tracks, which the line does not count.
         reader.tracks.insert(path(7), vec![]);
+        // All but two of the thirty leave out their picture, one of the two its codec.
+        for (e, codec) in [(8, Some(Codec::H264)), (9, None)] {
+            let video = Video {
+                codec,
+                picture: Some(Picture::Sdr),
+                ..Video::default()
+            };
+            reader.videos.insert(path(e), video);
+        }
         let (app, _) = app_with(vec![("aa".into(), pack)], unchanged, Arc::new(reader)).await;
         let (read, logs) =
             capture_async(tracing::Level::INFO, run_once(&app, &Tries::default())).await;
         assert_eq!(read, 30);
         assert!(
             logs.contains(
-                "read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles; 322 still due"
+                "read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles, 28 that state no picture; 322 still due"
             ),
             "{logs}"
         );
@@ -1569,6 +1959,47 @@ mod tests {
         let (read, logs) =
             capture_async(tracing::Level::INFO, run_once(&app, &Tries::default())).await;
         assert_eq!((read, logs.as_str()), (0, ""));
+    }
+
+    /// Ruling 72 of the points plan: a file that gives no answer for a week is named in the line of
+    /// each run that reads something, and gets a line of its own once a day, when it is tried again
+    /// and nothing else is read. A read that found nothing to parse is an answer, so it starts the
+    /// week again.
+    #[tokio::test]
+    async fn the_run_says_how_many_files_gave_no_answer_for_a_week() {
+        let reader = Arc::new(Reader::default());
+        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+        reader.fail("Film.2.mkv", Some(ProbeError::Unsupported));
+        let (app, _) = app_with(films(1..=2), unchanged, reader.clone()).await;
+        let tries = Tries::default();
+        let days_pass = |days: u64| {
+            for tried in tries.all().values_mut() {
+                tried.at = tried.at.saturating_sub(days * DAY);
+                tried.since = tried.since.map(|since| since - days * DAY);
+            }
+        };
+        let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
+        assert_eq!(run().await, (0, String::new()));
+        days_pass(6);
+        assert_eq!(run().await, (0, String::new()), "six days");
+        days_pass(1);
+        reader.fail("Film.2.mkv", None);
+        let (read, logs) = run().await;
+        assert_eq!(read, 1);
+        let told = "1 still due; 1 gave no answer for a week";
+        assert!(logs.contains(told), "{logs}");
+        assert_eq!(run().await, (0, String::new()), "it waits its day");
+        days_pass(1);
+        let (read, logs) = run().await;
+        assert_eq!(read, 0);
+        let told = "1 file(s) gave no answer for a week";
+        assert!(logs.contains(told), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        days_pass(1);
+        reader.fail("Film.1.mkv", Some(ProbeError::Unsupported));
+        assert_eq!(run().await, (0, String::new()), "it answered");
+        reader.fail("Film.1.mkv", Some(ProbeError::Transient));
+        assert_eq!(run().await, (0, String::new()), "the week starts again");
     }
 
     #[tokio::test]

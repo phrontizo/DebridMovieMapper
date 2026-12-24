@@ -242,14 +242,14 @@ Then `settings_defaults` says rule 27 of the two switches as the screen draws th
 The upgrade engine counts as on unless `upgrades_from_form` reads its interval as off (0 or an off word), and the removal of duplicates while its box is ticked.
 With both on, it says `SETTINGS_DEFAULTS`, "The upgrade engine and the removal of duplicates are on. Going on means you have read what each of them deletes, which the sentences below say."; with one on, "The upgrade engine is on." or "The removal of duplicates is on.", then "Going on means you have read what it deletes, which the sentence below says."; and with neither on, nothing, as after an environment that seeded `UPGRADE_INTERVAL_SECS=0` and `DEDUP_REMOVE_DUPLICATES=false` (`going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on`).
 Each switch that deletes carries the page's sentence (rule 27).
-The upgrade engine and the removal of duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick while it is off, as on the page.
+Neither draws a tick, since going on stands for it.
 The screen ends with the moved variables the environment sets (`AppState::env_moved`), by name and never with a value, under "These environment variables are set, and DMM no longer needs them: the database keeps their settings now, and the Settings page changes them. They can be taken out of the environment." (rule 28); with none set there is no list.
 
 `POST /ui/setup/settings` reads the four groups with the page's form functions and saves them to the record in one `AppState::change_settings`.
-A value outside its limits, or a switch that deletes turned on without its tick (`settings::unticked`, with the upgrade engine's and the removal of duplicates' ticks counted as given), refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
+A value outside its limits refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
 A save marks `settings_done`.
 The setup gate holds back the upgrade pass, the removals and every fetch until the confirmation, whatever the switches say (`the_setup_gate_holds_whatever_the_settings_screen_turns_on`).
-The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
+The selection repoint is not behind the gate; it deletes nothing.
 
 ### The confirmation
 
@@ -434,19 +434,20 @@ First-start setup shows the same table as its finished titles screen (see "First
 
 ## Settings
 
-`pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the library, upgrades and clean-up, and the advanced values.
-The connections' saves, the confirmation of a move and `PendingMoves` are in `pages/settings/connections.rs`, with their tests; the field tables and the drawing of the page stay in `pages/settings.rs`.
+`pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the points of the kinds of release, the library, upgrades and clean-up, and the advanced values.
+The connections' saves, the confirmation of a move and `PendingMoves` are in `pages/settings/connections.rs`, and the points with their confirming screen in `pages/settings/points.rs`, each with its tests; the field tables and the drawing of the page stay in `pages/settings.rs`.
 Every route answers 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
 
 | Route | What it does |
 |---|---|
-| `GET /ui/settings` | The seven groups, each a form with its own Save, showing the stored record and no secret. |
+| `GET /ui/settings` | The eight groups, each a form with its own Save, showing the stored record and no secret. |
 | `POST /ui/settings/debrid` | Tests and saves the provider, its token, the release search address and its proxy, and the time between release searches. |
 | `POST /ui/settings/tmdb` | Tests and saves the TMDB key. |
 | `POST /ui/settings/jellyfin` | Tests and saves Jellyfin's address, key and library folder, or clears the connection. |
-| `POST /ui/settings/quality` | Saves the highest resolution, the audio and subtitle languages, and the two preferences. |
+| `POST /ui/settings/quality` | Saves the audio and subtitle languages, the group headed "Languages". |
+| `POST /ui/settings/points` | Saves the points of each kind, each "Never" and the step, or answers with the screen that asks first (below). |
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
-| `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
+| `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the switch that removes duplicates. |
 | `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
 | `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about; a move to another account then starts, and a move to another server is made. |
 | `POST /ui/settings/move-seen` | Dismisses the line of a finished move to another account. |
@@ -455,17 +456,22 @@ Any other path under `/ui/settings` answers 404.
 The page shows the stored record, read once per request (`settings::load`), since the record holds each value as it was typed.
 When the record cannot be read, or the database holds none, the page answers 503 with "The settings could not be read. Try again."
 Each field that is typed or chosen shows its default beside its label, taken from `Settings::default()`, apart from the titles per upgrade pass, whose label says that a blank is no limit.
-The highest resolution and the episode file names are choices among the values the record stores (`settings::RESOLUTION_CHOICES`, `settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
+The episode file names are a choice among the values the record stores (`settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
 The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), labelled "Debrid service" in a group headed "Debrid service and release search", with "Choose a debrid service" chosen while the record names none.
 A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, each switch and each clear box a checkbox sent as `on`, and each secret a password field.
 
-A save of one of the four groups that are not connections reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
+A save of one of the four groups that are neither a connection nor the points reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
 A blank field takes its default, and a checkbox the form does not send is off.
 The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
 It runs in a task the request cannot cut short, so a POST the browser drops while the record is written leaves the page and the running service the same (`a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same`).
 Each of the four groups' forms carries, in a hidden field (`quality_drawn`, `library_drawn`, `upgrades_drawn` or `advanced_drawn`, `drawn_field`), a fingerprint of the group as it was drawn: a hash of the group's stored form (`fingerprint`), which holds no secret.
+The quality group is hashed without the record's two switches for HEVC and HDR and its highest resolution, which its form does not show and which follow the points, so a save of the points leaves a quality form good (`the_old_switches_are_gone`).
 Under the saves lock the fingerprint is worked out again from the record as it is then, and a form whose fingerprint differs was drawn before another save of its group, from another tab or by another admin (`drawn_stale`).
-Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the highest resolution among them (rule 10): the page answers 409 with "These settings were changed after this form was drawn, from another tab or by another admin, so nothing was saved. They are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
+Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the languages among them (rule 10): the page answers 409 with "After this form was drawn, these settings were changed in another tab or by another admin, or DMM was updated, so nothing was saved. The settings are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
+A build before 23 December 2026 counted one switch more in the upgrades group, `allow_resolution_downgrade`, so for that group a fingerprint worked out with the switch, on or off, matches too (`drawn_with_the_old_switch`).
+A page left open over the update therefore still saves, and what it sends for the switch is ignored (`a_form_drawn_while_there_was_a_switch_for_copies_above_the_limit_saves`).
+Every earlier build counted the highest resolution in the quality group, and that one the switches for HEVC and HDR too.
+A quality form such a build drew is refused once, since a change it holds of any of them would be lost, and the sentence therefore names the update as a cause too (`a_quality_form_drawn_before_an_update_is_told_of_the_update`).
 A form that carries no fingerprint, or an empty one, built by hand or left open from a build before the fingerprint, is refused in the same way, with 409 and nothing saved (`carries_no_fingerprint`).
 Since nothing shows that the group changed, the sentence above it is its own, `UNMARKED_FORM`: "This form carried no mark of when it was drawn, as a form left open from an earlier version of this page does, so nothing was saved. The settings are shown as they are now: look at them again and save once more."
 The group drawn under it carries its fingerprint, so the page's own form sent again goes through, and the log line of each refusal says which of the two it was (`a_form_with_no_fingerprint_saves_nothing`).
@@ -479,7 +485,8 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 | debrid | "The debrid service and release search settings are saved and in use from now." |
 | tmdb | "The TMDB key is saved and in use from now." |
 | jellyfin | "The Jellyfin settings are saved and in use from now." |
-| quality | "The quality settings are saved. They apply from the next run of each job." |
+| quality | "The language settings are saved. They apply from the next run of each job." |
+| points | "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." |
 | library | "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." |
 | upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
 | advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
@@ -500,14 +507,13 @@ That field carries `aria-invalid="true"` and an `aria-describedby` that names th
 The other groups show the stored values.
 When the record cannot be read at the save, the database holds none, the store refuses the write, a client cannot be built, or, for a Jellyfin save, the users cannot be read, the page answers 500 with "The settings could not be saved, and nothing was changed. Try again.", and the error goes to the log at warn.
 
-Three switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, removing duplicates, and replacing copies above the highest resolution.
+Two switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, and removing duplicates.
 Each carries a sentence that says what it deletes:
 
 - Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added at the debrid service can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
 - Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added at the debrid service can be deleted too. Off, the copies it would delete are only listed in the log, though a second copy of the very same release is deleted either way."
-- Beside "Replace copies above the highest resolution": "When a copy in the library is above the highest resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy with nothing to replace it is kept. Off, a copy above the limit stays as it is."
 
-While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes.", "I have read what removing duplicates deletes." or "I have read what replacing copies above the highest resolution deletes."
+While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes." or "I have read what removing duplicates deletes."
 A page drawn after a refusal reads the record again, so it also draws the tick of each switch the refusal names, which another save may have turned on in between (`ticks_to_draw`).
 A save that turns a switch on, off in the stored record and on in the form, is refused without that switch's tick, with "Tick the box to say you have read what this deletes." beside the tick.
 The upgrades save asks this inside the function `change_settings` applies (`settings::unticked`), so whether the switch was off is asked of the record the save changes.
@@ -515,9 +521,8 @@ A save that leaves a switch on, or turns it off, needs no tick.
 
 The fields that can bring a removal forward carry a sentence and no tick (rule 10):
 
-- The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
-- The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language, at most 20 a run. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
-- The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds one with the same picture or better, at most 20 a run. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
+- The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
+- The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds a release that has them, with as many points and no worse a source. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
 
 Before those sentences, each language field says what it takes, in the words the form function refuses with (`settings::audio_language_takes`, `settings::subtitle_language_takes`): "Type original for the title's languages, or a language code such as en or eng." and "Type none or off for no subtitle check, or a language code such as en or eng."
@@ -534,6 +539,8 @@ It puts them in one `div.setting-fields`, the class every rule of a field in `ap
 The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, a tick only for each switch in `ticks`, and whether each secret is stored from `set`, which `secrets_set` gives for a record.
 A secret's field shows no value whatever `values` gives, so neither a stored nor a typed secret reaches the page.
 `place` is `Place::Page` or `Place::Setup`; in setup the three fields whose sentences speak of a confirmation or of signing in say what setup does instead (`hint_in`): the token that another account's token is saved at once and the library is then read from that account, Jellyfin's address that another server is saved at once and every link to a Jellyfin account is taken away, and the clear box that the links are taken away.
+Setup's settings screen shows no points, so above its groups it says which resolutions are on "Never" and where that is changed: "DMM does not fetch 2160p or 1440p until you take them off Never under the points on the Settings page, after setup."
+It names the ones the record has so, and the sentence is left out when there is none (`resolutions_never_fetched`, `the_settings_screen_names_the_resolutions_on_never`).
 `.setting-fields` in `app.css` spaces the fields, keeps a text box or a select to 20 rem, indents a tick under its switch, frames whether a secret is set, and gives a refused control an edge and an outline in the problem colour.
 A switch's or a tick's box stands level with the first line of its words, also when they wrap, and the words of a refused one are in the problem colour.
 Since the stylesheet draws the box (finding 35 of the follow-up), a refused box takes the refused control's edge and outline too, as a refused text box does, 5.89 to 1 against the page in light and 6.95 in dark; the words were the one mark while the box was the browser's own and had no edge to mark.
@@ -541,6 +548,60 @@ That outline gives way to the focus ring when the control has the keyboard's foc
 `.caution` gives a note of caution its colour and size wherever it stands: beside a field, above a group and on setup's connections screen.
 `.settings` draws each group of the Settings page as a box and spaces the list on a confirmation page.
 `sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike; each connection's form then says nothing changed and tests nothing.
+
+### The points
+
+The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`, and the code is `pages/settings/points.rs`.
+The group "Points" stands after "Languages" and holds four tables, "Resolution", "Source", "Codec" and "Picture" (`points::tables`), with the step under them as a field like any other.
+A row is a kind, with the points a new database starts with beside its name, its number and its tick "Never" (`the_group_shows_the_stored_points`).
+A kind's number asks for no number pad, since a phone's may have no minus.
+A sentence about a kind, and what is wrong with its number or its tick, stands on a line of its own under the kind's row, and the field's `aria-describedby` names it.
+The resolutions have one sentence between them, under the last of them, which every one of their fields names: "A resolution on Never is not fetched, and the upgrade engine replaces the copies DMM has of it." (rule 26).
+Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
+
+A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).
+Its counts of titles and duplicates are what the scan's own planners give, on the same records, readings, picks and kept files (`affected`, `the_counts_are_the_planners`):
+
+| Count | What it is |
+|---|---|
+| copies ruled out | The files of films and episodes of a kind the new points rule out and the old ones did not, and how many of them the upgrade engine may replace. |
+| copies that lose or gain points | The files whose total falls or rises (`points::revalued`). |
+| titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves under the new points, the films it makes one for, which play from another copy until then, and those played from a duplicate counted next. |
+| duplicates | The torrents `tasks::plan_dedup` removes under the new points, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
+| files not read yet | The files that wait to be read for their picture (rule 19), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
+
+The titles and duplicates are all that the new points do, and not only what they do beyond the stored ones (ruling 63 of the points plan).
+While a day of hold runs the stored points have not been acted on, so a second change within it still tells what will move and go (`what_an_earlier_change_still_waits_to_do_is_said`).
+A torrent that holds an episode in several files counts by the one it serves it from (`selection::episode_file`), and a slot that would move from one of them to another counts among the titles (`an_episode_a_pack_holds_twice_counts_by_the_file_its_slot_names`).
+A slot made for an episode that two copies hold and no slot names is not counted: the tree lists such an episode once for each copy until then, so it is played from no other copy for it (`Planned::first_slots`, `an_episode_that_gets_its_first_slot_is_not_played_from_another`).
+
+A file that is not read yet is in the first two rows by its names, and it moves no title and is no duplicate, since the planners leave it where it is until it is read (`a_file_nobody_has_read_is_counted_by_its_name_and_moves_nothing`).
+The planners are therefore asked a second time with each such file taken as read, of the kinds its names give and with languages that pass (`languages::Judged::once_read`), and the sentence on these files says what that adds (ruling 64, `the_unread_files_say_what_they_can_add`).
+That is a number at most, since a file can turn out to be something else.
+
+What the upgrade engine may replace is its own answer (`upgrade::RuledOutCopies`, `upgrade.md`), without the copies that are duplicates, which go or stay but are not fetched anew (ruling 66, `a_ruled_out_copy_is_promised_only_what_the_engine_may_do`).
+Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
+The planners are asked as they will run once the day of hold after this change is over: what an admin decided and what the files count as is read as of a day later, and neither a hold that is running nor a library in use turns a count into 0.
+They run on a thread of their own, since they go through the whole library several times.
+
+A save asks in any of these cases, and is saved at once in every other (`a_change_that_touches_no_copy_saves_at_once`, `a_change_that_adds_nothing_is_no_question`):
+
+- A copy is ruled out, or loses or gains points.
+- The new points move a title or remove a duplicate that the stored ones do not, now or once every file is read.
+- A day of hold runs, that after this build's first start among them, and the new points move or remove anything, now or then.
+- The upgrade engine is on, the library holds a settled copy, and releases can beat copies that kept their points: the step falls, a kind's number rises, or a "Never" is taken off (`Points::lets_more_win`, ruling 65, `a_change_that_lets_other_releases_win_asks`).
+
+With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).
+The screen keeps nothing on the server.
+Its form sends the same fields to the same address, with the fingerprint of the points they change, `confirmed=1`, and `counted_under`, the quality and the upgrades groups as they were when it was drawn.
+So the second save knows what another admin changed meanwhile (`a_save_made_meanwhile_is_neither_undone_nor_hidden`):
+
+- Other points refuse it, with 409 and `STALE_FORM`, as any group's form drawn before another save is refused.
+- Another language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title, a duplicate or a copy the engine may replace is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
+- A form with `confirmed=1` and no `counted_under` is asked about like any other.
+
+The save is made under the saves lock, and only over the points and the two groups it was judged by; when one of them changed in between, it is judged again (`a_save_that_lands_between_the_count_and_the_lock_is_judged_again`).
+Points that are stored already are not saved a second time: a confirmed form sent twice leads to the same notice, and any other says that nothing was changed (`confirming_saves_what_was_shown`).
 
 ### The connections
 
@@ -765,8 +826,9 @@ The title's page counts its copies through the same standing (`title::held_copie
 A copy `observe` has just settled reads as gone until identification stores its details: for the rest of that tick, or longer while the lookup of its file list fails or TMDB is failing, its card reads "Waiting" and its title's page leaves the copy out.
 Nothing acts on that state: the standing is read by the pages alone.
 For a show's missing episodes, a copy on its way whose files name no episode supplies the episode it was fetched for, through `tasks::supplied_episodes`, the code the monitor and the title's page use; a special (season 0) on a copy on its way is left out with `is_regular_episode`, as the monitor leaves it out.
-The card's best copy is the one whose recorded quality `release::quality_rank` ranks highest.
-Dedup and the selection pass order copies the same way, but each at its file's quality capped by what the file's name shows (`selection::served_rank`).
+The card's best copy is the first in `selection::CopyOrder` (`selection.md`), before any whose torrent has left the account: for a film the copy the library plays, and for a show the one the planners rank best (`a_card_names_the_copy_the_library_plays`).
+Its quality is worded as the record has it.
+`Library` reads the order once for its page (`Library::copy_order`), and a title's page lists its copies by it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
 `html::title_list` draws the cards for this page and the pages that follow, and `html::view_switch` draws the two view buttons.
@@ -1047,7 +1109,8 @@ A line's buttons stand 0.5 rem apart, and from its words, as a card's do.
 An admin also gets a form that puts the title on the list of another user who does not list it, chosen from a drop-down: "Add to the list of", a select as wide as the longest name, and "Add", in one row (`.box .add-for`), the select and the button one height.
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
-"What the library holds" has one line per copy, the best first by `release::quality_rank`: one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
+"What the library holds" has one line per copy, in the order the card names its best copy by (`selection::CopyOrder`, `the_copies_stand_in_the_order_dmm_ranks_them`): one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
+A copy the instant repair hides keeps its line, after those of the copies that can play (`a_shows_copies_stand_in_the_order_its_episodes_are_served`).
 A placed set DMM is still checking gives a line on the page of each title it holds, ending "being fetched".
 A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
@@ -1133,18 +1196,27 @@ The list as a whole, its reads of TMDB, the search and the season counts, is bou
 The page reads its title from TMDB within `pages::TMDB_WAIT` (15 s) before the list starts, so the request ends inside the minute after which `app.js` puts a waiting button back.
 A search dropped at the bound keeps its place in the scraper's limiter, so a second search, sent once the button is back, waits behind it there.
 A list that runs out says "The search took too long. Try again." (`a_search_that_does_not_answer_in_time_says_so`).
-Each release is a `li.release`: its name ("A release with no name" when it has none), what it holds and its facts ("Season 1, all 6 episodes · 1080p · BluRay · HEVC · 14 GB", the count of episodes from TMDB's season, else "every episode"), whether it is ready now or how many share it, with its score, its marks (`span.mark`), "How it scored" (`details.scored`, a row per `release::ScorePart` and the score last, the sharers' row reading "Shared by 30" so that "source" means only where the release came from), and its buttons.
+Each release is a `li.release`: its name ("A release with no name" when it has none), what it holds and its facts ("Season 1, all 6 episodes · 1080p · BluRay · HEVC · 14 GB", the count of episodes from TMDB's season, else "every episode"), whether it is ready now or how many share it, with its points, its marks (`span.mark`), "How it scored" (`details.scored`), and its buttons.
+"How it scored" has a row for its resolution, source, codec and picture with what each earns, and the points last (rule 31 of the points design, `the_parts_are_the_four_kinds_and_their_total`).
+The words are `points::part_words`: a codec the release does not state reads "Codec not stated" and a picture "SDR (not stated)", a resolution or a source DMM does not know reads "Resolution not known" or "Source not known", since a DVD rip states a source that is none of the four, and "(never)" follows a kind marked "Never".
+Without a resolution or a source the picture does not count as SDR, so it reads "Picture not stated", and a sentence says why a stated codec earns less than its points, "Its source is not known, so its codec and picture get the fewest points any codec or picture has." (rule 7, `a_kind_the_name_does_not_give_says_so`).
+The facts above the points name the four kinds by the same words and from the same place (`ReleaseInfo::kinds`), so they never differ from the rows: a release named 1080p BluRay whose file is named 720p WEB reads "720p · WEB" once DMM has read the file (`releases::facts_text`, rulings 75 and 86 of the points plan, `the_line_above_the_points_never_says_another_kind`).
+They leave out a kind DMM does not know, SDR, and a codec with no name of its own, and a camera recording says "Camera".
+Under the rows `releases::notes` gives a `p` for each thing that applies: "From the file itself." for a release DMM read before (rule 17, `a_release_read_before_says_its_kinds_are_the_files`), or "From the file itself, but its picture from its name only.", "…, but its codec from its name only." or "…, but its codec and picture from its name only." where the file left one or both out (`languages::KindsFrom`), or "From the file itself, but the plus of HDR10+ from its name only." for one read as HDR10 and named HDR10+, with "its codec and the plus of HDR10+" where the file left the codec out as well (`releases::plus_by_name`, `a_release_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`), the sentence on what is not known, "Ready now", and why the release comes after every other as ready, whatever its points: "Audio in another language: it comes after every other release that is as ready." or "Smaller than 50 MB: it comes after every other release that is as ready." (rule 10 and ruling 33 of the points plan).
 A release that holds only part of a season, because the search has that season as two, says "Part of season 2" (`Line::part_of`, `a_line_says_which_season_a_release_is_part_of`).
 The facts name the languages the release's flags give for its sound, "Audio: Romanian" for a release flagged 🇷🇴, in the English names `language_name` holds, which a copy's page uses too; a flag with no name there is left out, and a release that says it has many languages says "Audio: several languages" (`a_line_names_the_language_of_a_release_flagged_ro`).
-Each button is described by the line's name (`aria-describedby`), so a screen reader that moves from button to button names the release (`each_button_is_described_by_its_releases_name`).
+Each button and the summary "How it scored" are described by the line's name (`aria-describedby`), so a screen reader that moves from one to the next names the release (`each_button_is_described_by_its_releases_name`).
 The marks are "In the library", "DMM's choice", "Picked", "Never fetched since 3 Dec: Poor sound", "Failed a check on 2 Dec: …" in `picking::failure_words`, and "Corrected to another title" (`each_mark_is_drawn_in_its_words`); a row turned away with no time recorded gives no date.
-A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its score: "A camera recording", "2160p, above the 1080p limit set in Settings", the release's own resolution and then the limit (`MaxResolution::height`), and "Not ready and no one shares it".
-Only a line the resolution limit alone drops (`Line::cap_alone`) has buttons: "Pick anyway", not filled, with "DMM replaces it when a release within the limit turns up." beside it (`span.hint`), and "Never fetch this" or "Allow again" as on a ranked line (rule 17 of the numbering design, `a_line_the_cap_alone_drops_offers_pick_anyway`).
-Every other filtered line has none, so a camera recording above the limit offers no pick (`a_camera_recording_has_no_pick_anyway`).
-A line above the limit that holds several seasons says so and offers "Never fetch this" alone (`a_release_of_several_seasons_above_the_cap_cannot_be_picked_anyway`).
-It keeps its marks, so the library's copy above `MAX_RESOLUTION` still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
+A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its points: "A camera recording" and "Not ready and no one shares it".
+One of a ruled-out kind, a resolution on "Never" among them, is dim too, but keeps its points and "How it scored", and says "Never fetched: 2160p" among its marks, the first kind it states that an admin ruled out (`points::kind_words`, `a_ruled_out_release_says_which_kind_and_can_be_picked_anyway`).
+The resolution is the one its facts and its points name (`points::Resolution::of`), so a release named 4320p says "2160p" in each (`a_release_of_an_odd_height_is_called_by_one_resolution`).
+Only a line that a ruled-out kind drops, and nothing else (`Line::settings_alone`), has buttons: "Pick anyway", not filled, with what DMM does with the copy later beside it (`span.hint`), and "Never fetch this" or "Allow again" as on a ranked line (rule 32 of the points design, `a_line_never_alone_drops_offers_pick_anyway`, `a_line_of_a_ruled_out_kind_offers_pick_anyway`).
+The sentence is "DMM replaces it when a release of a kind you allow turns up.", and while the upgrade engine is off "The upgrade engine is off, so DMM does not replace it." (`releases::replaced_when`).
+Every other filtered line has none, so a camera recording at 2160p offers no pick (`a_camera_recording_has_no_pick_anyway`).
+A line on "Never" that holds several seasons says so and offers "Never fetch this" alone (`a_release_of_several_seasons_on_never_cannot_be_picked_anyway`).
+It keeps its marks, so the library's copy of a resolution on "Never" still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
 "Pick this release" posts to `…/pick` with the release's hash, what it holds, the episode, and the hashes ranked above it, which the pick passes over; it waits with "Picking…".
-"Pick anyway" posts the same fields and `over=1`, and passes over every ranked release (`releases::passed_over`), so the upgrade engine never replaces the pick with one of them (rule 20).
+"Pick anyway" posts the same fields and passes over every ranked release (`releases::passed_over`), so the upgrade engine never replaces the pick with one of them (rule 12 of the points design).
 A release that holds several seasons says "This release holds several seasons, so it cannot be picked." and offers no pick.
 A title a pick may not be made for (`picking::may_pick`: leaving, only come along with another title, or on no list and not held as the library's own) offers none either, with a line that says why: "Nothing can be picked for a title that is leaving.", "Nothing can be picked for a title that only came with another one." or "Nothing can be picked for a title nobody lists." (ruling 25, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
 "Never fetch this" posts to `…/never`, which ends every decision to keep a file of the release in the transaction that writes its row (`Store::turn_away_and_stop_keeping`, ruling AF of the unread-files plan, `never_fetch_this_ends_the_keeps_of_the_release`); a release turned away offers "Allow again" in its place, which posts every scope that applies on this page, and a release a correction moved to another title offers neither.
@@ -1152,8 +1224,8 @@ On a film's page a scope is only "all": a row of an episode of a show that share
 A release with a row that does not decode is turned away for everything, and its line's "Allow again" posts "all", which also deletes that row (`Store::allow_again`).
 The turned-away box below cannot list such a row, since its titles cannot be read.
 
-`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, at most 200 passed-over hashes, each 40 hex, and `over` absent or `1`; anything else answers 400, and nothing is searched again.
-`over=1` records the pick with `over_the_cap`; without it, the pick job refuses a release the limit drops, as before (`pick_anyway_records_that_it_goes_over_the_cap`).
+`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, and at most 200 passed-over hashes, each 40 hex; anything else answers 400, and nothing is searched again.
+A page an older build drew may also send `over`, which is not read, so its pick is recorded like any other (`pick_anyway_records_a_pick_like_any_other`).
 It refuses with 409 a release of several seasons, a title a pick may not be made for, a release turned away or corrected away from the title, and a second pick while the first is on its way, whether it waits, is being fetched or is being checked ("A pick of this is still on its way. Pick again once it is done."), and records nothing then (`a_pick_that_cannot_be_is_refused_and_records_nothing`, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
 It needs the lists, the records, the turned-away releases and the corrections to tell those apart, so a read of any of them that fails answers 503 and records nothing; the records are read with `Store::try_all_torrents`, since an unread library taken for an empty one would let a title that only came along be picked (`a_pick_whose_records_cannot_be_read_answers_503_and_records_nothing`).
 Otherwise `picking::request` records it and wakes the pick job, and the page leads back with "DMM fetches the release you picked. This page says how far it has got." (`a_pick_records_a_request_and_leads_back_to_the_title`).
@@ -1193,8 +1265,16 @@ The notice after a change of a whole title says what the shown files are now, th
 With no listing stored, it lists the record's files.
 Under the "Shown as" line of each file placed as a film or on an episode, a `p.languages` says what DMM read of its tracks (`copy::languages_line`, rule 39 of the unread-files design): "Sound: English, Russian. Subtitles: English.", each language once, in the order of the tracks.
 A track with no language, one the probe only assumes is English, and one tagged `und`, `mul`, `mis` or `zxx` is "not stated" (ruling G); a code with no English name in `releases::language_name`, which holds both three-letter forms of a code that has two, is shown in capitals, "Sound: HAW."; a file with no sound or no subtitle track says "No sound." or "No subtitles.", and one whose tracks could not be parsed says "DMM could not read its languages.".
+A `p.kinds` says what the file scores (`FileLanguages::kinds_line`, rule 33 of the points design): "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.", in the words of "How it scored" (`a_file_shows_its_kinds_and_points`).
+The file is weighed as the planners weigh it: `languages::Judged::as_judged` puts on it what DMM read, and `selection::served_quality` caps it by its own name, so a file named 720p in a 1080p pack is 720p.
+"By its name only." follows when nothing of its kinds comes from the file (`Judged::kinds_from`): DMM has not read it for its picture, cannot read its container, or found neither its codec nor its picture in it (`a_file_not_read_yet_says_its_name_is_all`).
+A file that states one of the two while its name alone gives the other says "Its picture by its name only." or "Its codec by its name only.", and one whose image gave the resolution and nothing else "Its codec and picture by its name only.".
+A file read as HDR10 and named HDR10+ says the sentence a title's releases say, "From the file itself, but the plus of HDR10+ from its name only.", or "From the file itself, but its codec and the plus of HDR10+ from its name only." (rule 14, `a_file_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`).
+"You ruled out this kind: Dolby Vision only." follows for a file of a kind marked "Never", with the first such kind (`a_ruled_out_file_says_so`).
+A file placed on no film or episode, or with no quality on record yet, has no such line, and nor has any while the readings cannot be read (`a_file_dmm_does_not_weigh_says_no_kinds`).
 A second `p.languages` says what the file counts as (`copy::standing_line`, rule 40), judged as the jobs judge it (`languages::Judged`) for its first slot that an admin's decision to keep it does not hold (ruling D).
-A file with the wrong sound says "Its sound is not in the language set. DMM replaces it when it finds a better release.", one without the wanted subtitles "It has no subtitles in the language set. DMM replaces it when it finds one with the same picture or better.", and each stops after its first sentence when the upgrade pass would not replace the file (ruling AD): while the engine is off (`with_the_engine_off_nothing_is_promised`), for a title the pass leaves alone for the lists, leaving or only come along, as `upgrade::left_alone_for_the_lists` says, and while `Store::list_snapshot` fails.
+A file with the wrong sound says "Its sound is not in the language set. DMM replaces it when it finds a better release.", one without the wanted subtitles "It has no subtitles in the language set. DMM replaces it when it finds one that has them, with as many points and no worse a source.", and each stops after its first sentence when the upgrade pass would not replace the file (ruling AD): while the engine is off (`with_the_engine_off_nothing_is_promised`), for a title the pass leaves alone for the lists, leaving or only come along, as `upgrade::left_alone_for_the_lists` says, and while `Store::list_snapshot` fails.
+A file without the wanted subtitles that is of a kind marked "Never", and was read for its picture, says "DMM replaces it when it finds a release you allow that has them." for the second, since `points::improvement` then asks for no points and no source (`FileLanguages::rules_out`, `a_ruled_out_file_without_subtitles_waits_for_any_allowed_release`).
 A set DMM could not split, a file before setup is finished and one in the day after a language change keep both sentences, since the replacement only waits.
 A file due a read says "DMM has not checked its languages yet." alone.
 A file that passed and one that is unchecked for another reason have no second line, and a file with no reading, such as an AVI, has no first line; a file shown beside a title, or as nothing, has neither (`a_file_placed_on_nothing_has_no_line`).
@@ -1272,11 +1352,19 @@ A file that passed, one due a read and one beside a title offer neither (`a_file
 Its sentences say "DMM no longer judges it by its languages, and no upgrade replaces it.", or the first clause alone where the upgrade pass would not replace the file (ruling AD); "The library plays it for S02E03, in place of the copy it plays now." only while another copy's file holds a slot the keep would take (`languages::slots_to_take`; `the_screen_names_the_slot_only_when_another_copy_holds_it`); and "It still goes when nobody lists Breaking Bad (2008).", left out for a set DMM could not split (`a_set_dmm_could_not_split_does_not_say_it_goes`) and, logged at warn, while the copy's corrections cannot be read, since such a set cannot then be told.
 Several films or episodes are joined with "and" in the first and "or" in the second, "Heat (1995), Ronin (1998) or S01E02" (`copy::joined`).
 Its form carries the file's index and its path (`file` and `path`).
-A file that no longer fails, one that is gone and one of a copy the debrid service no longer lists get "The file is no longer one DMM would replace." with 409 and no button; one kept already gets "Kept." as a plain notice (`Steps::done_already`), with 200 and no button (`the_notices_follow_the_store`).
+A file it cannot keep gets a sentence with 409 and no button: "The file no longer fails the language check.", "The copy's files have changed." for one that is gone, "The debrid service no longer lists this copy.", "The file is marked as bad.", "DMM never fetches this release again." or "DMM has not checked its languages yet." (`copy::nothing_to_keep`); one kept already gets "Kept." as a plain notice (`Steps::done_already`), with 200 and no button (`the_notices_follow_the_store`).
 `POST …/keep` keeps the file, or every failing file of the copy, through `languages::keep`, under the admin's name and the request's time, and answers 303 to `?did=kept&file={index}` or `?did=kept`, whose page says "Kept." in the good colour while the store agrees (`keeping_a_file_stores_who_and_when_and_takes_its_slot`).
 Sent again for a file kept already, it leads to the same address and changes nothing.
-Sent for a file that no longer fails, for an index that names no file of the record, for a path that is not the file at the index, with an index and no path, or for a copy the debrid service no longer lists, it changes nothing and answers 409 with the copy's page and "Nothing was changed: the file is no longer one DMM would replace." (`a_form_for_a_file_no_longer_at_its_index_changes_nothing`, `a_keep_of_a_copy_no_longer_listed_changes_nothing`); an index that is not a number answers 404.
-A keep refused because a mark as bad written while it waited covers the file changes nothing and answers 409 with the copy's page, whose mark line names the mark, and "Nothing was changed: the file is marked as bad." (`a_keep_refused_for_a_mark_written_meanwhile_says_it_is_marked`).
+Sent for a file it cannot keep, it changes nothing and answers 409 with the copy's page and why:
+
+- "Nothing was changed: the file no longer fails the language check." for a file that passes by now, which DMM can still replace for its kind or its points (`a_file_that_passes_or_is_due_offers_nothing`).
+- "Nothing was changed: the copy's files have changed." for an index that names no file of the record, a path that is not the file at the index, or an index and no path (`a_form_for_a_file_no_longer_at_its_index_changes_nothing`).
+- "Nothing was changed: the debrid service no longer lists this copy." (`a_keep_of_a_copy_no_longer_listed_changes_nothing`).
+- "Nothing was changed: the file is marked as bad." for a mark as bad that covers the file, written before the keep or while it waited; the page's mark line names it (`a_keep_of_a_file_marked_before_says_it_is_marked`, `a_keep_refused_for_a_mark_written_meanwhile_says_it_is_marked`).
+- "Nothing was changed: DMM never fetches this release again." where the row that covers the file came from "Never fetch this" (`Reason::TurnedAway`), which is no mark as bad (`copy::turned_away_for`, `a_keep_of_a_release_never_fetched_does_not_say_it_is_marked`).
+- "Nothing was changed: DMM has not checked its languages yet." for a file still to be read (`a_file_that_passes_or_is_due_offers_nothing`).
+
+An index that is not a number answers 404.
 
 `GET …/unkeep` is the same screen, headed "Stop keeping it", saying "DMM judges it by its languages again, and replaces it when it finds a better release.", or the first clause alone where the file would pass or the upgrade pass would not replace it, with one filled button, "Stop keeping it", which waits as "Stopping…"; a file nobody keeps gets "No longer kept." as a plain notice, with 200 and no button, and a file no longer there "The copy's files have changed." with 409.
 `POST …/unkeep` deletes the decision (`Store::stop_keeping`) and answers 303 to `?did=unkept&file={index}` or `?did=unkept`, whose page says "No longer kept." while no decision is left; nothing is read again, so the file is judged by its stored reading (`stopping_judges_it_by_its_stored_languages_with_no_new_read`).
@@ -1689,6 +1777,7 @@ It answers the details of the titles the library does not hold, and its image ho
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
 One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; only the spec with JavaScript off confirms it, in a household of its own.
+The survey's third confirmation is that of the points (`settings-points`), reached by ruling H.264 out and lowering 1080p, of which the household holds many copies; `settings.spec.js` and the spec with JavaScript off confirm it, each in a household of its own.
 The `household-jellyfin` scenario is the household with a Jellyfin stub on loopback, whose address, key, library folder and server id the stored settings record holds, as a save of the connection leaves them, so the users page draws its Jellyfin column, a link form in each row, the Jellyfin account in the form that adds a user, and the webhook's address, from a stored secret.
 James has a password of his own and is linked to the account whose name, `FamilyLivingRoomTelevision2026`, is thirty characters long, so his row offers "Clear password" and draws that name above his select; Alex and Jo are linked to none.
 The name has no hyphen or space, so a line can break inside it only where the page allows, and its capitals make it wider than the select's greatest width.
@@ -1697,7 +1786,7 @@ The `setup` scenario is a database in which setup has not started: the settings 
 Its Jellyfin stub is the household's stub serving other data (`SETUP_JELLYFIN`): it lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
 The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
 Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
-With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-one kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
+With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-nine kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
@@ -1738,6 +1827,7 @@ The specs check, in each of the four projects, that:
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, "More results" leads to one page more as a plain link, My watchlist's filters work as plain links and "Remove" under "Waiting" comes back to that filter with its notice, a count one lower and the line of what left, whose link leads to the whole list with the film under "Left your list in the last 7 days", and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms; a copy's search for the right title, its "Change it", which lands on the copy's page with "Changed: …", and its "Remove the correction", which lands there with "Correction removed: …"; and a member's change of her own film, from "This is not Zuni Mesa?" on its page through the search to "Change it", which lands on the film's page with "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018).";
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
+- "How it scored" opens from the keyboard under each release that has one, and its rows, like the line of each file's kinds and points on a copy's page, fit a window of 320 pixels (`title.spec.js` and `copy.spec.js`, which keep screenshots of both as `title-releases-scored-*.png` and `copy-pack-scores-*.png`);
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
 - in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, cannot be fetched, kept, waiting, fetching, and the film in a set) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
@@ -1782,7 +1872,7 @@ Finding 11's fifth spec loads Jo's watchlist, whole and under "Cannot be fetched
 Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
 The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
 The `household-moved` scenario is the household after a move of the library to another account has finished, 3 releases brought over and 1 given up, as `account_move::save_state` leaves it, so the Settings page draws the move's line and its "Dismiss", which no other scenario draws; its Settings page is among the pages the survey visits.
-The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step, the two confirmation pages, a copy's search for the right title, a copy's two confirming screens and a member's confirming screen of a change of their own film each have theirs.
+The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step, the three confirmation pages, a copy's search for the right title, a copy's two confirming screens and a member's confirming screen of a change of their own film each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
 On `chromium` and `iphone` it also saves My watchlist in the rows view (`watchlist-rows.png`).
 It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter after an add, whose notice stands under the heading; the library after "Keep forever" on the show under way, in the grid (`library-kept`) and in the rows (`library-rows-kept`), and on the film not found yet on a window of 360 by 560 (`library-short-kept`), My watchlist after "Put back" and the search page after an add, whose notices are in the card; My watchlist after "Remove" (`watchlist-removed`), whose notice stands under the heading; a title's page; and the users page.

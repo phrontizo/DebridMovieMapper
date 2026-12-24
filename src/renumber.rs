@@ -2322,7 +2322,6 @@ mod tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         app.store.put_pick_request(pick.clone()).await.unwrap();
 
@@ -2490,7 +2489,6 @@ mod tests {
                     passed_over: Vec::new(),
                     by: "a".into(),
                     at: 1,
-                    over_the_cap: false,
                 },
             )
         };

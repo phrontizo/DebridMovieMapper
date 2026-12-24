@@ -9,7 +9,9 @@ The selection repoint, dedup, `observe`'s pack gate and an upgrade's prune ask w
 
 ## A reading
 
-A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`) and when the upgrade engine last searched for a replacement and found nothing (`searched_at`).
+A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`), when the upgrade engine last searched for a replacement and found nothing (`searched_at`), and what was read of its picture (`video`, `probe.md`).
+`video` is `None` in a reading written before DMM read the picture.
+Its tracks stay valid, so the file counts as before until it is read once more (rule 16 of the points design, `a_reading_from_before_is_still_judged_for_its_languages`).
 It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
@@ -17,11 +19,16 @@ A row that does not decode is `None` there, and its file is `Due`.
 
 ## Which files are read
 
-`files_to_read` gives the files of a torrent's record that the reading job reads, whether it has read them yet or not (rule 1).
+`files_to_read` gives the files of a torrent's record that the reading job reads for their languages, whether it has read them yet or not (rule 1).
 Each is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts and whose files are read.
 A torrent DMM fetched that holds a single copy has none, because the check of its fetch read that copy.
 When a reading of such a torrent does not decode and it has no other of that copy, the copy is read again (rule 11, `a_fetched_copy_whose_reading_does_not_decode_is_due`).
 The copies are counted before the container is looked at, so in a fetched pack of one MKV and one AVI the MKV is read.
+
+`files_to_see` gives those the job still has to read for their picture (rule 16 of the points design).
+They are the same files and the single copies DMM fetched, each with no reading or with one that has no `video` (`a_file_is_due_for_its_picture_until_it_was_read_for_it`).
+A file is never `Due` for its picture alone, so a fetched single counts as its fetch left it until the job reads it.
+Then its languages are stored too, and it is judged by them like any other file.
 
 ## A decision to keep a file
 
@@ -95,7 +102,7 @@ The first line that applies decides:
    Otherwise a 1080p file found to lack the wanted subtitles would cost the library a checked 720p copy.
 5. A copy that passed with no stated language does not make one redundant whose wanted language is stated (rule 15).
 6. Any other copy may.
-   An `Unjudged` one, such as an AVI, may therefore still make a `Passed` one redundant.
+   An `Unjudged` one, such as an AVI, may therefore still make a `Passed` one redundant, where the points say that a slot would leave the `Passed` one for it (`points::Weight::makes_redundant`, `tasks.md`).
 
 ## Which copy takes a slot
 
@@ -115,6 +122,7 @@ One without is judged by how it came:
 
 - It is `Due` when `files_to_read` names it (`a_file_is_judged_by_its_tracks_and_is_due_without_a_reading`).
 - The one copy of a torrent DMM fetched passed the check of its fetch, so it is `Passed { stated: true }`, or `Unchecked(Tracks)` when its quality is marked `unverified` (`a_file_the_job_does_not_read_is_judged_by_how_it_came`).
+  A reading with no tracks says nothing against that check, so such a copy counts the same (`a_fetched_copy_read_with_no_tracks_counts_as_its_fetch_left_it`).
 - Any other file is `Unjudged`.
 
 The scan places the files of a new torrent a little after it arrives, and an upgrade's swap comes before that.
@@ -132,6 +140,34 @@ It also holds for a kept file placed on no title, so that its torrent is not rem
 
 `as_judged` gives a record whose files have `quality.unverified` set as their tracks say: false for `Passed`, true for `Unchecked`, and as recorded for the rest (rule 19).
 The planners rank that copy of the record, and it is never written back (`as_judged_sets_only_what_the_tracks_answer`).
+`file_as_judged` does the same for one file, which is how the files a torrent holds of one episode are weighed against each other (`selection::episode_file`, `selection.md`).
+For that `Judged::with_slots` holds which of them each slot names, and `is_a_dub_by_its_path` which of them is a dub by its path.
+`Judged::with_corrections` holds which files a person placed on their episodes, since the size of such a file says nothing of what it is (`is_placed_by_a_person`).
+
+It also puts the kinds of `points.md` on each file's quality, a kept file's too (rules 14 and 15 of the points design):
+
+- `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
+  A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
+- `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
+  `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
+- `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
+  A file in a container DMM cannot read, and one it read and found nothing in, are not due.
+  A file with no recorded quality keeps none while it is due, which counts as not read too (`points::Rank::due`), and gets one of unknown kinds once it is not, so it waits for nothing.
+
+`as_the_file` gives the quality of one file of a torrent the scan has not placed yet, so that `observe` can weigh the file its check has just read (`acquire.md`).
+`file_quality` gives that of a file of a release from its reading alone, for a staged release (`upgrade.md`).
+`as_read` gives a release a search found the kinds of its file, when DMM has read the release before (planning decision 9 and ruling 31 of the points plan, `a_release_found_again_counts_by_the_file_that_was_read`).
+A search result that names a file takes the kinds of that file, or keeps those of its names when the file was not read: what DMM read of film A of a set says nothing of film B (`a_file_the_search_does_not_name_rules_nothing_out`).
+One that names no file takes the codec and the picture of the files that were read when those are all alike, and its resolution and source stay its own (rule 15 of the points design).
+Its answer, a `KindsFrom`, says where those kinds come from, and `kinds_from` says the same of a file in the library; the pages show both (`ui.md`):
+
+- `TheFile`: DMM read something of the file, and the codec and the picture it counts as are not from a name. The size of the image counts as read where no name gives a resolution.
+- `ButTheCodec`, `ButThePicture` and `ButBoth`: the file left out the codec, the picture or both, and a name gives them. An MKV can state its codec and nothing of its picture, and "Dolby Vision only" is then what its name says.
+- `ButThePlus` and `ButTheCodecAndThePlus`: the file reads as HDR10, and a name makes it HDR10+ (rule 14 of the points design). The probe does not reach the part of a file that says HDR10+, so the plus always comes from a name.
+- `TheName`: nothing was read, or the file states nothing.
+
+Of several files that are all alike, what one of them leaves out counts as from its name.
+
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 
 `settled_at(now)` marks the files of torrents added by hand that were read with the wrong sound less than `SETTLE_SECS` (a day) before `now` (ruling AJ of the unread-files plan).
@@ -140,14 +176,19 @@ The copy's page offers "Keep this file anyway" only once the file is read, so th
 Its slot still moves at once, and a copy DMM fetched is not held back.
 `selection::DecidedTables::read` calls `settled_at`, and a `Judged` built without it holds nothing back.
 
+`once_read` takes every file that waits to be read for one that was, of the kinds its names give and with languages that pass.
+Only the Settings page uses it, to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`); nothing is moved or removed by it.
+
 ## Waits
 
-`settling` is true for `SETTLE_SECS` (a day) after a language setting changed (rule 14).
+`settling` is true for `SETTLE_SECS` (a day) after the time it is given, that of a change of a language setting (rule 14) or of the points (`Store::settling` asks both).
 `same_languages` says whether two sets of preferences want the same languages, and a save for which it says no stores the time of the change (`app_state.md`).
 It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
 `search_due` says whether a file with the wrong sound, or one read and found unchecked, is searched for again (rule 30, ruling AK of the unread-files plan): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
 `Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and its newest reading is less than `HALF_READ_WAIT_SECS` (a day) old.
 The upgrade pass then replaces none of its files for its sound, so a pack in the wrong language throughout is replaced by one pack (planning decision 3 of the unread-files plan, `a_torrent_is_still_being_read_for_a_day_after_its_newest_reading`).
+`still_being_read_for_its_kinds` counts a file due for its picture alone too, and the pass asks it for a file of a ruled-out kind (ruling 54 of the points plan, `upgrade.md`).
+`was_read` says whether a file has a reading at all.
 
 `languages::fixtures`, for tests only, builds the tracks and the readings the tests of other modules share.

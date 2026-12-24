@@ -157,6 +157,10 @@ pub struct AppState {
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
     /// a restart starts with none.
     pub jellyfin_events: Arc<std::sync::atomic::AtomicU64>,
+    /// The end of the day after a changed setting that dedup last said it waits for
+    /// (`tasks::dedup_owned`), in Unix time, 0 for none: it says each one once and not on every
+    /// scan. Kept in memory, so a restart says it again.
+    pub dedup_wait_said: Arc<std::sync::atomic::AtomicU64>,
     /// How far the first read of the library has got ([`FirstScan`]).
     pub first_scan: Arc<FirstScan>,
     /// The moved variables the environment sets (`settings::env_set`), read once at start-up, which
@@ -255,6 +259,7 @@ impl AppState {
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dedup_wait_said: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             first_scan: Arc::new(FirstScan::default()),
             env_moved: crate::settings::env_set(&|name| std::env::var(name).ok()).into(),
         })
@@ -349,10 +354,11 @@ impl AppState {
     /// configuration ([`Self::put_built`]), in that order. `saves` is the saves lock the caller
     /// holds from before its build to after its configuration set. If a client cannot be built, or
     /// the record cannot be written, the error is returned and nothing has changed. A record that
-    /// names another sound or subtitle language than the running configuration is stored with the
-    /// time of the change (`Store::languages_changed_at`). The caller runs
-    /// it in a task its own caller cannot cut short ([`Self::change_settings`], and the switches in
-    /// `account_move` and `jellyfin_move`), so the write is never left without the swap.
+    /// names another sound or subtitle language than the running configuration, or holds other
+    /// points, is stored with the time of the change (`Store::languages_changed_at`,
+    /// `Store::points_changed_at`). The caller runs it in a task its own caller cannot cut short
+    /// ([`Self::change_settings`], and the switches in `account_move` and `jellyfin_move`), so the
+    /// write is never left without the swap.
     pub(crate) async fn put_settings(
         &self,
         saves: &SavesGuard,
@@ -360,15 +366,13 @@ impl AppState {
     ) -> Result<(), AppError> {
         let built = self.build_settings(saves, &new)?;
         let running = self.config.get();
-        if crate::languages::same_languages(
-            &built.config.acquisition.prefs,
-            &running.acquisition.prefs,
-        ) {
-            crate::settings::save(&self.store, &new).await?;
-        } else {
-            let now = crate::now_unix_secs();
-            crate::settings::save_with_new_languages(&self.store, &new, now).await?;
-        }
+        let (is, was) = (&built.config.acquisition.prefs, &running.acquisition.prefs);
+        let changed = crate::settings::Changed {
+            languages: !crate::languages::same_languages(is, was),
+            points: is.points != was.points,
+        };
+        let now = crate::now_unix_secs();
+        crate::settings::save_changed(&self.store, &new, changed, now).await?;
         self.put_built(saves, built);
         Ok(())
     }
@@ -553,6 +557,14 @@ mod tests {
         .await
     }
 
+    /// Give each HDR and Dolby Vision kind of `s` the points the switch HDR stood for.
+    fn turn_hdr_on(s: &mut Settings) {
+        let limit = crate::config::MaxResolution::P1080;
+        *s = s
+            .clone()
+            .with_points(crate::points::Points::seeded(true, true, limit));
+    }
+
     /// Rule 18: a save the store refuses changes nothing. The new token, Jellyfin address and
     /// removal delay, and the cleared TMDB key, are built for, but the record is not saved, so no
     /// client is swapped, the configuration is not set and the stored record is the old one.
@@ -657,7 +669,7 @@ mod tests {
         .unwrap();
         // Another save lands, by a path this caller never sees.
         let mut other = crate::settings::load(&store).await.unwrap().unwrap();
-        other.quality.prefer_hdr = true;
+        turn_hdr_on(&mut other);
         crate::settings::save(&store, &other).await.unwrap();
         app.change_settings(|s| {
             s.advanced.scan_interval_secs = 120;
@@ -672,7 +684,7 @@ mod tests {
         assert_eq!(stored.advanced.scan_interval_secs, 120);
         let config = app.config.get();
         assert_eq!(config.watchlist.removal_delay_secs, 1);
-        assert!(config.acquisition.prefs.prefer_hdr);
+        assert!(config.acquisition.prefs.points.switches().1);
         assert_eq!(config.scan_interval_secs, 120);
         let after = clients(&app);
         assert!(Arc::ptr_eq(&after.0, &before.0), "the same provider client");
@@ -716,7 +728,7 @@ mod tests {
         store.mark_setup_finished(1).await.unwrap();
 
         save_whole(&app, wanting("eng")).await.unwrap();
-        old.quality.max_resolution = "720p".into();
+        old.library.removal_delay_secs = 77;
         save_whole(&app, old.clone()).await.unwrap();
         assert_eq!(
             store.languages_changed_at().await.unwrap(),
@@ -749,6 +761,114 @@ mod tests {
             .await
             .unwrap();
         assert!(store.languages_changed_at().await.is_err());
+    }
+
+    /// An app with setup finished, over a store whose record is `old`.
+    async fn after_setup(old: &Settings) -> AppState {
+        let store = Store::in_memory();
+        crate::settings::save(&store, old).await.unwrap();
+        store.mark_setup_finished(1).await.unwrap();
+        AppState::build(store, old, env()).unwrap()
+    }
+
+    /// `s` with its points changed by `change`.
+    fn with_points(s: &Settings, change: impl Fn(&mut crate::points::Points)) -> Settings {
+        let mut new = s.clone();
+        change(new.points.as_mut().expect("points"));
+        new
+    }
+
+    /// Rule 27 of the points design: a save that changes a number, a "Never" or the step notes when
+    /// it was, and that alone.
+    #[tokio::test]
+    async fn a_saved_point_a_never_and_the_step_each_note_when() {
+        let started = crate::now_unix_secs();
+        let old = settings("tok1", None);
+        for new in [
+            with_points(&old, |p| p.p720.points = 721),
+            with_points(&old, |p| p.dolby_vision_only.never = true),
+            with_points(&old, |p| p.step = 21),
+        ] {
+            let app = after_setup(&old).await;
+            save_whole(&app, new.clone()).await.unwrap();
+            let changed = app.store.points_changed_at().await.unwrap();
+            assert!(changed.is_some_and(|at| at >= started), "{:?}", new.points);
+            assert_eq!(app.store.languages_changed_at().await.unwrap(), None);
+            assert_eq!(
+                app.config.get().acquisition.prefs.points,
+                new.points.unwrap()
+            );
+        }
+
+        // Nothing is deleted or replaced before setup is finished, nor for a first record.
+        let new = with_points(&old, |p| p.step = 21);
+        let store = Store::in_memory();
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        save_whole(&app, new.clone()).await.unwrap();
+        assert_eq!(store.points_changed_at().await.unwrap(), None);
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let saves = app.connections.lock_saves().await;
+        app.put_settings(&saves, new).await.unwrap();
+        assert_eq!(store.points_changed_at().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn saving_the_same_points_notes_nothing() {
+        let old = settings("tok1", None);
+        let app = after_setup(&old).await;
+        let mut new = old.clone();
+        new.library.removal_delay_secs = 77;
+        new.advanced.scan_interval_secs = 120;
+        for same in [old, new] {
+            save_whole(&app, same).await.unwrap();
+            assert_eq!(app.store.points_changed_at().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_language_and_a_point_changed_together_note_both() {
+        let old = settings("tok1", None);
+        let app = after_setup(&old).await;
+        let mut new = with_points(&old, |p| p.hevc.points = 35);
+        new.quality.audio_language = "fr".into();
+        save_whole(&app, new).await.unwrap();
+        let points = app.store.points_changed_at().await.unwrap();
+        assert!(points.is_some());
+        assert_eq!(app.store.languages_changed_at().await.unwrap(), points);
+
+        // A language alone is no change of the points.
+        let app = after_setup(&old).await;
+        let mut new = old.clone();
+        new.quality.audio_language = "fr".into();
+        save_whole(&app, new).await.unwrap();
+        assert!(app.store.languages_changed_at().await.unwrap().is_some());
+        assert_eq!(app.store.points_changed_at().await.unwrap(), None);
+    }
+
+    /// A change of the points the store refuses leaves neither the record nor its time, nor other
+    /// kept points.
+    #[tokio::test]
+    async fn a_change_of_the_points_the_store_refuses_notes_no_time() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let old = settings("tok1", None);
+        crate::settings::save(&store, &old).await.unwrap();
+        store.mark_setup_finished(1).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let kept = store.raw_ui_setting_row(crate::settings::POINTS_KEPT_KEY);
+        assert!(kept.is_some());
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        let new = with_points(&old, |p| p.step = 21);
+        assert!(save_whole(&app, new).await.is_err());
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(reopened.points_changed_at().await.unwrap(), None);
+        assert_eq!(crate::settings::load(&reopened).await.unwrap(), Some(old));
+        let still = reopened.raw_ui_setting_row(crate::settings::POINTS_KEPT_KEY);
+        assert_eq!(still, kept);
     }
 
     /// A language change the store refuses leaves neither the record nor its time.
@@ -868,7 +988,7 @@ mod tests {
             tokio::spawn(async move {
                 app.change_settings(|s| {
                     s.library.removal_delay_secs = 20;
-                    s.quality.prefer_hdr = true;
+                    turn_hdr_on(s);
                     Ok::<(), ()>(())
                 })
                 .await
@@ -904,7 +1024,7 @@ mod tests {
         assert!(stored.quality.prefer_hdr, "the first save's change is kept");
         assert_eq!(stored.advanced.scan_interval_secs, 120);
         assert!(runs_on(&app, &stored, &provider, "tok1"));
-        assert!(app.config.get().acquisition.prefs.prefer_hdr);
+        assert!(app.config.get().acquisition.prefs.points.switches().1);
     }
 
     /// R3 of the residual review: `record_identity` is one unit that outlives its caller and holds
@@ -1159,6 +1279,7 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
         let ui = crate::ui::UiService::new(app.clone());
         let ada = person(&store, "Ada", crate::users::Role::Admin).await;
         let token = session(&store, &ada).await;
@@ -1190,7 +1311,6 @@ mod tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         store.put_pick_request(pick).await.unwrap();
         crate::picking::run_once(&app).await;

@@ -6,7 +6,8 @@
 //! `Range` header and streams from byte 0). Before the fix the probe required `206` and mapped
 //! TorBox's `200` to `Transient`, so every TorBox probe deferred forever; now it accepts a `200`
 //! for the offset-0 front read (mirroring `dav_fs::fetch_cdn_range`, which always handled it).
-//! It also checks that a sound track was read, so that `languages::judge` can judge the file.
+//! It also checks that a sound track was read, so that `languages::judge` can judge the file, and
+//! that the codec and the size of the image were.
 //!
 //! Uses the Creative-Commons *Sintel* torrent (cached on both services), and cleans up after itself,
 //! also when a step fails. Each sub-test skips cleanly if its token (`RD_API_TOKEN` /
@@ -25,7 +26,7 @@ use common::{
 use debridmoviemapper::acquire::locator_for;
 use debridmoviemapper::config::{AudioReq, SubReq};
 use debridmoviemapper::languages::{judge, Standing, Why};
-use debridmoviemapper::probe::{probe_tracks, LangReq, ProbeError, Track};
+use debridmoviemapper::probe::{probe_tracks, LangReq, ProbeError, Probed};
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::vfs::is_video_file;
 use std::sync::Arc;
@@ -51,7 +52,11 @@ async fn run_probe(provider: Arc<dyn DebridProvider>, label: &str) {
          this is exactly the bug the 200-handling fix addresses"
     );
     match &outcome {
-        Ok(tracks) => println!("[{label}] probe OK — {} track(s) parsed", tracks.len()),
+        Ok(probed) => println!(
+            "[{label}] probe OK — {} track(s) parsed, video {:?}",
+            probed.tracks.len(),
+            probed.video
+        ),
         Err(e) => {
             println!("[{label}] probe reached a non-deferring verdict: {e:?} (fetch succeeded)")
         }
@@ -63,10 +68,20 @@ async fn run_probe(provider: Arc<dyn DebridProvider>, label: &str) {
         original_language: Some("en".into()),
         spoken_languages: vec!["en".into()],
     };
+    let probed = outcome.unwrap_or_default();
     assert_ne!(
-        judge(&outcome.unwrap_or_default(), &english, false),
+        judge(&probed.tracks, &english, false),
         Standing::Unchecked(Why::Tracks),
         "[{label}] no sound track was read from Sintel, so its languages can't be judged"
+    );
+    assert_ne!(
+        probed.video.codec, None,
+        "[{label}] the codec of Sintel was not read"
+    );
+    assert_ne!(
+        probed.video.resolution(),
+        None,
+        "[{label}] the size of Sintel's image was not read"
     );
 }
 
@@ -75,7 +90,7 @@ async fn probe_sintel(
     provider: &Arc<dyn DebridProvider>,
     added: &AddedIds,
     label: &str,
-) -> Result<Vec<Track>, ProbeError> {
+) -> Result<Probed, ProbeError> {
     let id = provider
         .add_magnet(&sintel_magnet())
         .await

@@ -28,7 +28,7 @@ The titles it writes are those the written files are placed on (`placing::titles
 `write_placing` is the scan's way to make either write: it writes only while each show it is given still has in force the translation given with it, and checks that under the lock `put_numbering` holds over its write and its change of what is in force, so a translation comes into force either before the check or after the write (ruling 23 of the episode numbering plan, `tasks.md`).
 `put_torrent_if_absent_by` is `put_torrent_if_absent` with the same check, and answers `Ok(None)` when it writes nothing for that reason.
 The account mirror writes its record of a torrent with no record through it (ruling 24), and so does the account move for each record it writes (ruling 26, `account_move.md`).
-`set_copy_quality_if` writes the quality of one file of a record whose files are read, only while that file still holds the expected quality (none, or a given one), in one transaction that touches no other file; it is the quality backfill's compare-and-set (`set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality`).
+`set_copy_qualities_if` writes the qualities of files of a record whose files are read, each only while that file still holds the expected quality (none, or a given one), in one transaction that touches no other file; it is the quality backfill's compare-and-set (`set_copy_qualities_if_writes_each_file_while_it_holds_the_expected_quality`).
 `set_unread_quality_if` does the same for the quality a record whose files are unread holds for its one title, which `place_unread` then gives to the title's copy (`set_unread_quality_if_writes_while_the_record_holds_the_expected_quality`).
 `set_title_imdb_id_if_empty` writes a title's IMDB id into every record that holds the title with an empty one, in one write transaction, and returns how many records it wrote; the daily IMDB backfill writes through it (`set_title_imdb_id_if_empty_fills_the_title_in_every_record_that_holds_it`).
 `name_files_as_listed` names the read files of a record a move brought over as the new debrid account lists them (ruling 25, `TorrentRecord::name_files_as_listed`), in one transaction against the record as it is then; it writes nothing when nothing changes, and makes no record for a hash that has none (`a_moved_records_files_are_named_as_the_new_account_lists_them`).
@@ -89,17 +89,21 @@ The `ui_settings` table holds string values keyed by setting name (`ui_setting`,
 In tests, `fail_ui_setting_row_reads(Some(key))` makes every `try_ui_setting_row` of that key fail, and `None` lets the reads through again.
 `put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
-A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language.
-`save_settings_with_new_languages(settings, at)` writes it with the settings record in one transaction (`app_state.md`).
-It leaves the time out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then.
-`languages_changed_at` reads it, and fails on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`).
+A third, under `languages_changed_at`, is the unix time a save last changed the sound or subtitle language, and `points_changed_at` is the same for the points, a "Never" or the step.
+`save_settings(settings, changed, at)` writes the settings record, and the time under each key `changed` names, in one transaction (`app_state.md`).
+It leaves the times out for a database's first record, and while first-start setup is unfinished, since nothing is deleted or replaced before then, and returns whether it stored one.
+`Store::languages_changed_at` and `Store::points_changed_at` read them, and fail on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
+All of these go through `setting_changes`, which reads both times in one transaction (`the_times_of_the_settings_changes_are_read_together`).
+`SettingChanges::settling` says whether the day after either is still running, and `Store::settling` reads the times and asks it.
+The row `points_kept` is a second copy of the record's points (`settings.md`).
+Every transaction that writes the record writes both rows, through `SettingsRows`.
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `episode_plans` too: a plan names the episodes of a listed show the monitor planned to fetch, which depends on the lists and TMDB, not on the account, and the monitor's next run writes it again.
 It keeps `corrections` too: what a person said a release's files are holds in any account (`a_move_keeps_the_corrections`).
-It keeps `turned_away`, `pick_requests` and `slot_picks` as well: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
+It keeps `turned_away`, `pick_requests` and `slot_picks` as well, but for the marks named below: a release an admin turned away or picked is the same release in any account (`a_move_keeps_the_turned_away_releases_the_pick_requests_and_the_marks`).
 A mark is not live while the move has emptied its slot, and is live again once the slot names its release in the new account.
 It keeps `numbering`: how a show's episodes are numbered does not depend on the account (`a_move_keeps_the_numberings`).
 It keeps `file_languages` and `kept_files`: a file holds the same languages in any account, and stays kept (`a_move_keeps_the_readings_and_the_kept_files`).
@@ -208,7 +212,6 @@ It stores the request's hash and its `passed_over` hashes in lower case, and `pu
 A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
 `put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
 `put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
-`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`, for a pick made above the cap whose release the search now ranks (`picking.md`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
@@ -216,12 +219,20 @@ So a job that read a request, and then finds that a new pick replaced it, neithe
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
 `put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
-Every write that puts another hash in a slot or removes the slot removes the slot's mark in the same transaction (`keep_mark_only_for`): `put_selection`, `repoint_selection_if` and `create_selection_if_absent` when they write, `forget_torrent` and `mark_removed_and_forget` for each slot they remove, `apply_correction` for each slot it clears, and the test-only `remove_selection`.
-A write of the mark's own hash keeps it.
-`forget_torrent` and `mark_removed_and_forget` also remove every mark that names the forgotten hash, whatever its slot holds, so a mark a swap wrote for a slot it never repointed cannot come alive later (`forgetting_a_release_drops_every_mark_that_names_it`).
-So a pick ends when its slot is given another release or its copy goes, and the mark does not come back with the hash (`a_slot_written_with_another_hash_drops_its_mark`).
-`put_selection_unless_picked(slot, entry, unless)` and `repoint_selection_unless_picked(slot, expected, new, unless)` are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
-`observe` and the selection repoint write through them, so neither puts `put_selection`'s silent drop of a mark on a pick.
+A mark ends with its slot, or when the slot is given another release, in the transaction that writes that, and it does not come back with the hash (rule 20 of the releases design, `keep_mark_only_for`, `a_mark_ends_when_its_slot_is_given_another_release`, `a_slot_written_with_another_hash_drops_its_mark`):
+
+- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` remove the slot's mark when they write another hash.
+- `forget_torrent` and `mark_removed_and_forget` remove the mark of each slot they remove, and every other mark of the release they forget, whatever its slot holds (`a_mark_goes_with_the_slot_of_another_release`, `forgetting_a_release_drops_every_mark_that_names_it`).
+  While a move waits for the release and its record was not `Verified`, its marks stay, since the add was taken back and is made again.
+- `apply_correction` removes the mark of each slot it clears, and so does the test-only `remove_selection`.
+- `begin_account_move` keeps the marks of the releases the library holds.
+  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too, and goes otherwise (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_for_its_release_until_another_copy_takes_the_slot`, rulings 153 and 159 of the points plan).
+- `put_move_state` stores how far a move has got and removes every mark of the releases it gave up (`the_pick_of_a_release_the_move_gives_up_ends`).
+
+A write of the mark's own hash keeps it, and one that does not decode goes with the next write or removal of its slot.
+A mark or a request a build with a highest resolution stored has a field `over_the_cap`, which is read past (`a_mark_and_a_request_of_a_build_with_a_limit_read_like_any_other`).
+`put_selection_unless_picked(slot, entry, unless)` and `repoint_selections_unless_picked(moves)`, which writes every `SlotMove` (a slot, the entry it must hold, the new entry and `unless`) in one transaction or none, are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
+`observe` and the selection repoint write through them, so neither takes a slot from a live pick, as `put_selection` would.
 `swap_in_pick_slots(writes, ends)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).
 When it writes, each `KeepEnd` whose slot it writes names that slot in the decision's `ended_for`; one whose slot it does not write, one whose row is gone or does not decode, and one already ended for the slot change nothing. It answers `None` when a slot changed, and otherwise the ends it wrote (`a_pick_ends_keeps_only_with_the_slots_it_writes`).
 `stored_slot_picks` and `make_json_table_unreadable` are `#[cfg(test)]` helpers; `make_corrections_table_unreadable` and `make_selection_table_unreadable` call the second.
@@ -230,7 +241,10 @@ The `file_languages` and `kept_files` tables hold what was read from each file a
 Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|` itself, so only the first one ends the hash.
 A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
-`put_reading(hash, path, bytes, tracks, at)` writes one in place of the file's earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
+`put_reading(hash, path, bytes, probed, at)` writes the tracks and the video of a file in place of its earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
+When the earlier reading has no video and the same tracks, its `at` stays too, so the waits counted from it do not start again, such as the day an admin has to keep a dub (`a_second_reading_keeps_when_it_was_searched_for`).
+`put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when there is one (`an_unparsed_file_keeps_the_languages_it_had`).
+A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`).
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
 `apply_correction` clears `searched_at` on each file the correction places on another title or episode, in the transaction that writes the record (`a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 `try_all_readings` reads the table by hash, then path.
@@ -243,6 +257,7 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 `stop_keeping` deletes such a row.
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
 `try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
+`try_readings_of(hashes)` reads the readings of several releases alone in one transaction, for the releases a search found (`the_readings_of_the_releases_a_search_found_are_read_alone`).
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).

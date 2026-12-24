@@ -1,9 +1,24 @@
 # Acquisition and upgrades
 
+## Which copy is better
+
+Points say which of two releases or two copies is better, everywhere DMM chooses: what it fetches, serves, replaces and removes (`docs/superpowers/specs/2026-12-21-points-design.md`, `docs/modules/points.md`).
+A copy's points are the sum of those of its resolution, source, codec and picture.
+With the starting points a higher resolution always wins, then a better source, and HEVC decides only between copies that are otherwise alike.
+No resolution stands above another by itself, so an admin who gives 1080p more points than 2160p gets 1080p copies.
+
+- A release or a file of a ruled-out kind is not fetched, and such a copy serves only when no other can. Any ready release of no such kind that passes its check replaces it, whatever its points.
+- One copy replaces another when it has the step (20) more points. It needs only as many when the other's tracks were not checked or its resolution or source is not known.
+- A search result is judged by its name until DMM has read its file, and by the file from then on. A release whose file is worth less than its name said is dropped after its check and not blacklisted.
+- A copy whose file was not read for its picture yet costs no other copy, takes no slot, and is not replaced or removed for its points.
+- For a day after the points change nothing moves and nothing is deleted.
+
+The languages of a file, a file an admin keeps, a pick and a release turned away all come before the points.
+
 ## SP1 Acquisition Engine (historical)
 
 **SP1 Acquisition Engine (historical — superseded by the SP3 optimistic-add model below; `acquire` no longer materialises/validates/probes synchronously, it adds the best candidate and defers the verdict to `observe`):** When a title is requested (by the watchlist jobs, `reconcile_wanted` and `monitor_episodes`, which replaced the temporary `--acquire` CLI), the engine originally ran: (1) **Scrape** — `TorrentioScraper` calls a Stremio-compatible addon (default: Torrentio, URL auto-templated from `<provider>=<token>`; override with `SCRAPER_ADDON_URL`).
-(2) **Score/rank** — `release::parse` extracts resolution, codec, HDR, size, seeders, cached flag, and source tier; `release::rank` hard-filters the resolution ceiling (`MAX_RESOLUTION`), cam/telesync/screener sources, **and uncached zero-seeder (undownloadable) releases** (so the engine never burns acquire attempts on dead torrents or leaves "checking" magnets behind), then sorts by a weighted score: cached availability dominates, then **resolution within the `MAX_RESOLUTION` ceiling** (a user who raises the ceiling to 2160p wants 4K, so resolution outweighs source tier), then source tier [REMUX>BluRay>WEB>HDTV], then progressively smaller **additive** bonuses — HEVC (+5k), HDR (+3k), verifiable container (+2k), bitrate (up to +3k), seeders (up to +2k) — which **combine into the weighted sum rather than forming a strict tie-break chain** (e.g. the HEVC bonus can outweigh a one-step source-tier difference, and bitrate can outweigh the container bonus; `rank` orders by cached, resolution and the language penalty first, then tagged source before untagged, then that sum, so the HEVC bonus never lifts a release with no source tag above a tagged one at the same resolution), with a configured-`AUDIO_LANGUAGE` mismatch applied as a large penalty; see `release::score` for exact magnitudes.
+(2) **Score/rank** — `release::parse` extracts resolution, codec, HDR, size, seeders, cached flag, and source tier; `release::rank` hard-filters cam/telesync/screener sources, **and uncached zero-seeder (undownloadable) releases** (so the engine never burns acquire attempts on dead torrents or leaves "checking" magnets behind), and any release that states a kind an admin ruled out, such as a resolution on "Never"; it then sorts by whether the release is cached, whether its name gives only other languages than `AUDIO_LANGUAGE`, its points (below), whether its source is known, and last a sum for its container, its size and its seeders (`release::rank_key`).
 (The default `AUDIO_LANGUAGE=original` is resolved per-title via `QualityPrefs::with_resolved_audio(original_language, spoken_languages)` **before** ranking — to `Lang(x)` when the title's TMDB original ∪ spoken languages (`config::original_audio_languages`: de-duplicated, original first) is one language, `AudioReq::AnyOf(..)` when several (never produced by parsing the env var), unchanged `Original` when none is known — exactly how `probe::verify` resolves `Original` — so a wrong-language release is down-ranked up front rather than ranking #1, getting optimistically added, and only then being rejected at probe time; a release in a spoken language (e.g. a `fi`-original film whose dialogue is mostly English) is not penalised.
 Accepted trade-off: a dub in a secondary spoken language is accepted too.)
 (3) **Materialise** — re-adds the torrent by hash, waits for the file list, and selects the target file; **a movie request whose materialised torrent has more than one feature-sized video is rejected as a multi-movie pack** (providers like TorBox auto-select all files).
@@ -95,13 +110,11 @@ A pick made while the pass runs holds its slot: before a swap writes a slot, it 
 The same fresh read defers the swap when the staged release was turned away for the slot while the pass ran.
 `acquire`'s reap of a lapsed copy keeps a copy an open pick request names, since the pick job bounds that pick; a copy only a live mark names is reaped, and its mark goes with it.
 The pick job's swap writes no slot onto a torrent the account's listing does not hold, and a pick whose copy stays missing for a day fails.
-A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, since replacing it is a corrective downgrade.
-A pick an admin made above the cap with "Pick anyway" is the exception (rules 17 to 21 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`).
-The release list lets an admin pick a release the resolution cap alone drops; a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
-The pick job takes it only while the search still drops it for the cap alone, and records its copy at its own resolution.
-Its marks say it went over the cap, and the copy is a stopgap: the upgrade engine replaces it with the best ready release within the cap that passes its probe and that the pick did not pass over, whatever `ALLOW_RESOLUTION_DOWNGRADE` says, and prunes it.
+The release list lets an admin pick a release that only a ruled-out kind drops, a resolution on "Never" among them, with "Pick anyway" (rule 32 of the points design); a camera recording, a release neither ready nor shared and one of several seasons stay unpickable.
+The pick job takes it only while the search drops it for nothing else, and records its copy at its own resolution.
+For as long as the kind of the picked copy is ruled out, the upgrade engine replaces it with the best ready release of no ruled-out kind that passes its probe and that the pick did not pass over, whatever its points, and prunes it (rule 12).
 The pick passed over every release the list ranked, so only a release found later can replace it.
-Dedup and the repoint keep a stopgap in its slot as any pick, and another copy above the cap keeps the rule above.
+Until then dedup and the repoint keep it in its slot as any pick.
 An upgrade swap's prune compares copies as dedup does, so it keeps a torrent that holds another title's live pick while that title is kept.
 When the marks or the pick requests cannot be read, the repoint and dedup move and remove nothing that tick, the upgrade pass defers the title, and a swap prunes nothing.
 An upgrade swap's prune reads the open picks again under `redundant_removal`, so a pick opened while the pass ran keeps its copy.
@@ -123,14 +136,14 @@ A pick that fails says why on its request for seven days, with its release black
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 
 **`provides` kills season-pack churn:** the union of `provides` across a show's owned hashes is the owned-episode set — a season pack reports all its episodes as owned so `monitor_episodes` never re-acquires them.
-**Daily upgrade engine** (`upgrade.rs`, on by default, disable with `UPGRADE_INTERVAL_SECS=0`): re-scores every eligible owned title each pass, a title that is leaving excluded (see `docs/modules/upgrade.md`; copies with the wrong sound first, then those of unknown or unchecked quality; `UPGRADE_BUDGET_PER_TICK` caps it) and stages a meaningfully-better CACHED release (`is_target_improvement`: uncached→cached, or a strict `score` gain on a category jump — a higher resolution, or a higher source tier at the same resolution: never trading resolution for tier, nor tier for a bonus — that still holds with the candidate scored under the title's resolved audio as acquisition ranks it, so a wrong-language-tagged release acquisition would rank below the owned copy is never adopted — or, for an owned copy flagged `unverified` (its tracks couldn't be checked), any equal-or-better cached release at the same-or-higher resolution — or, for an owned copy of **unknown quality** (none recorded, or an untagged resolution/source tier: the lowest quality), any known-quality cached within-ceiling release at or above its tagged resolution; an unknown candidate never improves a cached copy within the ceiling (an untagged-source one may still correct an over-ceiling copy), and an over-ceiling copy is never unknown); staging adopts only a probe `Pass`, so an upgrade never swaps a checked copy for an unchecked one; idle-gated swap (`UPGRADE_IDLE_SECS`) + prune of the superseded torrent ensure an active stream is never interrupted.
+**Daily upgrade engine** (`upgrade.rs`, on by default, disable with `UPGRADE_INTERVAL_SECS=0`): re-scores every eligible owned title each pass, a title that is leaving excluded (see `docs/modules/upgrade.md`; copies with the wrong sound first, then those of a ruled-out kind, then those of unknown or unchecked quality; `UPGRADE_BUDGET_PER_TICK` caps it) and stages a meaningfully-better CACHED release (`points::improvement`: one worth the step more points — or, for an owned copy flagged `unverified` (its tracks couldn't be checked) or of **unknown quality** (an untagged resolution or source), one of at least as many — or any, for an owned copy of a ruled-out kind; an unknown candidate never improves a copy that is not ruled out, though an untagged one may take the place of a ruled-out copy); a release tagged only with other languages than the title's is never adopted; staging adopts only a probe `Pass`, so an upgrade never swaps a checked copy for an unchecked one; idle-gated swap (`UPGRADE_IDLE_SECS`) + prune of the superseded torrent ensure an active stream is never interrupted.
 The staged replacement is recorded as fetched (`Origin::Fetched`), whether it replaces a fetched copy or one added directly.
 A film whose copy sits in a set is upgraded like any other film, judged on its own file (rule 39), and an upgrade never stages a set (rule 33): a candidate whose search result or an earlier file list shows one is skipped, and one found after the add is deleted again, remembered as a set and not blacklisted.
 After a swap, a torrent that held a replaced copy goes only when no other kept title needs any of its copies and neither rule 31 nor ruling 23 (a set DMM could not split) protects it; otherwise only the slot moves (rule 40).
 A copy serves a title there only as dedup counts it, and every torrent the upgrade pass deletes gets a removal mark, as one `acquire` deletes does.
-Nor does the film pass, the single-episode phase or consolidation stage a release that dedup would remove again: when a torrent the swap would replace stays under rule 40 with a copy dedup ranks at least as high as the release, the release is not staged (ruling 29).
-That covers an unchecked copy of a higher source tier, a corrective downgrade whose copy above the ceiling sits in a set another kept title needs, and a pack of the same rank as singles that all stay.
-Once a release for a film, a single episode or an over-ceiling pack is staged and its languages are known, the swap asks the same of dedup's own planner, drops a release dedup would delete, remembers it until DMM restarts and tries the next one.
+Nor does the film pass, either episode phase, a swap of one pack for another or consolidation stage a release that dedup would remove again (ruling 29): dedup's own planner is asked before the release is staged, with the release in the library as if it was swapped in.
+That covers a pack that ranks no higher than singles that all stay.
+Once a release for a film, a single episode or a pack is staged and its languages are known, the swap asks the same of dedup's own planner, drops a release dedup would delete, remembers it for a week, or until DMM restarts or the points change, and tries the next one.
 A title that only came along in torrents DMM fetched for other titles is not upgraded while nobody lists it (rule 27).
 A pass holds the run gate from before its listing to its end, and ends at its next title while a switch to another debrid account waits for it (`docs/modules/account_move.md`).
 
@@ -140,19 +153,28 @@ Its files are named as the new account lists them (ruling 25).
 It never sets a torrent the move brought over aside as a set, whether DMM fetched it or not.
 
 **Shows now get the same quality-upgrade treatment as movies, at per-episode granularity:** every owned singleton episode is independently re-scored and swapped, run BEFORE that season's pack/consolidation handling so a freshly-upgraded episode can still be folded into a pack later the same tick.
-**Episodes served from a within-ceiling multi-episode pack** are then re-scored against the quality of the pack's file for that episode and moved to a better cached true singleton at the same-or-better source tier and resolution (consolidation's no-regression test; since no upgrade lowers a single's tier at the same resolution, consolidation does not fold the split pack back while it reads the singles as this phase judged them, bar one re-fold of an unverified pack split into equal-quality singles and the return after a restart below) the same way; the pack is pruned only once it serves no slot, every episode it provides is held by another `Verified` owned record that is still present on the provider, and rule 40 lets it go (otherwise kept), with a sample-first bound (the served episode with the worst file within the ceiling is searched first; when it has no improving candidate, its own results are ranked against the pack's other files, and only the episodes one of them would improve are searched too; an episode whose file is above the ceiling is not searched).
+**Episodes served from a multi-episode pack** are then re-scored against the quality of the pack's file for that episode and moved to a cached true singleton worth the step more (consolidation gathers an episode only for a loss of less than the step, so it does not fold the split pack back while it reads the singles as this phase judged them, bar one re-fold of an unverified pack split into equal-quality singles and the return after a restart below) the same way; the pack is pruned only once it serves no slot, every episode it provides is held by another `Verified` owned record that is still present on the provider, and rule 40 lets it go (otherwise kept), with a sample-first bound (the served episode with the worst file is searched first; when it has no improving candidate, its own results are ranked against the pack's other files, and only the episodes one of them would improve are searched too).
 A pack the sample's results improve nowhere costs exactly one scrape a visit, including when that scrape fails, as does one whose sample's only improving candidates turn out to be season packs; one whose sample's results promise an improvement costs one scrape more for each episode they promise it to.
+Each file of a ruled-out kind is searched for whatever the sample's results promise, and so is every file of the pack on a pass where a release of the show that failed before has its turn.
+When those results hold a pack in which every episode gains the step or replaces a file of a ruled-out kind, that pack replaces the old one whole (rule 24 of the points design).
+The old pack stays in the account while it holds a better file, or one still to be read, of an episode played from another copy (ruling 76 of the points plan).
+An episode with no slot that only a pack DMM fetched holds is re-scored like the others (ruling 77).
+In a pack added by hand such an episode is replaced only for its languages or a ruled-out kind.
 
-**Corrective downgrade (opt-in):** when `MAX_RESOLUTION` is lowered below an already-owned copy's resolution, `effective_score` penalises that copy so a within-ceiling CACHED candidate now reads as an improvement (`Improvement::Downgrade`); this only executes swap+prune when `ALLOW_RESOLUTION_DOWNGRADE=true`, applies to both a movie/episode singleton AND an over-ceiling season pack (`correct_over_ceiling_packs`, same same-episode-coverage + idle-gated-swap discipline as consolidation), and is a no-op — logged as a preview (`upgrade: … would downgrade …`) — when unset (the default) or when no conforming cached replacement exists (a sole over-ceiling copy is kept, never deleted with nothing to replace it).
+**Copies of a resolution on "Never":** there is no highest resolution (rule 26 of the points design).
+An admin puts a resolution DMM should not fetch on "Never", as 2160p and 1440p are in the starting points, and a copy of it is of a ruled-out kind like one of any other kind so marked.
+Any allowed release that passes its probe replaces it, one of a lower resolution too, and beside an allowed copy it goes as the duplicate.
+Such a copy stays while no cached release can take its place, and for a day after the change.
 
-**Full-season consolidation (unchanged, layered after the per-episode passes):** the same engine finds a CACHED full-season pack covering all aired episodes at same-or-better quality and consolidates scattered per-episode torrents into it, idle-gated; consolidation itself never regresses quality and is not part of the downgrade path.
+**Full-season consolidation (layered after the per-episode passes):** the same engine finds a CACHED full-season pack covering all aired episodes, in which no episode loses the step, and consolidates scattered per-episode torrents into it, idle-gated.
+It leaves an episode on a better copy that stays in the account, and stages no pack that would then gather fewer than two copies.
 It judges the pack by its release and, once staged, each episode at two files: the one its slot will name, which the library plays, and the one the per-episode passes will read, at the quality they read it at.
 So it neither plays a worse file than the copy it replaces nor adopts a pack they would split again, while it reads the season's singles as they judged them.
 Where the singles' files tag less than their release, a pack split for files that tag less than its name can come back once after a restart and be split again (`docs/modules/upgrade.md`).
 A show's copies are the files placed on its episodes, whatever else their torrent holds, and each episode is judged at the quality of its own file, as dedup judges it.
 A torrent whose files all sit beside a show, with no episode read (rule 42), is never replaced as that show's copy.
 A show swap deletes a torrent only as rule 40 allows: while another kept title needs it, or while it was added directly and holds a file DMM could not place (rule 31), the slot moves and the torrent stays.
-Pack correction leaves such an over-ceiling pack as it is.
+Pack correction, which replaces a pack whole, leaves such a pack as it is.
 Neither pack correction nor consolidation looks for a pack of a season the search has as two or more of its own, since none holds the whole season (`docs/modules/upgrade.md`).
 
 ## Episode numbers
@@ -176,7 +198,7 @@ A copy whose files name only episodes TMDB does not list, such as a single of Ne
 Each scan tick removes the torrents that only duplicate others (`tasks::dedup_owned`; `docs/modules/tasks.md` has the detail).
 The rule numbers below are those of the torrent-holds-files design.
 A torrent is removed only whole (rule 22), and only when it holds a duplicate and none of its copies is needed (rule 30).
-Copies are compared per film and per episode by quality, score, which is served and whether a copy is a dub (rule 28), each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
+Copies are compared per film and per episode by their points, which is served and whether a copy is a dub (rule 28), once both files were read for their picture, each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
 A copy is needed when its title is kept and no copy in another torrent that stays serves that film or episode at least as well (rule 29, `tasks::needed_torrents`).
 A torrent that holds a kept show only through files beside it, with no episode read, supplies the show at unknown coverage (rule 42), so it is needed while the show is kept.
 So a single-film copy goes when a set serves its film at least as well, and the set goes once no kept title needs any of its copies.
@@ -201,10 +223,10 @@ A pick does not hold a slot for such a file (rule 22).
 It still counts as owned, so neither the reconcile job nor the episode monitor fetches the title as missing (`a_film_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`, `a_show_owned_only_with_the_wrong_sound_is_not_fetched_as_missing`).
 
 Which copy serves and which copy may be deleted are two questions.
-A slot goes by resolution between a checked copy and an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
+A slot goes by the points of the resolution from a checked copy to an unchecked one, but an unchecked copy lets neither dedup nor a swap delete a checked one.
 Only a copy that passed lets them delete one with the wrong sound, and a file nobody has read yet lets them delete nothing.
 A copy added by hand that was read with the wrong sound is deleted only a day after its read, so an admin can keep a dub somebody added on purpose; its slot moves at once.
-An AVI, whose tracks cannot be read, competes by quality as it always did.
+An AVI, whose tracks cannot be read, competes by its name, but lets a checked copy be deleted only where a slot would leave that copy for it.
 A fetched MKV or MP4 in which the check found no tracks is unchecked.
 After a swap, a copy other than the new one lets the old copy go only when it also serves at least as well, as dedup compares them.
 While the stored readings cannot be read no slot moves, no upgrade is staged and nothing is deleted as a duplicate; a single reading that does not decode makes its file unread until the reading job has read it again.
@@ -214,9 +236,9 @@ A kept copy that has left the account holds nothing: the upgrade pass looks only
 A kept copy still goes with its title once nobody lists it (`a_kept_copy_leaves_with_its_title`).
 The decision ends when an admin stops keeping the file, when the copy or the file's episode is marked as bad, and, for one slot alone, when a pick is swapped into that slot (rule 37).
 
-The daily upgrade pass replaces a film or a single episode whose file has the wrong sound with the best ready release within the cap that passes its check (rules 20 to 30, `docs/modules/upgrade.md`).
-Such a file sets no bar, so with no other copy of the title a lower resolution replaces it too, and one above the cap goes whatever `ALLOW_RESOLUTION_DOWNGRADE` says.
-An unchecked file follows the rule for an unverified copy, and one that lacks the wanted subtitles, or passes only by an assumed language, keeps its source tier as well.
+The daily upgrade pass replaces a film or a single episode whose file has the wrong sound with the best ready release of no ruled-out kind that passes its check (rules 20 to 30, `docs/modules/upgrade.md`).
+Such a file sets no bar, so with no other copy of the title a lower resolution replaces it too.
+An unchecked file follows the rule for an unverified copy, and one that lacks the wanted subtitles, or passes only by an assumed language, keeps a source of as many points as well.
 A pack whose every copy has the wrong sound is replaced by one pack when one is ready, and otherwise its wrong files go one episode at a time, as do those of any other pack (rule 26).
 A pack of several seasons, and one a swap could not delete, go one episode at a time from the start.
 While a pack is still being read, with a file due a read and its newest reading under a day old, none of its files is replaced for its sound.
@@ -225,13 +247,19 @@ A file in no slot that fails costs the pack nothing.
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack.
 One whose tracks cannot be parsed deletes it, and the pack is not staged for that season again until a restart.
 A read with no answer puts that pack off, and the rest of the visit goes on.
-Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept.
+Consolidation takes no bar from a file with the wrong sound, leaves an episode with a kept file and every copy of it as they are, and searches for no pack of a season whose every aired episode is kept, or one of whose files still has to be read for its picture.
 An episode is not searched for when the selection repoint would move its slot to, or make it on, a file without the wrong sound, a file that carries it after another episode included; otherwise it is, though another copy holds it.
-One pass adopts at most 20 releases in place of such files, a pack counting as one, and stages at most 60 for them, whether it adopts them or not.
-A search for a wrong-sound file, or for one read and found unchecked, that finds nothing is made again after a week.
-A release whose check gives no answer on three passes is passed over for the title until a restart, and the releases below it are tried.
+One pass adopts at most 20 releases, whatever for, a pack or a gathered season counting as one, and stages at most 60, whether it adopts them or not.
+At most 20 of the 60 are releases that failed for the title within the last 30 days, so titles whose releases always fail do not hold back the others.
+Those releases take turns for the 20 places, the one that has waited longest first.
+A 401, a 402, a 429 or a lost connection after the add makes no release one that failed.
+A search for a wrong-sound file, for one of a ruled-out kind, or for one read and found unchecked, that finds nothing is made again after a week.
+A release whose check gives no answer on three passes is passed over for the title for a week, and the releases below it are tried.
+So is one whose add, or the first lookup after it, the debrid service fails with a 408 or a 5xx on three passes, one it cannot find after the add, and one it goes on looking up without listing its files.
+One the debrid service refuses to add, that turned out not to be ready, whose tracks cannot be read, or that has no file for the film or the episode wanted, is passed over for a week for what it was staged for, or the same ones would use up the 60 adds of every pass.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
+The same holds for a day after an admin's points, a "Never" or the step changed (rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
 
 ## Fetch budget and back-off
 

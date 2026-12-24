@@ -382,6 +382,7 @@ pub struct Reading {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct FileReading {
     path: String,
+    bytes: u64,
     /// The file's episodes, in TMDB's numbers and in its name's order.
     episodes: Vec<Ep>,
     /// The number the name gives for each of `episodes`.
@@ -410,15 +411,15 @@ pub fn read(
         .into_iter()
         .map(|(season, episode, path)| (path, (season, episode)))
         .collect();
-    let named: Vec<(&str, Vec<Ep>)> = videos
+    let named: Vec<(&TorrentFile, Vec<Ep>)> = videos
         .iter()
-        .map(|f| {
+        .map(|&f| {
             let name = f.path.rsplit('/').next().unwrap_or(&f.path);
             let mut numbers = vfs::parse_se_all(name);
             if numbers.is_empty() {
                 numbers.extend(codeless.get(&f.path));
             }
-            (f.path.as_str(), numbers)
+            (f, numbers)
         })
         .collect();
     let translation = numbering.and_then(|n| {
@@ -439,7 +440,7 @@ pub fn read(
     };
     let files = named
         .into_iter()
-        .map(|(path, numbers)| {
+        .map(|(file, numbers)| {
             let (episodes, written): (Vec<Ep>, Vec<Ep>) = numbers
                 .iter()
                 .filter_map(|&ep| Some((at_tmdb(ep)?, ep)))
@@ -452,7 +453,8 @@ pub fn read(
                 FileNumbering::Translated
             };
             FileReading {
-                path: path.to_string(),
+                path: file.path.clone(),
+                bytes: file.bytes,
                 episodes,
                 written,
                 numbering,
@@ -518,15 +520,35 @@ impl Reading {
     }
 
     /// Every episode the files hold, as `(season, episode, file_path)` in their order, each once,
-    /// from the first file that has it. Without a translation this is what
+    /// from the first file that has it and is no clip about it ([`crate::selection::is_a_clip`]).
+    /// Without a translation, and with files of about one size, this is what
     /// [`vfs::show_episode_files`] gives.
+    ///
+    /// The files are those of a listing. Whether an admin keeps one or placed it by a correction is
+    /// not known here. That costs little: the caller sets a corrected file's own episodes beside
+    /// these ([`crate::acquire::episode_files_as_corrected`]), nobody keeps a file of a release that
+    /// is being fetched, and where one is taken for a clip a larger file of the episode is checked
+    /// and gets the slot, which the scan then moves to the kept one.
     pub fn episode_files(&self) -> Vec<(u32, u32, String)> {
+        use crate::selection::{is_a_clip, OnAnEpisode, SizePerEpisode};
+        let each = || {
+            let files = self.files.iter();
+            files.flat_map(|f| f.episodes.iter().map(move |&ep| (ep, f)))
+        };
+        let on_it = |f: &FileReading| OnAnEpisode {
+            size: SizePerEpisode::new(f.bytes, f.episodes.len()),
+            listed: true,
+            spared: false,
+        };
+        let mut of_each: HashMap<Ep, Vec<OnAnEpisode>> = HashMap::new();
+        for (ep, f) in each() {
+            of_each.entry(ep).or_default().push(on_it(f));
+        }
         let mut seen = HashSet::new();
-        self.files
-            .iter()
-            .flat_map(|f| f.episodes.iter().map(move |&ep| (ep, &f.path)))
+        each()
+            .filter(|(ep, f)| !is_a_clip(on_it(f), of_each[ep].iter().copied()))
             .filter(|(ep, _)| seen.insert(*ep))
-            .map(|((season, episode), path)| (season, episode, path.clone()))
+            .map(|((season, episode), f)| (season, episode, f.path.clone()))
             .collect()
     }
 
@@ -1273,6 +1295,42 @@ mod tests {
         let reading = read_all(&release(&[a, b]), Some(&money_heist()), None);
         assert_eq!(reading.episode_files(), vec![(3, 1, a.to_string())]);
         assert_eq!(reading.episodes_of(b), [(3, 1)]);
+    }
+
+    /// Ruling 119 of the points plan: a clip listed before the episode it is about is not the file
+    /// that has it, so no fetch or upgrade checks a release by the clip or puts a slot on it.
+    #[test]
+    fn a_clip_listed_first_does_not_have_the_episode() {
+        let (clip, episode) = ("S01E01.Inside.the.Episode.mkv", "S01E01.mkv");
+        for (bytes, has_it) in [(120_000_000, episode), (500_000_000, clip)] {
+            let mut info = release(&[clip, episode, "S01E02.mkv"]);
+            info.files[0].bytes = bytes;
+            assert_eq!(
+                read_all(&info, None, None).episode_files(),
+                [(1, 1, has_it.to_string()), (1, 2, "S01E02.mkv".to_string())]
+            );
+        }
+    }
+
+    /// Ruling 125 of the points plan: what tells a clip is the size for each episode a file carries,
+    /// and a size of 0 says nothing.
+    #[test]
+    fn a_file_is_measured_by_what_it_holds_of_an_episode() {
+        let (all, single) = ("S01E01E02E03E04E05.mkv", "S01E01.mkv");
+        for (listed, has_it) in [
+            ([(single, 900), (all, 4_000)], single),
+            ([(single, 100), (all, 4_000)], all),
+            ([(single, 0), (all, 4_000)], single),
+            ([(single, 100), (all, 0)], single),
+        ] {
+            let mut info = release(&listed.map(|(path, _)| path));
+            for (file, (_, mb)) in info.files.iter_mut().zip(listed) {
+                file.bytes = mb * 1_000_000;
+            }
+            let files = read_all(&info, None, None).episode_files();
+            let first = files.iter().find(|(_, e, _)| *e == 1).unwrap();
+            assert_eq!(first.2, has_it, "{listed:?}");
+        }
     }
 
     /// The listings are those the tests of `vfs.rs` and `placing.rs` map to episodes.

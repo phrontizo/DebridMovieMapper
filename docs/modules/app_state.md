@@ -1,6 +1,6 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, cinemeta, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, pick_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, cinemeta, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, pick_nudge, scan_nudge, run_gate, jellyfin_gate, redundant_removal, jellyfin_events, dedup_wait_said, first_scan, env_moved) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `AppState::build` puts the `SwitchScraper` inside one `NumberedScraper` (`scraper.md`), which is both `AppState::scraper` and the engine's, so every search names an episode by TMDB's number (`every_search_of_the_app_is_translated`).
@@ -19,6 +19,7 @@ A test `AppState` built by hand makes a channel of its own, so a test that wants
 Each prune reads what it judges on inside it: the records (`upgrade::prunable_after_swap`), and for a show's pack also the pack's slots and the show's other copies (`upgrade::PackSwap::coverage`).
 So no holder deletes a torrent another's judgement rests on, and each reads after the other's deletes.
 Each takes it while it holds `run_gate` for reading, never before.
+`dedup_wait_said` is the end of the day after a changed setting that dedup last wrote to the log, so it writes each one once (`tasks.md`).
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
@@ -46,7 +47,8 @@ It changes the record as it is stored when the save runs, so a caller changes on
 It takes the saves lock (`Connections::lock_saves`), whose hold is owned, then hands the hold to a task of its own (`account_move::in_own_task`).
 In that task it loads the stored record afresh (`stored_settings`), hands it to `change`, and saves the result (`put_settings`).
 `put_settings` builds the new `Config` from the record and `env` and every client whose values changed (`build_settings`, which changes nothing), writes the record (`settings::save`), then puts the new clients in place (`Connections::swap`) and sets the configuration (`put_built`), in that order, so a job the change wakes finds the new clients there.
-When the new record names another sound or subtitle language than the running configuration (`languages::same_languages`, so `en` and `eng` are one), it is written with the time of the change (`settings::save_with_new_languages`), which `Store::languages_changed_at` reads back (`changing_a_language_notes_when`, `a_language_change_the_store_refuses_notes_no_time`).
+When the new record names another sound or subtitle language than the running configuration (`languages::same_languages`, so `en` and `eng` are one), it is written with the time of the change (`settings::save_changed`), which `Store::languages_changed_at` reads back (`changing_a_language_notes_when`, `a_language_change_the_store_refuses_notes_no_time`).
+When its points, a "Never" or the step differ from the running ones, the time goes under a key of its own, which `Store::points_changed_at` reads (`a_saved_point_a_never_and_the_step_each_note_when`), and a save that changes both notes both (`a_language_and_a_point_changed_together_note_both`).
 A switch to another debrid account or Jellyfin server uses the same parts in a task of its own, with its own store transaction as the write between (`account_move.md`, `jellyfin_move.md`).
 Each of these parts takes a `connections::SavesGuard` as proof that the saves lock is held, and no other guard can be passed for one.
 

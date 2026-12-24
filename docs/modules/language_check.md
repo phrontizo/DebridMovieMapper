@@ -1,6 +1,6 @@
 # `language_check.rs`
 
-The reading job: it reads the sound and subtitle tracks of the library's files that nobody has read, and stores them.
+The reading job: it reads the sound and subtitle tracks of the library's files that nobody has read, and with them the codec, the picture and the size of the image, and stores them.
 It adds, deletes and replaces nothing.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, and what the tracks mean is `languages.md`.
 
@@ -11,9 +11,9 @@ A fetch reads the one file it checks, so without this job nobody knows the langu
 `due_files` is pure and gives the files to read, in the order to read them.
 A file is due when all of these hold:
 
-- `languages::files_to_read` names it (rule 1): it is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts, and its torrent was added by hand or holds more than one such copy (`a_mirrored_mkv_is_due_and_a_fetched_single_is_not`, `every_file_of_a_fetched_pack_but_the_one_checked_is_due`).
-- It has no reading (`Store::try_all_readings`).
-  A reading that does not decode counts as none, so its file is read again, that of a fetched single too, and the new reading replaces the row (rule 11, `a_reading_that_does_not_decode_is_read_again_once`).
+- It is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts (rule 1).
+- It has no reading (`Store::try_all_readings`), or one written before DMM read the picture (`languages::files_to_see`).
+  A reading that does not decode counts as none, so its file is read again, and the new reading replaces the row (rule 11, `a_reading_that_does_not_decode_is_read_again_once`).
 - Its title is not leaving, and its release's corrections row, if it has one, decodes (rule 3).
 - Its torrent is one the library can serve (`tasks::serving_torrents`): listed as finished and not hidden by the instant repair.
 - The torrent's file list has it at the path in the record (`a_file_the_listing_does_not_serve_is_not_due`).
@@ -21,8 +21,15 @@ A file is due when all of these hold:
 
 A file that a correction places on a title becomes due the same way (rule 2, `a_file_a_correction_places_becomes_due`).
 
-Files of torrents added by hand come first, then those of fetched ones, and within each the torrent that came to the library last (rule 5).
+The files due for their languages come first: those with no reading that `languages::files_to_read` names, whose torrent was added by hand or holds more than one such copy (`every_file_of_a_fetched_pack_but_the_one_checked_is_due`).
+Of these, the files of torrents added by hand come before those of fetched ones, and within each the torrent that came to the library last (rule 5).
+The files due for their picture alone follow, the torrent that came last first (rule 16 of the points design, `files_never_read_come_before_those_read_without_their_picture`).
+They are the files read before DMM read the picture, and the single copies DMM fetched that have no reading (`a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it`).
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
+
+Within each group a file with fewer busy answers and tries with no answer comes first (below).
+A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
+A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run
 
@@ -40,9 +47,12 @@ A cached file list is used only while the listing still has its torrent id, beca
 The probe fetches the bytes itself and not through WebDAV, so a read does not count as playback and holds back no upgrade, dedup or removal (`a_read_does_not_count_as_playback`).
 The run does not wait for an idle library either, since it deletes nothing.
 
-A run that read something logs one line at info, such as `languages: read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles; 322 still due`.
-The counts come from `languages::judge` under the configuration the run started with.
-Files left unchecked for another reason are in the first number only.
+A run that read something logs one line at info, such as `languages: read 30 file(s): 4 with the wrong sound, 2 without the wanted subtitles, 3 that state no picture; 322 still due`.
+The first two counts after the total come from `languages::judge` under the configuration the run started with.
+A file that states no picture is judged by its name for it, and is not read again (`a_file_that_states_no_picture_is_read_once`).
+Files left unchecked for another reason are in the total only.
+When files have given no answer for a week, the line ends with their number, as in `322 still due; 3 gave no answer for a week` (ruling 72 of the points plan, `the_run_says_how_many_files_gave_no_answer_for_a_week`).
+A run that read nothing says it in a line of its own when it tried such a file again, which is once a day for each.
 
 ## A file that gives no answer
 
@@ -51,6 +61,12 @@ It is asked for once in a run and counts as one of the thirty.
 `Tries` counts such tries for each file (rule 6).
 A file with fewer of them is read first, so one bad file does not hold up the rest, and after three a file waits a day between tries.
 The counts are kept in memory, and a restart forgets them.
+
+A file that never answers stays due for good.
+Until it is read no copy of its film or episode is replaced or deleted for its points, so one such copy beside a good one stops the film's upgrades.
+The log line counts the files whose every try has given no answer for a week, those that wait for their next try among them.
+The week starts with the first such try, and starts again after a read that found nothing to parse, or after a restart.
+A file whose title TMDB has refused for that long is counted too, since nothing reads it either.
 
 Three such files in a row end the run, because the service, or the way to it, is out then (`three_files_in_a_row_with_no_answer_end_the_run`).
 A file that was read, or that could not be parsed, starts that count again (`an_answer_between_failures_lets_the_run_go_on_to_its_thirtieth_file`).
@@ -71,6 +87,8 @@ Players share that cache, and a timeout or a 5xx says nothing against the addres
 A file in which the probe finds nothing to parse may have no tracks it can read, but one failed request inside the probe, or an error page sent with a 200, looks the same.
 The run stores nothing for it at first, so the file stays due.
 Once three runs in a row have found that, the third stores a reading with no tracks, and the file is not read again (`a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs`).
+A file whose languages were read before keeps them, is counted by them in the log line, and only its video is stored as unknown (`a_file_that_no_longer_parses_keeps_its_languages`).
+The single copy of a torrent DMM fetched goes on counting as the check of its fetch left it (`a_fetched_single_that_no_longer_parses_still_counts_as_its_fetch_left_it`).
 
 Such a read is an answer, so it is none of the three tries after which a file waits a day.
 The file keeps the place in the order it would have untried, and is read in each of the next runs whatever its earlier tries were (`a_file_whose_last_read_found_nothing_to_parse_keeps_its_place`).
@@ -89,4 +107,8 @@ While TMDB cannot be reached, the title's files wait for a later run, with no tr
 A title TMDB refuses, such as an id it does not know, counts as a try of each of its files, so after three runs it is asked about once a day (`a_title_whose_languages_tmdb_cannot_give_waits`).
 Neither counts as one of the thirty.
 
+A file that has a reading is due for its picture alone and waits for none of this.
+The single copy of a torrent DMM fetched, which is due for its picture too, has none yet and is judged for its languages once it is read, so its title's languages are fetched for it as well, and it stays a checked copy (ruling 42 of the points plan, `a_fetched_single_stays_checked_once_it_is_read`).
+It waits while TMDB cannot be reached, but when TMDB refuses its title it is read all the same, with no try noted (`a_file_due_for_its_picture_alone_does_not_wait_for_its_title_s_languages`).
+Otherwise a single of a title TMDB does not know would stay unread for ever, and hold back every comparison with it.
 Under any other sound setting the title's languages play no part, and the run neither fetches nor waits for them.

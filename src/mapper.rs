@@ -36,6 +36,7 @@ pub mod languages;
 pub mod numbering;
 pub mod picking;
 pub mod placing;
+pub mod points;
 pub mod probe;
 pub mod provider;
 pub mod ratelimit;
@@ -275,6 +276,214 @@ mod tests {
         );
     }
 
+    /// Two copies are compared in `points.rs` alone, so that every pass orders them alike. The scan
+    /// reads the code under `src/` outside that file and the items marked `#[cfg(test)]`, and fails
+    /// on a call of a comparison by one of its old names, on a `source_tier` or a `resolution`
+    /// beside a comparison operator or in the key of an order, and on points of a kind or a total of
+    /// them. `release.rs` ranks search results by their totals, `releases.rs` shows the points of
+    /// each kind of one, a copy's page those of a file, and a resolution may be held against 0,
+    /// which says no name gives it. The scan must find the comparisons of `points.rs`, or it reads
+    /// nothing.
+    #[test]
+    fn only_points_compares_two_copies() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let (mut files, mut found, mut in_points) = (0, Vec::new(), Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let file = path.strip_prefix(root).unwrap().display().to_string();
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                files += 1;
+                let offences = comparisons_in(&file, &std::fs::read_to_string(&path).unwrap());
+                if file == "src/points.rs" {
+                    in_points = offences;
+                } else {
+                    found.extend(offences);
+                }
+            }
+        }
+        assert!(files > 50, "the scan should find the sources: {files}");
+        assert!(
+            !in_points.is_empty(),
+            "the scan should find the comparisons of src/points.rs"
+        );
+        assert!(
+            found.is_empty(),
+            "{} comparisons of two copies belong in points.rs:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+    }
+
+    /// The lines of `src`, the text of `file`, that compare two copies outside its test items, as
+    /// [`only_points_compares_two_copies`] looks for them, each with the function it is in.
+    fn comparisons_in(file: &str, src: &str) -> Vec<String> {
+        const COMPARISONS: [&str; 3] = [
+            "quality_rank(",
+            "is_target_improvement(",
+            "effective_score(",
+        ];
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let code = without_test_items(src);
+        let calls = COMPARISONS
+            .iter()
+            .flat_map(|name| code.match_indices(name))
+            .filter(|(at, _)| !code[..*at].ends_with(is_name));
+        let fields = [".source_tier", ".resolution"]
+            .iter()
+            .flat_map(|name| code.match_indices(name))
+            .filter(|(at, name)| {
+                let after = &code[at + name.len()..];
+                let against_none = [" == 0", " != 0"]
+                    .iter()
+                    .filter_map(|zero| after.strip_prefix(zero))
+                    .any(|rest| !rest.starts_with(is_name));
+                let before = &code[..*at];
+                let compared = is_compared(before, after) || orders_by_a_key(before);
+                !after.starts_with(is_name) && !against_none && compared
+            });
+        // The points of a kind or of all four, but for the two files that take a search result's and
+        // the page that shows a copy's.
+        let totals = [
+            (".total(", "src/release.rs"),
+            (".parts(", "src/releases.rs"),
+            ("shown_parts(", "src/ui/pages/copy.rs"),
+        ]
+        .into_iter()
+        .filter(|(_, allowed)| file != *allowed)
+        .flat_map(|(name, _)| code.match_indices(name));
+        calls
+            .chain(fields)
+            .chain(totals)
+            .filter_map(|(at, _)| {
+                let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line = code[line_start..].lines().next().unwrap_or_default();
+                let caller = enclosing_fn(&code[..at]);
+                (!code[line_start..at].contains("//"))
+                    .then(|| format!("{file}: {caller}: {}", line.trim()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_comparison_of_two_copies_is_found_by_its_fields_or_its_points() {
+        let offences = |file: &str, read: &str| {
+            let src = format!("fn f() {{\n    {read}\n}}\n");
+            comparisons_in(file, &src).len()
+        };
+        for read in [
+            "a.resolution > b.resolution",
+            "a.resolution.cmp(&b.resolution)",
+            "a.source_tier == 10",
+            "copies.max_by_key(|q| q.resolution)",
+            "copies.sort_by_key(|q| (q.resolution, q.hash))",
+            "copies.min_by_key(|q| { let (_, q) = q; Reverse(q.source_tier) })",
+            "a.resolution.partial_cmp(&b.resolution)",
+            "a.source_tier.partial_cmp(&b.source_tier)",
+            "a.resolution.max(b)",
+            "a.source_tier.max(b)",
+            "a.resolution.lt(&b)",
+            "a.source_tier.lt(&b)",
+            "points.total(&a.kinds())",
+            "points.parts(&a.kinds())[0].1 > points.parts(&b.kinds())[0].1",
+            "points::shown_parts(&a, points).0[0].1 > 0",
+            "effective_score(&a)",
+        ] {
+            assert_ne!(offences("src/upgrade.rs", read), 0, "{read}");
+        }
+        for read in [
+            "a.resolution == 0",
+            "a.resolution != 0 && known",
+            "a.resolution = b.resolution;",
+            "// a.resolution > b.resolution",
+            "copies.max_by_key(|q| q.bytes).map(|q| q.resolution)",
+            "f(copies.sort_by_key(|q| q.hash), a.resolution)",
+        ] {
+            assert_eq!(offences("src/upgrade.rs", read), 0, "{read}");
+        }
+        for (file, read) in [
+            ("src/release.rs", "points.total(&a.kinds())"),
+            ("src/releases.rs", "points.parts(&a.kinds())"),
+            ("src/ui/pages/copy.rs", "points::shown_parts(&a, points)"),
+        ] {
+            assert_eq!(offences(file, read), 0, "shown or ranked there: {read}");
+        }
+    }
+
+    /// Whether `before` ends inside the arguments of a call that orders by a key, such as
+    /// `sort_by_key(|q| …`. It goes no further back than the function `before` ends in.
+    fn orders_by_a_key(before: &str) -> bool {
+        let function = before.rfind("\nfn ").max(before.rfind(" fn ")).unwrap_or(0);
+        let mut closed = 0;
+        for (at, c) in before[function..].char_indices().rev() {
+            match c {
+                ')' | ']' | '}' => closed += 1,
+                '(' | '[' | '{' if closed > 0 => closed -= 1,
+                '(' if before[..function + at].ends_with("_by_key") => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the field between `before`, which ends with the value it is read from, and `after`
+    /// stands beside a comparison operator, alone or as the last of a tuple. A `min` is none: it
+    /// caps what a file is served at.
+    fn is_compared(before: &str, after: &str) -> bool {
+        let after = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+        let value = |c: char| c.is_alphanumeric() || "_.&*()".contains(c);
+        let before = before.trim_end_matches(value).trim_end();
+        const CALLS: [&str; 7] = [
+            ".cmp(",
+            ".partial_cmp(",
+            ".max(",
+            ".lt(",
+            ".le(",
+            ".gt(",
+            ".ge(",
+        ];
+        ["==", "!=", "<", ">"]
+            .iter()
+            .chain(&CALLS)
+            .any(|op| after.starts_with(op))
+            || ["==", "!=", "<=", ">=", " <", " >"]
+                .iter()
+                .any(|op| before.ends_with(op))
+    }
+
+    #[test]
+    fn a_field_beside_an_operator_is_compared() {
+        for code in [
+            "a.source_tier >= b",
+            "a.source_tier\n    == b",
+            "(a.resolution, a.source_tier) > b",
+            "a.source_tier.cmp(&b)",
+            "b < a.source_tier;",
+            "b.tier_score() >= a.source_tier",
+            "b != Some(a.source_tier)",
+        ] {
+            let (before, after) = code.split_once(".source_tier").unwrap();
+            assert!(is_compared(before, after), "{code}");
+        }
+        for code in [
+            "source_tier: a.source_tier,",
+            "map(|a| a.source_tier)",
+            "Some(a) => a.source_tier,",
+            "Source::of_tier(a.source_tier).is_none()",
+            "t.min(a.source_tier),",
+        ] {
+            let (before, after) = code.split_once(".source_tier").unwrap();
+            assert!(!is_compared(before, after), "{code}");
+        }
+    }
+
     /// The name of the last `fn` that `code` declares.
     fn enclosing_fn(code: &str) -> &str {
         code.rmatch_indices("fn ")
@@ -294,56 +503,198 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// `src` without the items marked `#[cfg(test)]`: each from its attribute to the `;` or the
-    /// closing brace that ends it. String, raw string and character literals and line comments are
-    /// stepped over, so a brace in one does not count.
+    /// `src` without the items marked `#[cfg(test)]`, each from its mark to its end
+    /// ([`end_of_item`]). A mark that a line comment names marks nothing.
     fn without_test_items(src: &str) -> String {
         const MARK: &str = "#[cfg(test)]";
-        let bytes = src.as_bytes();
         let mut out = String::new();
         let mut rest = 0;
         while let Some(found) = src[rest..].find(MARK) {
             let start = rest + found;
-            out.push_str(&src[rest..start]);
-            let mut i = start + MARK.len();
-            let mut depth = 0;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                        i += src[i..].find('\n').unwrap_or(src.len() - i);
-                    }
-                    b'r' if bytes.get(i + 1) == Some(&b'#') && bytes.get(i + 2) == Some(&b'"') => {
-                        i += 3 + src[i + 3..].find("\"#").unwrap() + 1;
-                    }
-                    b'"' => {
-                        i += 1;
-                        while bytes[i] != b'"' {
-                            i += if bytes[i] == b'\\' { 2 } else { 1 };
-                        }
-                    }
-                    b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
-                        i += 2;
-                        while bytes[i] != b'\'' {
-                            i += 1;
-                        }
-                    }
-                    b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
-                    b';' if depth == 0 => break,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
+            let after = start + MARK.len();
+            let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+            if src[line_start..start].contains("//") {
+                out.push_str(&src[rest..after]);
+                rest = after;
+            } else {
+                out.push_str(&src[rest..start]);
+                rest = end_of_item(src, after);
             }
-            rest = (i + 1).min(src.len());
         }
         out.push_str(&src[rest..]);
         out
+    }
+
+    /// Where the item that starts at `from` in `src` ends. A field of a struct or of a struct
+    /// literal ends after its `,`, and anything else after its `;` or after the brace that closes
+    /// it. Either ends before a `}` it did not open. What stands inside `(…)`, `[…]`, `{…}`, the
+    /// `<…>` of a field, a literal or a line comment ends nothing.
+    fn end_of_item(src: &str, from: usize) -> usize {
+        let bytes = src.as_bytes();
+        let field = is_field(&src[from..]);
+        let (mut open, mut angles) = (0, 0);
+        let mut i = from;
+        while i < bytes.len() {
+            let (before, next) = (bytes[i - 1], bytes.get(i + 1).copied().unwrap_or(b'\n'));
+            match bytes[i] {
+                b'/' if next == b'/' => {
+                    i += src[i..].find('\n').unwrap_or(src.len() - i);
+                }
+                b'r' if matches!(next, b'"' | b'#')
+                    && !before.is_ascii_alphanumeric()
+                    && before != b'_' =>
+                {
+                    let hashes = src[i + 1..].bytes().take_while(|b| *b == b'#').count();
+                    let text = i + 1 + hashes;
+                    if bytes.get(text) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        i = text + 1 + src[text + 1..].find(&close).unwrap() + hashes;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if next == b'\\' => {
+                    i += 3;
+                    while bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                }
+                b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                b',' if field && open == 0 && angles == 0 => return i + 1,
+                b';' if !field && open == 0 => return i + 1,
+                b'(' | b'[' | b'{' => open += 1,
+                b'}' if open == 0 => return i,
+                b')' | b']' | b'}' => {
+                    open -= 1;
+                    if !field && open == 0 && bytes[i] == b'}' {
+                        return i + 1;
+                    }
+                }
+                // An operator has a space after it (`a < b`), and an arrow is no bracket.
+                b'<' if !next.is_ascii_whitespace() && !matches!(next, b'<' | b'=') => angles += 1,
+                b'>' if angles > 0 && !matches!(before, b'-' | b'=') => angles -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        src.len()
+    }
+
+    /// Whether `item`, which can start with comments, other attributes and a visibility, is a field
+    /// of a struct or of a struct literal: a name before a `:`, or a name alone.
+    fn is_field(item: &str) -> bool {
+        let mut item = item.trim_start();
+        loop {
+            item = if item.starts_with("//") {
+                item.split_once('\n').map_or("", |(_, rest)| rest)
+            } else if item.starts_with("#[") {
+                after_attribute(item)
+            } else {
+                break;
+            }
+            .trim_start();
+        }
+        if let Some(rest) = item.strip_prefix("pub") {
+            item = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                Some((_, rest)) => rest.trim_start(),
+                None if rest.starts_with(' ') => rest.trim_start(),
+                None => item,
+            };
+        }
+        let name = |c: char| c.is_alphanumeric() || c == '_';
+        let after = item.trim_start_matches(name).trim_start();
+        item.starts_with(name)
+            && (after.starts_with([',', '}'])
+                || (after.starts_with(':') && !after.starts_with("::")))
+    }
+
+    /// What follows the attribute that `item` starts with, which ends at the `]` that closes it. A
+    /// bracket inside a string closes nothing.
+    fn after_attribute(item: &str) -> &str {
+        let (mut open, mut quoted, mut escaped) = (0, false, false);
+        for (at, c) in item.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => open += 1,
+                ']' if !quoted => {
+                    open -= 1;
+                    if open == 0 {
+                        return &item[at + 1..];
+                    }
+                }
+                _ => {}
+            }
+        }
+        ""
+    }
+
+    /// Each source holds one marked item between code that must stay. What is left of it must be the
+    /// source without the lines from the mark to the end of the item.
+    #[test]
+    fn a_test_item_ends_where_the_code_after_it_begins() {
+        let fields = [
+            "count: usize,",
+            "pub(crate) count: usize,",
+            "/// A comment, with a comma.\n    #[serde(default)]\n    count: usize,",
+            "rows: HashMap<u64, Vec<(u8, u8)>>,",
+            "at: (u32, u32),",
+            "of: [u8; 4],",
+            "call: Box<dyn Fn(u8, u8) -> Result<u8, u8>>,",
+            "count: 0,",
+            "count,",
+            "rows: HashMap::<u64, u8>::new(),",
+            "row: Row { a: 1, b: [2, 3] }.with(4, 5),",
+            "of: vec![1, 2],",
+            "name: \"a, b } c\",",
+            "name: \"a \\\", b\",",
+            "name: r\"\\\",",
+            "name: r#\"a\", b } c\"#,",
+            "name: r##\"a\"#, b\"##,",
+            "sign: ',',",
+            "sign: '}',",
+            "sign: '\\'',",
+            "name: &'static str,",
+            "at: [\n        1, // one, and }\n        2,\n    ],",
+        ];
+        for field in fields {
+            let src = format!("struct S {{\n    a: A,\n    #[cfg(test)]\n    {field}\n    b: B,\n}}\nfn f() {{}}\n");
+            let left = "struct S {\n    a: A,\n    \n    b: B,\n}\nfn f() {}\n";
+            assert_eq!(without_test_items(&src), left, "{field}");
+            // The last field, which may go without its comma.
+            let last = field.strip_suffix(',').unwrap();
+            for last in [field, last] {
+                let src = format!("struct S {{ a: A, #[cfg(test)] {last} }}\nfn f() {{}}\n");
+                let left = without_test_items(&src);
+                assert_eq!(left.replace(' ', ""), "structS{a:A,}\nfnf(){}\n", "{last}");
+            }
+        }
+        for item in [
+            "use a::B;",
+            "const A: [u8; 2] = [1, 2];",
+            "type A = (B, C);",
+            "let f = |a, b| a + b;",
+            "self.a.add(1, B::C);",
+            "fn a<T, U>(t: T, u: U) -> V\nwhere\n    T: A,\n    U: B,\n{\n    c(t, u);\n}",
+            "#[derive(Debug, Clone)]\nstruct A {\n    b: B,\n    c: C,\n}",
+            "mod tests {\n    const A: &str = \"} // {\";\n}",
+            "#[derive(\n    Debug,\n    Clone,\n)]\nstruct A {\n    b: B,\n    c: C,\n}",
+            "#[case(\"a]\", [1, 2],\n    3)]\nfn a() {\n    b(c, d);\n}",
+        ] {
+            let src = format!("fn f() {{}}\n#[cfg(test)]\n{item}\nfn g() {{}}\n");
+            assert_eq!(
+                without_test_items(&src),
+                "fn f() {}\n\nfn g() {}\n",
+                "{item}"
+            );
+        }
+        let named = "/// Not `#[cfg(test)]`, so it stays.\nfn f() {}\n";
+        assert_eq!(without_test_items(named), named);
     }
 
     /// Whether a logging macro's argument puts a whole info hash in the line: a format string

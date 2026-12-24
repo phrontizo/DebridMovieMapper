@@ -1074,6 +1074,54 @@ code {
   outline: 1px solid var(--problem);
 }
 
+/* The sentence under the heading of a group. */
+.settings section > .hint {
+  margin: 0 0 var(--space-4);
+}
+
+.setting-fields > .hint {
+  margin: 0;
+}
+
+/* The points of the kinds: three narrow columns, so the four tables stay tables on a phone, and as
+   wide in each of them, so the numbers stand under one another. The first column takes what is left
+   and its words wrap. */
+table.points {
+  max-width: 28rem;
+  table-layout: fixed;
+}
+
+table.points th:nth-child(2) {
+  width: 6rem;
+}
+
+table.points th:nth-child(3) {
+  width: 3.5rem;
+}
+
+table.points th[scope="row"] {
+  color: var(--text);
+  font-weight: 400;
+}
+
+/* "(default 0)" goes to the next line whole. */
+table.points .dim {
+  white-space: nowrap;
+}
+
+/* A kind's sentence or what is wrong with its number, on a line of its own right under it. */
+table.points tr:has(+ .under) > * {
+  border-bottom: 0;
+}
+
+table.points .under > td {
+  padding-top: 0;
+}
+
+table.points .under p {
+  margin: 0;
+}
+
 /* The library page and the shared title list. */
 
 .toolbar {
@@ -1732,7 +1780,7 @@ ol.releases {
 }
 
 /* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed but
-   for one the resolution limit alone drops, whose "Pick anyway" and "Never fetch this" are buttons
+   for one a kind marked "Never" alone drops, whose "Pick anyway" and "Never fetch this" are buttons
    as on any line. */
 .release.filtered {
   color: var(--text-dim);
@@ -1754,7 +1802,12 @@ ol.releases {
 }
 
 /* "How it scored" opens under its release; it takes a plain button's edge, as the bar's "Menu"
-   does, so it reads as something to press and its edge reaches 3 to 1. */
+   does, so it reads as something to press and its edge reaches 3 to 1. On a greyed release its
+   words keep the text's colour, as a button's do. */
+.releases .scored {
+  margin-top: var(--space-1);
+}
+
 .releases summary {
   display: inline-flex;
   align-items: center;
@@ -1762,16 +1815,18 @@ ol.releases {
   border: 1px solid var(--border-control);
   border-radius: var(--radius-control);
   background: var(--bg);
+  color: var(--text);
   cursor: pointer;
 }
 
-/* How a release scored: each term's name and its points, the points right-aligned in one column. */
+/* How a release scored: each term's name and its points, the points right-aligned in one column. The
+   first row stands clear of the summary's focus outline. */
 .releases dl {
   display: grid;
   grid-template-columns: auto auto;
   justify-content: start;
   gap: 0 var(--space-4);
-  margin: 0 0 var(--space-2);
+  margin: var(--space-2) 0;
 }
 
 .releases dd {

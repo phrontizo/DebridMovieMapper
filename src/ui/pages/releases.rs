@@ -11,8 +11,10 @@
 use super::copy::{code, size_text};
 use super::{form_error, message, thousands};
 use crate::corrections::Away;
+use crate::languages::KindsFrom;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::release::{Codec, HardFilter, Holds, Part, ScorePart, Source};
+use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points};
+use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
 use crate::short_hash;
@@ -52,9 +54,10 @@ pub(crate) const RELEASES_ID: &str = "releases";
 /// The sentence of a release of several seasons (decision 23).
 const SEVERAL_SEASONS: &str = "This release holds several seasons, so it cannot be picked.";
 
-/// The sentence beside "Pick anyway" (rule 20 of the episode numbering design): the copy is a
-/// stopgap the upgrade engine replaces.
-const REPLACED_LATER: &str = "DMM replaces it when a release within the limit turns up.";
+/// The sentence beside "Pick anyway" (rule 32 of the points design).
+const OF_AN_ALLOWED_KIND: &str = "DMM replaces it when a release of a kind you allow turns up.";
+/// In place of it while the upgrade engine is off.
+const NOT_REPLACED: &str = "The upgrade engine is off, so DMM does not replace it.";
 
 /// The `did` of the page a change here leads back to, which says what it did.
 const DID_PICKED: &str = "picked";
@@ -461,11 +464,17 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         .zip(numbering)
         .map(|(e, numbering)| numbering.asked_as(e))
         .filter(|asked| Some(*asked) != episode);
+    // Without them each release is shown by what its name says.
+    let readings = store.try_all_readings().await.unwrap_or_else(|e| {
+        warn!("A title's release list could not read what its files hold: {e}");
+        Default::default()
+    });
     let found = match releases::search(
         &*ctx.app.scraper,
         &ctx.config.acquisition.prefs,
         &req,
         numbering,
+        &readings,
     )
     .await
     {
@@ -517,7 +526,8 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         counts: &counts,
         pick_allowed: pick_allowed.is_ok(),
         turned,
-        limit: ctx.config.acquisition.prefs.max_resolution.height(),
+        points: &ctx.config.acquisition.prefs.points,
+        engine_on: ctx.config.upgrade.enabled(),
         line,
         name_id: format!("release-{number}"),
     };
@@ -617,20 +627,24 @@ struct Drawn<'a> {
     counts: &'a HashMap<u32, usize>,
     pick_allowed: bool,
     turned: &'a TurnedAway,
-    /// The resolution cap set in Settings, as a height: 1080 for 1080p.
-    limit: u16,
+    /// The points an admin set, for the kinds that are marked "Never".
+    points: &'a Points,
+    /// The upgrade engine is on, so a pick of a release the settings drop is replaced later.
+    engine_on: bool,
     line: &'a Line,
-    /// The id of the line's name, which describes each of its buttons, so that a screen reader
-    /// moving from button to button names the release.
+    /// The id of the line's name, which describes "How it scored" and each of its buttons, so that
+    /// a screen reader moving from one to the next names the release.
     name_id: String,
 }
 
 impl Drawn<'_> {
-    /// The line (rules 3 to 8): its name, what it is, whether it is ready and its score, its marks,
-    /// how it scored, and its buttons. A line a hard filter dropped is greyed and names the filter,
-    /// with its marks and no score; it has no button unless the resolution cap alone drops it,
-    /// when it offers "Pick anyway" and "Never fetch this" (rule 17 of the episode numbering
-    /// design). `choice` says whether it is DMM's choice.
+    /// The line (rules 3 to 8): its name, what it is, whether it is ready and its points, its
+    /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed. It has no
+    /// button unless only a ruled-out kind drops it, when it offers "Pick anyway" and "Never fetch
+    /// this" (rule 32 of the points design). One of a ruled-out kind is drawn as a ranked one is,
+    /// with the kind among its marks, since an admin can take "Never" off again (rule 31); any other
+    /// names its filter in place of its points and of how it scored. `choice` says whether it is
+    /// DMM's choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
         let line = self.line;
@@ -638,66 +652,82 @@ impl Drawn<'_> {
         let name = info.name.trim();
         let marks = releases::marks(line, self.req, self.facts, choice);
         let pickable = releases::pickable(line, &marks);
-        let class = match line.parts {
-            Err(_) => "release filtered",
-            Ok(_) => "release",
+        let class = match line.filter {
+            Some(_) => "release filtered",
+            None => "release",
         };
-        let marks_drawn = html! {
-            @if !marks.is_empty() {
-                p.marks {
-                    @for (i, mark) in marks.iter().enumerate() {
-                        @if i > 0 { " " }
-                        span.mark { (mark_words(mark)) }
-                    }
-                }
-            }
-        };
+        let dropped = line.filter.and_then(filter_words);
+        let scored = dropped.is_none();
+        let offers = line.filter.is_none() || line.settings_alone;
+        // A camera recording is never fetched whatever its kinds are, so it names none.
+        let never = line.ruled_out.filter(|_| scored || line.settings_alone);
+        let words: Vec<String> = never
+            .map(|kind| format!("Never fetched: {}", kind_words(kind)))
+            .into_iter()
+            .chain(marks.iter().map(mark_words))
+            .collect();
         html! {
             li class=(class) {
                 p.name id=(id) {
                     @if name.is_empty() { "A release with no name" } @else { (name) }
                 }
                 p.facts { (facts_text(line, self.episode.is_some(), self.counts)) }
-                @match &line.parts {
-                    Err(filter) => {
-                        p.filter { (filter_words(*filter, self.limit)) }
-                        (marks_drawn)
-                        @if line.cap_alone {
-                            @if pickable == Err(Unpickable::SeveralSeasons) {
-                                p.hint { (SEVERAL_SEASONS) }
-                            }
-                            (self.actions(pickable))
-                        }
+                @match dropped {
+                    Some(filter) => p.filter { (filter) },
+                    None => p.ready {
+                        (ready_text(info.cached, info.seeders))
+                        " · Points " (signed(total(&line.parts), false))
                     },
-                    Ok(parts) => {
-                        p.ready {
-                            (ready_text(info.cached, info.seeders))
-                            " · Score " (signed(line.score.unwrap_or_default(), false))
+                }
+                @if !words.is_empty() {
+                    p.marks {
+                        @for (i, words) in words.iter().enumerate() {
+                            @if i > 0 { " " }
+                            span.mark { (words) }
                         }
-                        (marks_drawn)
-                        @if pickable == Err(Unpickable::SeveralSeasons) {
-                            p.hint { (SEVERAL_SEASONS) }
-                        }
-                        details.scored {
-                            summary { "How it scored" }
-                            dl {
-                                @for part in parts {
-                                    dt { (part_words(part)) }
-                                    dd { (signed(part.points, true)) }
-                                }
-                                dt { "Score" }
-                                dd { (signed(line.score.unwrap_or_default(), false)) }
-                            }
-                        }
-                        (self.actions(pickable))
                     }
+                }
+                @if offers && pickable == Err(Unpickable::SeveralSeasons) {
+                    p.hint { (SEVERAL_SEASONS) }
+                }
+                @if scored {
+                    (self.how_it_scored())
+                }
+                @if offers {
+                    (self.actions(pickable))
+                }
+            }
+        }
+    }
+
+    /// "How it scored" (rule 31 of the points design): the four kinds with their points, one marked
+    /// "Never" saying so, and the total; then what the points come from and what comes before them
+    /// ([`notes`]).
+    fn how_it_scored(&self) -> Markup {
+        let parts = &self.line.parts;
+        html! {
+            details.scored {
+                summary aria-describedby=(self.name_id) { "How it scored" }
+                dl {
+                    @for ((kind, points), words) in parts.iter().zip(part_words(parts)) {
+                        dt {
+                            (words)
+                            @if kind.is_some_and(|kind| self.points.is_never(kind)) { " (never)" }
+                        }
+                        dd { (signed(*points, true)) }
+                    }
+                    dt { "Points" }
+                    dd { (signed(total(parts), false)) }
+                }
+                @for note in notes(self.line) {
+                    p { (note) }
                 }
             }
         }
     }
 
     /// The buttons of a line that can be `pickable`: its pick, "Pick this release", or for a
-    /// release above the cap "Pick anyway" with the sentence that says DMM replaces it, when the
+    /// release the settings drop "Pick anyway" with the sentence that says DMM replaces it, when the
     /// title may be picked for; then "Allow again" for a release turned away, or "Never fetch
     /// this" for one a correction did not move away.
     fn actions(&self, pickable: Result<Pick, Unpickable>) -> Markup {
@@ -719,14 +749,13 @@ impl Drawn<'_> {
                             Pick::Plain => {
                                 button type="submit" aria-describedby=(id) { "Pick this release" }
                             },
-                            Pick::OverTheCap => {
-                                input type="hidden" name="over" value="1";
+                            Pick::RuledOut(_) => {
                                 button type="submit" aria-describedby=(id) { "Pick anyway" }
                             },
                         }
                     }
-                    @if pick == Pick::OverTheCap {
-                        span.hint { (REPLACED_LATER) }
+                    @if let Some(when) = replaced_when(pick, self.engine_on) {
+                        span.hint { (when) }
                     }
                 }
                 @if pickable == Err(Unpickable::TurnedAway) {
@@ -807,7 +836,10 @@ fn scope_value(
 }
 
 /// What a line holds and is: for a show, what the release holds; then its resolution, its source,
-/// its codec, "HDR", its size and its sound's languages, each that it has.
+/// its codec, its picture unless that is SDR, its size and its sound's languages, each that it has.
+/// The four kinds are those its points are counted from, in the same words, and one DMM does not know
+/// is left out. A camera recording is of none of the sources that have points, and says that it is
+/// one.
 fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
@@ -817,20 +849,18 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
             None => holds_words(line.holds, counts),
         });
     }
-    if let Some(res) = info.resolution {
-        parts.push(format!("{res}p"));
-    }
-    if let Some(source) = source_words(info.source) {
-        parts.push(source.to_string());
-    }
-    match info.codec {
-        Codec::Hevc => parts.push("HEVC".to_string()),
-        Codec::Avc => parts.push("H.264".to_string()),
-        Codec::Other => {}
-    }
-    if info.hdr {
-        parts.push("HDR".to_string());
-    }
+    let kinds = info.kinds();
+    let words = |kind: Option<AKind>| kind.map(kind_words);
+    let codec = kinds.codec.filter(|codec| *codec != Codec::Another);
+    let picture = kinds.picture.filter(|picture| *picture != Picture::Sdr);
+    let named = [
+        words(kinds.resolution.map(AKind::Resolution)),
+        words(kinds.source.map(AKind::Source))
+            .or_else(|| (info.source == Source::Cam).then_some("Camera")),
+        words(codec.map(AKind::Codec)),
+        words(picture.map(AKind::Picture)),
+    ];
+    parts.extend(named.into_iter().flatten().map(str::to_string));
     if let Some(bytes) = info.size_bytes {
         parts.push(size_text(bytes));
     }
@@ -852,18 +882,6 @@ fn holds_words(holds: Holds, counts: &HashMap<u32, usize>) -> String {
         },
         Holds::Seasons(first, last) => format!("Seasons {first} to {last}"),
         Holds::Unknown => "Episodes not known".to_string(),
-    }
-}
-
-/// A source as a line names it; none for a source the name does not say.
-fn source_words(source: Source) -> Option<&'static str> {
-    match source {
-        Source::Remux => Some("REMUX"),
-        Source::BluRay => Some("BluRay"),
-        Source::Web => Some("WEB"),
-        Source::Hdtv => Some("HDTV"),
-        Source::Cam => Some("Camera"),
-        Source::Other => None,
     }
 }
 
@@ -985,40 +1003,94 @@ fn sources(n: u32) -> String {
     }
 }
 
-/// The filter that dropped a line (decision 17), a release above the cap naming its resolution and
-/// `limit`, the cap's (rule 18 of the episode numbering design).
-fn filter_words(filter: HardFilter, limit: u16) -> String {
+/// The filter that dropped a line (decision 17). None for a ruled-out kind, which stands among the
+/// line's marks.
+fn filter_words(filter: HardFilter) -> Option<&'static str> {
     match filter {
-        HardFilter::Cam => "A camera recording".to_string(),
-        HardFilter::AboveMaxResolution(res) => {
-            format!("{res}p, above the {limit}p limit set in Settings")
+        HardFilter::Cam => Some("A camera recording"),
+        HardFilter::RuledOut(_) => None,
+        HardFilter::NotReadyNoSeeders => Some("Not ready and no one shares it"),
+    }
+}
+
+/// What the page says beside a line's `pick` of what becomes of the copy; none for a release that is
+/// ranked. With the upgrade engine off (`engine_on`) nothing replaces the copy.
+fn replaced_when(pick: Pick, engine_on: bool) -> Option<&'static str> {
+    match pick {
+        Pick::Plain => None,
+        _ if !engine_on => Some(NOT_REPLACED),
+        Pick::RuledOut(_) => Some(OF_AN_ALLOWED_KIND),
+    }
+}
+
+/// What of a file read as HDR10 only its name says, where that says HDR10+ (rule 14 of the points
+/// design): the plus, and, `with_its_codec`, the codec too.
+pub(super) fn plus_by_name(with_its_codec: bool) -> &'static str {
+    if with_its_codec {
+        "From the file itself, but its codec and the plus of HDR10+ from its name only."
+    } else {
+        "From the file itself, but the plus of HDR10+ from its name only."
+    }
+}
+
+/// The sentences under a line's points (rule 31 of the points design). First, of the points: that
+/// its kinds come from its file, with what of them only its name says (rule 33), and that a name
+/// without a source or a resolution costs the codec and the picture their points (rule 7). Then of
+/// what DMM asks before the points: that it is ready, and why it comes after every other release as
+/// ready (`release::comes_last`).
+fn notes(line: &Line) -> Vec<String> {
+    let [(resolution, _), (source, _), ..] = line.parts;
+    let missing = match (resolution, source) {
+        (Some(_), Some(_)) => None,
+        (Some(_), None) => Some("source is"),
+        (None, Some(_)) => Some("resolution is"),
+        (None, None) => Some("resolution and source are"),
+    };
+    let said = |when: bool, words: &str| when.then(|| words.to_string());
+    let from_the_file = match line.kinds_from {
+        KindsFrom::TheFile => Some("From the file itself."),
+        KindsFrom::ButTheCodec => Some("From the file itself, but its codec from its name only."),
+        KindsFrom::ButThePicture => {
+            Some("From the file itself, but its picture from its name only.")
         }
-        HardFilter::NotReadyNoSeeders => "Not ready and no one shares it".to_string(),
-    }
+        KindsFrom::ButBoth => {
+            Some("From the file itself, but its codec and picture from its name only.")
+        }
+        KindsFrom::ButThePlus => Some(plus_by_name(false)),
+        KindsFrom::ButTheCodecAndThePlus => Some(plus_by_name(true)),
+        KindsFrom::TheName => None,
+    };
+    [
+        from_the_file.map(str::to_string),
+        missing.map(|missing| {
+            format!(
+                "Its {missing} not known, so its codec and picture get the fewest points any \
+                 codec or picture has."
+            )
+        }),
+        said(line.info.cached, "Ready now"),
+        said(
+            line.another_language,
+            "Audio in another language: it comes after every other release that is as ready.",
+        ),
+        said(
+            line.too_small,
+            "Smaller than 50 MB: it comes after every other release that is as ready.",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
-/// A row of "How it scored" (decision 17).
-fn part_words(part: &ScorePart) -> String {
-    match part.part {
-        Part::Ready => "Ready now".to_string(),
-        Part::Resolution(res) => format!("{res}p"),
-        Part::WrongAudio => "Audio in another language".to_string(),
-        Part::Source(source) => match source_words(source) {
-            Some(words) => format!("Source: {words}"),
-            None => "Source: another".to_string(),
-        },
-        Part::Hevc => "HEVC".to_string(),
-        Part::Hdr => "HDR".to_string(),
-        Part::Container => "A container DMM can check".to_string(),
-        // "Shared by 30", so that "source" in this list means only where the release came from.
-        Part::Seeders(n) => format!("Shared by {}", thousands(n)),
-        Part::Size(bytes) => format!("Size: {}", size_text(bytes)),
-    }
+/// The points of a release or a file: the sum of its four kinds'.
+pub(super) fn total(parts: &[(Option<AKind>, i64); 4]) -> i64 {
+    parts.iter().map(|(_, points)| points).sum()
 }
 
-/// Points with their thousands grouped and a minus sign for a penalty, and, with `plus`, a plus
-/// sign for the rest: "+108,000", "−50,000".
-fn signed(points: i64, plus: bool) -> String {
+/// Points with their thousands grouped and a minus sign below 0, and, with `plus`, a plus sign for
+/// the rest: "+1,080", "−50".
+pub(super) fn signed(points: i64, plus: bool) -> String {
     let digits = thousands(points.unsigned_abs());
     match points {
         p if p < 0 => format!("\u{2212}{digits}"),
@@ -1237,8 +1309,7 @@ fn scope_of(title: &(MediaType, u64), episode: Option<(u32, u32)>) -> PickScope 
 /// one turned away or moved away by a correction for what was searched, for a title that is
 /// leaving or only came along, or while a pick of the same film or episode is on its way is
 /// refused with 409 and records nothing. Before setup is finished the pick is recorded and waits
-/// (rule 34). `over=1`, which "Pick anyway" sends, records that the pick goes over the resolution
-/// limit (rule 17 of the numbering design); any other value of `over` answers 400.
+/// (rule 34). An `over`, which "Pick anyway" sent while there was a highest resolution, is not read.
 pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Response<Body> {
     if let Some(refused) = refuse_member(ctx) {
         return refused;
@@ -1273,13 +1344,6 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         .collect::<Option<Vec<String>>>()
     else {
         return malformed(ctx, &back);
-    };
-    // "Pick anyway" sends `over=1` (rule 19 of the episode numbering design); "Pick this release"
-    // sends none.
-    let over_the_cap = match form.get("over") {
-        None => false,
-        Some("1") => true,
-        Some(_) => return malformed(ctx, &back),
     };
     let not_picked = |text: &str| refused(ctx, StatusCode::CONFLICT, "Not picked", text, &back);
     if matches!(holds, Holds::Seasons(..)) {
@@ -1342,7 +1406,6 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         state: PickState::Waiting,
         fetch_retakes: 0,
         check_put_off_at: None,
-        over_the_cap,
     };
     match picking::request(&ctx.app, req).await {
         Ok(Requested::Recorded) => {

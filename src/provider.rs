@@ -53,6 +53,31 @@ pub(crate) fn is_provider_busy(e: &reqwest::Error) -> bool {
     e.status() == Some(PROVIDER_BUSY)
 }
 
+/// Whether an add that failed with `status` was refused for the release: a 4xx other than a 401 or a
+/// 403, which can be about the token or the account, and a 408 or a 429, which are about the moment.
+pub(crate) fn refused_for_the_release(status: Option<reqwest::StatusCode>) -> bool {
+    use crate::error::ConnectionFailure;
+    use reqwest::StatusCode;
+    let about_the_account = matches!(
+        status,
+        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    );
+    !about_the_account && ConnectionFailure::of_status(status) == ConnectionFailure::Refused
+}
+
+/// Whether a request about a torrent that failed with `status` (`None`: no answer came) can say
+/// anything of the torrent. A 401, a 402 and a 429 speak of the account, and a lost connection of
+/// the line (ruling 135 of the points plan).
+pub(crate) fn speaks_of_the_release(status: Option<reqwest::StatusCode>) -> bool {
+    use reqwest::StatusCode;
+    status.is_some_and(|status| {
+        !matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS
+        )
+    })
+}
+
 /// A 404 `reqwest::Error`, as TorBox's `mylist?id=` sometimes answers for a torrent that exists.
 /// Shared by the tests that script such a lookup.
 #[cfg(test)]
@@ -329,6 +354,9 @@ pub struct MockProvider {
     /// When `true`, `delete_torrent` returns a `reqwest::Error` (still recording the attempted id)
     /// so tests can exercise the keep-the-owned-record-for-retry path in `execute_remove`.
     pub fail_delete: bool,
+    /// How many times yet `delete_torrent` returns a `reqwest::Error` for each of these ids. A
+    /// delete that fails so is not in `deleted`, so the account goes on listing the torrent.
+    pub fail_deletes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     /// Per-torrent-id `TorrentInfo` responses. When non-empty, `add_magnet` derives the returned id
     /// from the magnet's infohash and `get_torrent_info` looks the id up here (falling back to the
     /// single `torrent_info`). Lets a test stage several candidates that each resolve differently —
@@ -337,6 +365,18 @@ pub struct MockProvider {
     /// Torrent ids whose `get_torrent_info` returns a `reqwest::Error` (a transient failure), so a
     /// test can drive `stage_and_verify`'s `Deferred` classification for one specific staged candidate.
     pub fail_info_ids: std::collections::HashSet<String>,
+    /// Torrent ids whose `get_torrent_info` answers an error with this HTTP status.
+    pub info_status: std::collections::HashMap<String, u16>,
+    /// When `Some(n)`, the first `n` `get_torrent_info` calls are answered and every later one
+    /// fails (as with `fail_info_ids`), so a test can take the provider down after an add's lookup.
+    pub fail_info_after: Option<usize>,
+    /// Torrent ids whose every `get_torrent_info` after the first fails: with this HTTP status, or
+    /// with none as with `fail_info_ids`.
+    pub later_info_status: std::collections::HashMap<String, Option<u16>>,
+    /// Torrent ids whose `select_files` fails, as with `fail_info_ids`.
+    pub fail_select_ids: std::collections::HashSet<String>,
+    /// Torrent ids whose `select_files` answers an error with this HTTP status.
+    pub select_status: std::collections::HashMap<String, u16>,
     /// Infohashes whose `add_magnet` returns a `reqwest::Error`, so a test can drive the acquisition
     /// engine's "add failed → try the next candidate" fall-through for one specific candidate.
     pub fail_add_magnet_hashes: std::collections::HashSet<String>,
@@ -385,20 +425,48 @@ impl DebridProvider for MockProvider {
         if self.lists_what_changed {
             let deleted = self.deleted.lock().unwrap();
             let added = self.added.lock().unwrap();
-            let added = added.iter().map(|hash| Torrent {
+            // An add that failed left nothing in the account.
+            let taken = added.iter().filter(|hash| {
+                !self.add_magnet_status.contains_key(*hash)
+                    && !self.fail_add_magnet_hashes.contains(*hash)
+            });
+            let added = taken.map(|hash| Torrent {
                 id: hash.clone(),
                 hash: hash.clone(),
                 status: "downloaded".into(),
                 ..Default::default()
             });
-            let all = self.torrents.iter().cloned().chain(added);
-            return Ok(all.filter(|t| !deleted.contains(&t.id)).collect());
+            let came: Vec<Torrent> = self.torrents.iter().cloned().chain(added).collect();
+            // One added again after it was deleted is there again.
+            let is_there = |id: &str| {
+                came.iter().filter(|t| t.id == id).count()
+                    > deleted.iter().filter(|gone| *gone == id).count()
+            };
+            let mut listed: Vec<Torrent> = Vec::new();
+            for torrent in &came {
+                if is_there(&torrent.id) && !listed.iter().any(|t| t.id == torrent.id) {
+                    listed.push(torrent.clone());
+                }
+            }
+            return Ok(listed);
         }
         Ok(self.torrents.clone())
     }
     async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
-        self.info_calls.lock().unwrap().push(id.to_string());
-        if self.fail_info_ids.contains(id) {
+        let (calls, of_it) = {
+            let mut calls = self.info_calls.lock().unwrap();
+            calls.push(id.to_string());
+            (calls.len(), calls.iter().filter(|c| *c == id).count())
+        };
+        let later = self.later_info_status.get(id).filter(|_| of_it > 1);
+        if let Some(Some(status)) = later {
+            let status = reqwest::StatusCode::from_u16(*status).expect("a status code");
+            return Err(synthetic_status_error(status, b"later lookup refused"));
+        }
+        let down = self
+            .fail_info_after
+            .is_some_and(|answered| calls > answered);
+        if down || later.is_some() || self.fail_info_ids.contains(id) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O
             // (mirrors the fail_get_torrents path), so stage_and_verify classifies it as Deferred.
             return reqwest::Client::new()
@@ -406,6 +474,10 @@ impl DebridProvider for MockProvider {
                 .send()
                 .await
                 .map(|_| TorrentInfo::default());
+        }
+        if let Some(&status) = self.info_status.get(id) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"lookup refused"));
         }
         if let Some(ti) = self.torrent_info_by_id.get(id) {
             return Ok(ti.clone());
@@ -441,10 +513,28 @@ impl DebridProvider for MockProvider {
         }
         Ok(self.add_magnet.clone().unwrap_or_default())
     }
-    async fn select_files(&self, _torrent_id: &str, _file_ids: &str) -> Result<(), reqwest::Error> {
+    async fn select_files(&self, torrent_id: &str, _file_ids: &str) -> Result<(), reqwest::Error> {
+        if self.fail_select_ids.contains(torrent_id) {
+            // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.
+            return reqwest::Client::new().get("").send().await.map(|_| ());
+        }
+        if let Some(&status) = self.select_status.get(torrent_id) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"selection refused"));
+        }
         Ok(())
     }
     async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {
+        let fails = match self.fail_deletes.lock().unwrap().get_mut(torrent_id) {
+            Some(times) if *times > 0 => {
+                *times -= 1;
+                true
+            }
+            _ => false,
+        };
+        if fails {
+            return reqwest::Client::new().get("").send().await.map(|_| ());
+        }
         self.deleted.lock().unwrap().push(torrent_id.to_string());
         if self.fail_delete {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O.

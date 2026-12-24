@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::points::Points;
 use crate::provider::{choose_provider, ProviderKind};
 use tracing::warn;
 
@@ -174,7 +175,9 @@ where
     max.map_or(v, |m| v.min(m))
 }
 
-/// Hard resolution ceiling. Compare via `height()` (pixel height), not by variant order.
+/// The highest resolution a new database starts with, and the one a build without the points has a
+/// setting for: "Never" on every resolution above it stands for it here
+/// (`points::Points::limit`). Compare via `height()` (pixel height), not by variant order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxResolution {
     P720,
@@ -182,7 +185,7 @@ pub enum MaxResolution {
     P2160,
 }
 
-/// The words `MAX_RESOLUTION` takes for each ceiling, compared without regard to case, in the
+/// The words `MAX_RESOLUTION` takes for each resolution, compared without regard to case, in the
 /// order of the variants. The first word of each is the one the settings record stores.
 pub(crate) const MAX_RESOLUTION_WORDS: [(MaxResolution, &[&str]); 3] = [
     (MaxResolution::P720, &["720p", "720"]),
@@ -198,7 +201,7 @@ impl MaxResolution {
             MaxResolution::P2160 => 2160,
         }
     }
-    /// Parse a resolution ceiling: one of [`MAX_RESOLUTION_WORDS`] (`720`/`1080`/`2160`, each also
+    /// Parse a highest resolution: one of [`MAX_RESOLUTION_WORDS`] (`720`/`1080`/`2160`, each also
     /// accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`), trimmed and
     /// case-insensitive. `None` if unrecognised.
     pub fn try_parse(s: &str) -> Option<Self> {
@@ -209,16 +212,25 @@ impl MaxResolution {
             .map(|(resolution, _)| *resolution)
     }
 
-    /// The word the settings record stores for this ceiling: `720p`, `1080p` or `2160p`.
+    /// The word the settings record stores for this resolution: `720p`, `1080p` or `2160p`.
     pub(crate) fn word(self) -> &'static str {
         MAX_RESOLUTION_WORDS[self as usize].1[0]
     }
-    /// Parse a resolution ceiling (see `try_parse` for the accepted forms); anything else →
-    /// default 1080p. Test-only convenience; production uses `try_parse` directly (it logs a
-    /// warning on an unrecognised value).
-    #[cfg(test)]
-    pub fn parse(s: &str) -> Self {
-        Self::try_parse(s).unwrap_or(MaxResolution::P1080)
+
+    /// Parse `MAX_RESOLUTION`, or the word a settings record holds for it. Blank is 1080p, and so is
+    /// a word nobody knows, with a warning like the other knobs', so that a typo like `4` or `2160i`
+    /// isn't silently treated as 1080p.
+    pub(crate) fn parse(raw: Option<String>) -> Self {
+        let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+            return MaxResolution::P1080;
+        };
+        Self::try_parse(&raw).unwrap_or_else(|| {
+            warn!(
+                "Invalid MAX_RESOLUTION value '{raw}', falling back to 1080p \
+                 (expected 720/1080/2160, optionally 'p'-suffixed, or 4k/uhd)"
+            );
+            MaxResolution::P1080
+        })
     }
 }
 
@@ -446,14 +458,14 @@ impl SubReq {
     }
 }
 
-/// Quality preferences used by scoring (`release.rs`) and verification (`probe.rs`).
+/// The preferences releases and copies are compared by (`points.rs`, `release.rs`) and files are
+/// checked by (`probe.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityPrefs {
-    pub max_resolution: MaxResolution,
     pub audio: AudioReq,
     pub subtitle: SubReq,
-    pub prefer_hevc: bool,
-    pub prefer_hdr: bool,
+    /// What an admin set for each kind and the step.
+    pub points: Points,
 }
 
 /// The audio languages `AUDIO_LANGUAGE=original` accepts for a title: its TMDB original language
@@ -484,10 +496,10 @@ impl QualityPrefs {
     /// Return a copy whose `audio` requirement is resolved against a title's TMDB original + spoken
     /// languages ([`original_audio_languages`]), turning the default `AudioReq::Original` into a
     /// concrete `AudioReq::Lang(..)` (one language) or `AudioReq::AnyOf(..)` (several, original
-    /// first). `release::score` only penalises a wrong-language release for a concrete requirement (it
-    /// has no per-title context of its own), so ranking with the raw prefs would leave `Original`
-    /// un-penalised and let a wrong-language release rank #1, get optimistically added, download, and
-    /// only then be rejected at probe time — burning an acquire cycle. Resolving here makes
+    /// first). `release::rank_key` only puts a wrong-language release last for a concrete requirement
+    /// (it has no per-title context of its own), so ranking with the raw prefs would let one rank #1,
+    /// get optimistically added, download, and only then be rejected at probe time, which burns an
+    /// acquire cycle. Resolving here makes
     /// acquisition ranking down-rank it up front, exactly as `probe::verify` rejects it (which
     /// resolves `Original` the same way). Accepting the spoken languages too means a title whose TMDB
     /// original language isn't its main audio (e.g. a `fi`-original film whose dialogue is mostly
@@ -551,9 +563,9 @@ pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
     out
 }
 
-/// Settings the service no longer reads (the Trakt integration and finish-removal). Each is ignored;
-/// start-up warns when one is still set.
-pub const RETIRED_SETTINGS: [&str; 7] = [
+/// Settings the service no longer reads (the Trakt integration, finish-removal and the switch for
+/// copies above the highest resolution). Each is ignored; start-up warns when one is still set.
+pub const RETIRED_SETTINGS: [&str; 8] = [
     "TRAKT_CLIENT_ID",
     "TRAKT_CLIENT_SECRET",
     "TRAKT_SYNC_INTERVAL_SECS",
@@ -561,6 +573,7 @@ pub const RETIRED_SETTINGS: [&str; 7] = [
     "TRAKT_CATCHUP_LOOKBACK",
     "TRAKT_ENROL_ALLOWED_HOSTS",
     "REMOVE_FINISHED_SHOWS",
+    "ALLOW_RESOLUTION_DOWNGRADE",
 ];
 
 /// The retired settings that are set to something other than blank, in the order of
@@ -708,11 +721,11 @@ pub(crate) fn bool_word(value: &str) -> Option<bool> {
 }
 
 impl AcquisitionConfig {
-    /// The single boolean-env parser for the whole crate (the settings seed's two removal switches
-    /// and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`
-    /// (case-insensitive); anything else returns `default`. An unrecognised non-blank value of the
-    /// env var `name` is `warn!`ed like every other knob's (a typo such as `ture` must be visible,
-    /// not silently read as the default); absent or blank stays silent.
+    /// The single boolean-env parser for the whole crate (the settings seed's switch for removing
+    /// duplicates and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and
+    /// `false`/`0`/`no`/`off` (case-insensitive); anything else returns `default`. An unrecognised
+    /// non-blank value of the env var `name` is `warn!`ed like every other knob's (a typo such as
+    /// `ture` must be visible, not silently read as the default); absent or blank stays silent.
     pub(crate) fn parse_bool(s: Option<String>, name: &str, default: bool) -> bool {
         let Some(raw) = s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             return default;
@@ -725,7 +738,9 @@ impl AcquisitionConfig {
 
     /// Pure construction from raw values, each in the form its environment variable takes. The
     /// settings record's seed and `Settings::to_config` both build through it. The addon and
-    /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here.
+    /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here. The
+    /// points are those the highest resolution and the two switches stand for ([`Points::seeded`]);
+    /// `to_config` puts the record's in their place.
     pub fn from_parts(
         max_resolution: Option<String>,
         audio_language: Option<String>,
@@ -735,28 +750,14 @@ impl AcquisitionConfig {
         stall_timeout_secs: Option<String>,
         max_acquire_attempts: Option<String>,
     ) -> Self {
+        let prefer_hevc = Self::parse_bool(prefer_hevc, "PREFER_HEVC", true);
+        let prefer_hdr = Self::parse_bool(prefer_hdr, "PREFER_HDR", false);
+        let max_resolution = MaxResolution::parse(max_resolution);
         AcquisitionConfig {
             prefs: QualityPrefs {
-                // A non-empty but unrecognised MAX_RESOLUTION warns (consistent with the other
-                // numeric knobs) so a typo like `4` or `2160i` isn't silently treated as 1080p;
-                // unset/empty defaults quietly to 1080p.
-                max_resolution: match max_resolution {
-                    Some(s) if !s.trim().is_empty() => {
-                        MaxResolution::try_parse(&s).unwrap_or_else(|| {
-                            warn!(
-                                "Invalid MAX_RESOLUTION value '{}', falling back to 1080p \
-                                 (expected 720/1080/2160, optionally 'p'-suffixed, or 4k/uhd)",
-                                s
-                            );
-                            MaxResolution::P1080
-                        })
-                    }
-                    _ => MaxResolution::P1080,
-                },
                 audio: AudioReq::parse(audio_language),
                 subtitle: SubReq::parse(subtitle_language),
-                prefer_hevc: Self::parse_bool(prefer_hevc, "PREFER_HEVC", true),
-                prefer_hdr: Self::parse_bool(prefer_hdr, "PREFER_HDR", false),
+                points: Points::seeded(prefer_hevc, prefer_hdr, max_resolution),
             },
             // Clamp to a sane floor: a STALL_TIMEOUT_SECS under an hour would replace a copy,
             // settled or added at the debrid service, after a short pause in its arrival, and
@@ -906,11 +907,6 @@ pub struct Config {
     /// (`DEDUP_REMOVE_DUPLICATES`); [`Config::from_parts`] builds it `false`, so a test turns
     /// removal on itself.
     pub dedup_remove_duplicates: bool,
-    /// When `true`, the upgrade engine may perform a CORRECTIVE DOWNGRADE — replacing an owned copy
-    /// that is now above `MAX_RESOLUTION` with a ceiling-conforming cached release (deleting the
-    /// higher-res copy). Default `false` only *logs* the planned downgrades (a preview). Pure quality
-    /// upgrades are unaffected by this flag. Mirrors `DEDUP_REMOVE_DUPLICATES`.
-    pub allow_resolution_downgrade: bool,
     /// Size (bytes) of the FIRST read-ahead fetch when a media file is opened — front-loads the
     /// container header + early index so a player's open/ffprobe burst needs fewer cold CDN
     /// round-trips before playback. Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
@@ -1219,10 +1215,6 @@ impl std::fmt::Debug for Config {
             .field("watchlist", &self.watchlist)
             .field("upgrade", &self.upgrade)
             .field("dedup_remove_duplicates", &self.dedup_remove_duplicates)
-            .field(
-                "allow_resolution_downgrade",
-                &self.allow_resolution_downgrade,
-            )
             .field("cdn_first_read_bytes", &self.cdn_first_read_bytes)
             .field("episode_file_names", &self.episode_file_names)
             .field("jellyfin", &self.jellyfin)
@@ -1233,8 +1225,8 @@ impl std::fmt::Debug for Config {
 impl Config {
     /// Pure construction from raw optional values, for the tests that build a `Config`: the
     /// provider and TMDB key must be set, `db_path` and `port` are read as [`EnvOnly`] reads them,
-    /// and every other setting is at its parser's default. Both removal switches are off and there
-    /// is no Jellyfin.
+    /// and every other setting is at its parser's default. The removal of duplicates is off and
+    /// there is no Jellyfin.
     pub fn from_parts(
         rd_token: Option<String>,
         torbox_token: Option<String>,
@@ -1264,7 +1256,6 @@ impl Config {
             watchlist: WatchlistConfig::from_parts(None, None, None, None, None, None),
             upgrade: UpgradeConfig::default(),
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(None),
             episode_file_names: crate::vfs::EpisodeNames::default(),
             jellyfin: None,
@@ -1596,11 +1587,13 @@ mod tests {
     #[test]
     fn acquisition_defaults() {
         let a = AcquisitionConfig::from_parts(None, None, None, None, None, None, None);
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P1080);
         assert_eq!(a.prefs.audio, AudioReq::Original);
         assert_eq!(a.prefs.subtitle, SubReq::None);
-        assert!(a.prefs.prefer_hevc);
-        assert!(!a.prefs.prefer_hdr);
+        assert_eq!(
+            a.prefs.points,
+            Points::seeded(true, false, MaxResolution::P1080)
+        );
+        assert_eq!(a.prefs.points, Points::default());
         assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.max_acquire_attempts, 5);
         assert_eq!(a.scraper_addon_url, None);
@@ -1618,11 +1611,12 @@ mod tests {
             Some("7200".into()),
             Some("3".into()),
         );
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P2160);
         assert_eq!(a.prefs.audio, AudioReq::Lang("eng".into()));
         assert_eq!(a.prefs.subtitle, SubReq::Lang("eng".into()));
-        assert!(!a.prefs.prefer_hevc);
-        assert!(a.prefs.prefer_hdr);
+        assert_eq!(
+            a.prefs.points,
+            Points::seeded(false, true, MaxResolution::P2160)
+        );
         assert_eq!(a.stall_timeout_secs, 7200);
         assert_eq!(a.max_acquire_attempts, 3);
     }
@@ -1707,20 +1701,23 @@ mod tests {
 
     #[test]
     fn max_resolution_parse_and_invalid_falls_back() {
-        assert_eq!(MaxResolution::parse("720"), MaxResolution::P720);
-        assert_eq!(MaxResolution::parse("1080"), MaxResolution::P1080);
-        assert_eq!(MaxResolution::parse("2160"), MaxResolution::P2160);
-        assert_eq!(MaxResolution::parse("4k"), MaxResolution::P2160);
-        assert_eq!(MaxResolution::parse("garbage"), MaxResolution::P1080);
-        // try_parse distinguishes "unrecognised" (None) from a real ceiling, which the env-read
-        // site uses to warn rather than silently default.
+        let parse = |s: &str| MaxResolution::parse(Some(s.into()));
+        assert_eq!(parse("720"), MaxResolution::P720);
+        assert_eq!(parse("1080"), MaxResolution::P1080);
+        assert_eq!(parse("2160"), MaxResolution::P2160);
+        assert_eq!(parse("4k"), MaxResolution::P2160);
+        assert_eq!(parse("garbage"), MaxResolution::P1080);
+        assert_eq!(parse("  "), MaxResolution::P1080);
+        assert_eq!(MaxResolution::parse(None), MaxResolution::P1080);
+        // try_parse distinguishes "unrecognised" (None) from a real resolution, which `parse` uses
+        // to warn rather than silently default.
         assert_eq!(MaxResolution::try_parse("garbage"), None);
         assert_eq!(MaxResolution::try_parse("2160i"), None);
         assert_eq!(MaxResolution::try_parse("720"), Some(MaxResolution::P720));
         // An unrecognised env value still yields the 1080p default (the warn is a side effect).
         let a =
             AcquisitionConfig::from_parts(Some("2160i".into()), None, None, None, None, None, None);
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P1080);
+        assert_eq!(a.prefs.points.limit(), MaxResolution::P1080);
     }
 
     #[test]
@@ -1756,11 +1753,9 @@ mod tests {
     #[test]
     fn quality_prefs_resolve_audio_maps_original_to_title_language() {
         let base = QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
+            points: Points::default(),
         };
         // A known original language turns the default `Original` into a concrete `Lang(...)` (lowercased),
         // so acquisition ranking down-ranks a wrong-language release exactly as the probe rejects it.
@@ -1792,19 +1787,15 @@ mod tests {
         );
         // Non-audio fields are preserved.
         let r = base.with_resolved_audio(Some("de"), &[]);
-        assert_eq!(r.max_resolution, base.max_resolution);
-        assert!(r.prefer_hevc);
-        assert!(!r.prefer_hdr);
+        assert_eq!(r.points, base.points);
     }
 
     #[test]
     fn with_resolved_audio_unions_original_and_spoken() {
         let base = QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
+            points: Points::default(),
         };
         let spoken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // A `fi`-original film, spoken [en, fi, es] → any of them, original first, de-duplicated.
@@ -2097,7 +2088,7 @@ mod tests {
 
     #[test]
     fn parse_bool_accepts_all_synonyms_and_falls_back() {
-        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES and ALLOW_RESOLUTION_DOWNGRADE,
+        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES, PREFER_HEVC and PREFER_HDR,
         // documented to accept true/1/yes/on (and false/0/no/off), case-insensitively.
         for t in ["true", "1", "yes", "on", "ON", "Yes"] {
             assert!(
@@ -2134,17 +2125,17 @@ mod tests {
 
     #[test]
     fn parse_bool_warns_on_an_unrecognised_value_but_not_on_blank_or_absent() {
-        // A typo like `ALLOW_RESOLUTION_DOWNGRADE=ture` must be visible (as every numeric knob's is),
-        // not silently read as the default while the operator believes the flag is on.
+        // A typo like `PREFER_HDR=ture` must be visible (as every numeric knob's is), not silently
+        // read as the default while the operator believes the flag is on.
         let logs = captured_warnings(|| {
             assert!(!AcquisitionConfig::parse_bool(
                 Some("ture".into()),
-                "ALLOW_RESOLUTION_DOWNGRADE",
+                "PREFER_HDR",
                 false
             ));
         });
         assert!(
-            logs.contains("Invalid ALLOW_RESOLUTION_DOWNGRADE value 'ture', falling back to false"),
+            logs.contains("Invalid PREFER_HDR value 'ture', falling back to false"),
             "an unrecognised value must warn, naming the variable: {logs:?}"
         );
         // Absent or blank (compose passes `${VAR:-}` empties) stays silent, as does a valid value.
@@ -2172,14 +2163,17 @@ mod tests {
     #[test]
     fn retired_settings_are_reported_in_declared_order() {
         let env = |name: &str| match name {
+            "ALLOW_RESOLUTION_DOWNGRADE" => Some("true".to_string()),
             "REMOVE_FINISHED_SHOWS" => Some("true".to_string()),
             "TRAKT_CATCHUP_LOOKBACK" => Some("6mo".to_string()),
             _ => None,
         };
-        assert_eq!(
-            retired_settings_in_use(env),
-            vec!["TRAKT_CATCHUP_LOOKBACK", "REMOVE_FINISHED_SHOWS"]
-        );
+        let in_use = [
+            "TRAKT_CATCHUP_LOOKBACK",
+            "REMOVE_FINISHED_SHOWS",
+            "ALLOW_RESOLUTION_DOWNGRADE",
+        ];
+        assert_eq!(retired_settings_in_use(env), in_use);
     }
 
     /// The start-up warning names the retired settings still set, and when `REMOVE_FINISHED_SHOWS`

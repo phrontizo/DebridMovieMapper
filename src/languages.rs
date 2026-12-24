@@ -8,11 +8,12 @@ use crate::acquire::{audio_unchecked, lang_req};
 use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::error::AppError;
+use crate::points::Picture;
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
-    Verify,
+    Verify, Video,
 };
-use crate::release::{Container, QualitySummary};
+use crate::release::{Container, NamedKinds, QualitySummary, ReleaseInfo};
 use crate::scraper::MediaKind;
 use crate::store::{episode_slot, movie_slot, AcquireRequest, OwnedStatus, SelectionEntry};
 use crate::torrents::{FileRecord, Files, Origin, Placement, TitleRef, TorrentRecord};
@@ -24,7 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// or a file moved to another title needs no new read (rule 14).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Reading {
-    /// When the file was read.
+    /// When the tracks were read. A later read that finds the same ones and adds the video leaves
+    /// it (`Store::put_reading`).
     pub at: u64,
     /// The file's size, which with its name finds the file again in another debrid service's list.
     pub bytes: u64,
@@ -34,6 +36,10 @@ pub struct Reading {
     /// (rule 30).
     #[serde(default)]
     pub searched_at: Option<u64>,
+    /// `None` when the file was read before DMM read the picture: the job reads it once more
+    /// ([`files_to_see`]), and its tracks stay valid meanwhile (rule 16 of the points design).
+    #[serde(default)]
+    pub video: Option<Video>,
 }
 
 /// Every stored reading: by lowercased hash, then path. `None` is a row that does not decode: its
@@ -99,24 +105,18 @@ pub enum Why {
     LanguageUnknown,
 }
 
-/// The files of `record` that the reading job reads, whether it has read them yet or not (rule 1):
+/// The files of `record` that the reading job reads for their languages, whether it has read them
+/// yet or not (rule 1; [`files_to_see`] gives those it reads for their picture):
 /// each file placed as a film or on an episode whose container the probe can parse, in a `Verified`
 /// record that counts. A torrent DMM fetched that holds a single copy has none, since the check of
 /// its fetch read that copy, unless `stored`, the readings of the torrent, hold a row that does not
 /// decode and none of that copy (rule 11). Once the scan has placed a file, it is never
-/// [`Standing::Due`] unless the job reads it.
+/// [`Standing::Due`] unless the job reads it for its languages.
 pub fn files_to_read<'a>(
     record: &'a TorrentRecord,
     stored: Option<&HashMap<String, Option<Reading>>>,
 ) -> Vec<&'a FileRecord> {
-    if !record.counts() || record.status != OwnedStatus::Verified {
-        return Vec::new();
-    }
-    let mut copies: Vec<&FileRecord> = record
-        .read_files()
-        .iter()
-        .filter(|f| f.placement.title().is_some())
-        .collect();
+    let mut copies = settled_copies(record);
     if record.origin == Origin::Fetched && copies.len() < 2 {
         // A damaged row keeps the path of another debrid service's list, so it may be this file's
         // whatever path it names (`Store::name_languages_as_listed`).
@@ -126,6 +126,30 @@ pub fn files_to_read<'a>(
     }
     copies.retain(|f| Container::from_name(&f.path).is_verifiable());
     copies
+}
+
+/// The files of `record` that the reading job still has to read for their picture (rule 16 of the
+/// points design): each file placed as a film or on an episode whose container the probe can parse,
+/// in a `Verified` record that counts, that `stored`, the readings of the torrent, hold no reading
+/// of or one with no video. The one copy of a torrent DMM fetched is among them. A file that is
+/// due for its languages ([`files_to_read`]) is too, and one read answers both.
+pub fn files_to_see<'a>(
+    record: &'a TorrentRecord,
+    stored: Option<&HashMap<String, Option<Reading>>>,
+) -> Vec<&'a FileRecord> {
+    let video_of = |f: &FileRecord| stored?.get(&f.path)?.as_ref()?.video;
+    let mut copies = settled_copies(record);
+    copies.retain(|f| Container::from_name(&f.path).is_verifiable() && video_of(f).is_none());
+    copies
+}
+
+/// The files placed as a film or on an episode in `record`, when it is `Verified` and counts.
+fn settled_copies(record: &TorrentRecord) -> Vec<&FileRecord> {
+    if !record.counts() || record.status != OwnedStatus::Verified {
+        return Vec::new();
+    }
+    let files = record.read_files().iter();
+    files.filter(|f| f.placement.title().is_some()).collect()
 }
 
 /// What a file with these tracks counts as for `req`, the current settings with the languages of the
@@ -223,6 +247,19 @@ struct JudgedTorrent {
     keeps: bool,
     /// Somebody added the torrent to the debrid account by hand ([`Origin::AddedDirectly`]).
     added_directly: bool,
+    /// The slots of the episodes it holds in several files, each with the file its slot names once
+    /// [`Judged::with_slots`] has said it.
+    doubled: HashMap<String, Option<SlotFile>>,
+}
+
+/// The file of a torrent that an episode's slot names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotFile {
+    pub(crate) path: String,
+    /// The slot moves to no better file of the torrent: that is turned away for the episode, or a
+    /// pick of it is still open. A live pick's mark does not hold the slot to one file, since a pick
+    /// names the release (ruling 123 of the points plan).
+    pub(crate) stays: bool,
 }
 
 /// One file, as [`Judged`] holds it.
@@ -230,7 +267,7 @@ struct JudgedTorrent {
 struct JudgedFile {
     /// What it counts as when nobody keeps it.
     standing: Standing,
-    /// `standing` comes from its tracks.
+    /// `standing` comes from its tracks, and not from the check of its fetch or its container.
     read: bool,
     /// When it was read ([`Reading::at`]).
     read_at: Option<u64>,
@@ -240,14 +277,199 @@ struct JudgedFile {
     kept_but_for: Option<Vec<String>>,
     /// Its wrong sound does not make its copy redundant yet ([`Judged::settled_at`]).
     newly_wrong: bool,
+    /// Its names give only other languages than the title's, and its tracks do not state a wanted
+    /// one. Asked only of a file of an episode the torrent holds in several.
+    dub: bool,
+    /// What its own name and its folders' say of its codec and picture.
+    named: NamedKinds,
+    /// What was read of its picture, all of it `None` when it was not read for that.
+    video: Video,
+    /// It still has to be read for its picture ([`is_due_for_its_picture`]): by the reading job
+    /// ([`files_to_see`]), or by the check of a copy that has not settled.
+    kinds_due: bool,
+    /// A person placed it on its episodes by a correction ([`Judged::with_corrections`]).
+    placed_by_a_person: bool,
+}
+
+/// Put the kinds of a file on `quality`, the file's own or its release's: for the codec and the
+/// picture what was read from it, `video`, then what its path says, `named`, and the release's last
+/// (rules 14 and 15 of the points design).
+fn put_kinds(quality: &mut QualitySummary, named: NamedKinds, video: Video) {
+    let named = named.or(NamedKinds::of_quality(quality));
+    quality.codec = video.codec.or(named.codec);
+    quality.picture = match video.picture {
+        // The probe does not reach the part of a file that tells the two apart.
+        Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
+        read => read.or(named.picture),
+    };
+    if quality.resolution == 0 {
+        quality.image_resolution = video.resolution();
+    }
+}
+
+/// Whether the file at `path`, of which `video` was read, still has to be read for its picture: a
+/// container DMM cannot read never is, and nor is a file found unreadable, whose video says
+/// nothing (rule 19 of the points design).
+fn is_due_for_its_picture(path: &str, video: Option<Video>) -> bool {
+    video.is_none() && Container::from_name(path).is_verifiable()
+}
+
+/// What the file at `path` of a release of quality `release` counts as in the library, given its
+/// stored `reading`: its kinds as [`Judged::as_judged`] puts them on a record, at the quality it is
+/// served at ([`crate::selection::served_quality`]).
+pub(crate) fn file_quality(
+    release: &QualitySummary,
+    path: &str,
+    reading: Option<&Reading>,
+) -> QualitySummary {
+    let video = reading.and_then(|r| r.video);
+    let mut quality = release.clone();
+    put_kinds(
+        &mut quality,
+        NamedKinds::of_path(path),
+        video.unwrap_or_default(),
+    );
+    quality.kinds_due = is_due_for_its_picture(path, video);
+    crate::selection::served_quality(Some(&quality), path).unwrap_or(quality)
+}
+
+/// Give `info`, a release a search found, the kinds of its file as the library would count them,
+/// when DMM has read the release before (rule 17 of the points design). Of the file the search
+/// result names that is all four, and a result whose file was not read keeps the kinds of its names:
+/// what another file of the release is says nothing of this one. A result that names no file takes
+/// the codec and the picture of the files that were read when those are all alike, while its
+/// resolution and its source stay its own (rule 15, ruling 31 of the points plan). Answers where the
+/// kinds come from now.
+pub(crate) fn as_read(info: &mut ReleaseInfo, readings: &Readings) -> KindsFrom {
+    let Some(files) = readings.get(&info.info_hash.to_ascii_lowercase()) else {
+        return KindsFrom::TheName;
+    };
+    let release = QualitySummary::of(info);
+    let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
+    let named = info.file_name.as_deref().map(base);
+    let mut read = files.iter().filter_map(|(path, reading)| {
+        let reading = reading.as_ref()?;
+        let video = reading.video?;
+        if named.as_ref().is_some_and(|named| base(path) != *named) {
+            return None;
+        }
+        let mut quality = file_quality(&release, path, Some(reading));
+        if named.is_none() {
+            quality.resolution = release.resolution;
+            quality.source_tier = release.source_tier;
+            quality.image_resolution = None;
+        }
+        Some((video, quality))
+    });
+    let Some((mut video, quality)) = read.next() else {
+        return KindsFrom::TheName;
+    };
+    let kinds = quality.kinds();
+    for (other, of_it) in read {
+        if of_it.kinds() != kinds {
+            return KindsFrom::TheName;
+        }
+        // Of several files alike, what one leaves out is known of that one by its name only.
+        video.codec = video.codec.and(other.codec);
+        video.picture = video.picture.and(other.picture);
+    }
+    let from = KindsFrom::of(&quality, video);
+    info.read = Some(quality);
+    from
+}
+
+/// Where the codec and the picture that a file or a release counts as come from: what a page says
+/// of them (rule 33 of the points design). A kind neither the file nor a name states is neither's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KindsFrom {
+    /// Both from the file itself.
+    TheFile,
+    /// From the file, but its codec from its names.
+    ButTheCodec,
+    /// From the file, but its picture from its names.
+    ButThePicture,
+    /// The size of its image from the file, its codec and its picture from its names.
+    ButBoth,
+    /// From the file, but the plus of HDR10+ from its names, since the probe reads only HDR10.
+    ButThePlus,
+    /// Its picture from the file as HDR10, and its codec and the plus from its names.
+    ButTheCodecAndThePlus,
+    /// All from its names: the file was not read for them, or states nothing.
+    TheName,
+}
+
+impl KindsFrom {
+    /// Where the kinds of `quality` come from, the quality of a file of which `video` was read. The
+    /// size of the image counts as read where no name gives a resolution.
+    fn of(quality: &QualitySummary, video: Video) -> KindsFrom {
+        let from_the_image = quality.resolution == 0 && quality.image_resolution.is_some();
+        if !from_the_image && video.codec.is_none() && video.picture.is_none() {
+            return KindsFrom::TheName;
+        }
+        let codec_by_name = quality.codec.is_some() && video.codec.is_none();
+        let picture_by_name = quality.picture.is_some() && video.picture.is_none();
+        let plus_by_name =
+            quality.picture == Some(Picture::Hdr10Plus) && video.picture == Some(Picture::Hdr10);
+        match (codec_by_name, picture_by_name) {
+            (false, false) if plus_by_name => KindsFrom::ButThePlus,
+            (true, false) if plus_by_name => KindsFrom::ButTheCodecAndThePlus,
+            (false, false) => KindsFrom::TheFile,
+            (true, false) => KindsFrom::ButTheCodec,
+            (false, true) => KindsFrom::ButThePicture,
+            (true, true) => KindsFrom::ButBoth,
+        }
+    }
 }
 
 impl JudgedFile {
+    /// Put the file's kinds on `quality`, its own ([`put_kinds`]), and whether it is due a read for
+    /// its picture.
+    fn set_kinds(&self, quality: &mut QualitySummary) {
+        put_kinds(quality, self.named, self.video);
+        quality.kinds_due = self.kinds_due;
+    }
+
+    /// Whether its tracks state a wanted language ([`Judged::states_the_language`]).
+    fn states_the_language(&self) -> bool {
+        self.read && self.standing == Standing::Passed { stated: true }
+    }
+
     /// Whether a decision to keep it holds `slot`.
     fn kept_for(&self, slot: &str) -> bool {
         self.kept_but_for
             .as_ref()
             .is_some_and(|ended| !ended.iter().any(|s| s == slot))
+    }
+}
+
+impl JudgedTorrent {
+    /// Put on `file`, one of the torrent's, what [`Judged::as_judged`] says of its quality.
+    fn put_on(&self, file: &mut FileRecord) {
+        let readable = Container::from_name(&file.path).is_verifiable();
+        let Some(judged) = self.files.get(&file.path) else {
+            if let Some(quality) = &mut file.quality {
+                quality.kinds_due = readable && file.placement.title().is_some();
+            }
+            return;
+        };
+        if file.quality.is_none() && !judged.kinds_due {
+            file.quality = Some(QualitySummary {
+                unverified: !readable,
+                ..QualitySummary::unknown()
+            });
+        }
+        let Some(quality) = &mut file.quality else {
+            return;
+        };
+        judged.set_kinds(quality);
+        if slots_of(&file.placement).iter().any(|s| judged.kept_for(s)) {
+            return;
+        }
+        match judged.standing {
+            Standing::Passed { .. } => quality.unverified = false,
+            Standing::Unchecked(_) => quality.unverified = true,
+            _ => {}
+        }
     }
 }
 
@@ -279,6 +501,7 @@ impl Stored<'_> {
         judge: impl Fn(&[Track]) -> Standing,
     ) -> JudgedFile {
         let reading = self.reading(path);
+        let video = reading.and_then(|r| r.video);
         JudgedFile {
             standing: reading.map_or(unread, |r| judge(&r.tracks)),
             read: reading.is_some(),
@@ -286,6 +509,11 @@ impl Stored<'_> {
             searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
             newly_wrong: false,
+            dub: false,
+            named: NamedKinds::of_path(path),
+            video: video.unwrap_or_default(),
+            kinds_due: is_due_for_its_picture(path, video),
+            placed_by_a_person: false,
         }
     }
 
@@ -332,6 +560,22 @@ fn requests_by_title(records: &[(String, TorrentRecord)]) -> HashMap<TitleId, Ac
     out
 }
 
+/// The episodes `rec` places several of its files on, each as its show and its season and number,
+/// with the paths of those files.
+fn held_in_several(rec: &TorrentRecord) -> HashMap<(u64, (u32, u32)), Vec<&str>> {
+    let mut held: HashMap<(u64, (u32, u32)), Vec<&str>> = HashMap::new();
+    for file in rec.read_files() {
+        if let Placement::Episodes { tmdb_id, episodes } = &file.placement {
+            for &episode in episodes {
+                let paths = held.entry((*tmdb_id, episode)).or_default();
+                paths.push(&file.path);
+            }
+        }
+    }
+    held.retain(|_, paths| paths.len() > 1);
+    held
+}
+
 /// The slots of the film or the episodes a file is placed on.
 pub(crate) fn slots_of(placement: &Placement) -> Vec<String> {
     match placement {
@@ -374,7 +618,7 @@ impl Judged {
                     readings: readings.get(&hash),
                     keeps: keeps.get(&hash),
                 };
-                let (files, unplaced) = match &rec.files {
+                let (mut files, unplaced) = match &rec.files {
                     Files::Read(files) => (placed_files(rec, files, &stored, judge), None),
                     Files::Unread { episodes, quality } => {
                         let single = episodes.len() < 2 && rec.titles.len() == 1;
@@ -386,17 +630,119 @@ impl Judged {
                         (unplaced_files(rec, &stored, unread, judge), Some(unread))
                     }
                 };
+                let mut doubled = HashMap::new();
+                for ((show, (season, episode)), paths) in held_in_several(rec) {
+                    doubled.insert(episode_slot(show, season, episode), None);
+                    let Some(request) = requests.get(&(false, show)) else {
+                        continue;
+                    };
+                    let audio = crate::selection::title_audio_prefs(prefs, request, None);
+                    for path in paths {
+                        if let Some(file) = files.get_mut(path) {
+                            file.dub = !file.states_the_language()
+                                && crate::selection::copy_tags_wrong_audio(
+                                    &Default::default(),
+                                    path,
+                                    &audio,
+                                );
+                        }
+                    }
+                }
                 let keeps = stored.keep_one_of(rec);
                 let judged = JudgedTorrent {
                     files,
                     unplaced,
                     keeps,
                     added_directly: rec.origin == Origin::AddedDirectly,
+                    doubled,
                 };
                 (hash, judged)
             })
             .collect();
         Judged { torrents }
+    }
+
+    /// These standings with the file each slot of `selection` names, for the episodes a torrent
+    /// holds in several files ([`crate::selection::episode_file`]). `stays` says of a slot and the
+    /// torrent it names whether it may move to another file of that ([`SlotFile::stays`]). Called
+    /// again, it says it anew.
+    pub(crate) fn with_slots(
+        mut self,
+        selection: &[(String, SelectionEntry)],
+        stays: impl Fn(&str, &str) -> bool,
+    ) -> Judged {
+        for torrent in self.torrents.values_mut() {
+            torrent.doubled.values_mut().for_each(|named| *named = None);
+        }
+        for (slot, entry) in selection {
+            let torrent = self.torrents.get_mut(&entry.hash.to_ascii_lowercase());
+            if let Some(named) = torrent.and_then(|torrent| torrent.doubled.get_mut(slot)) {
+                *named = Some(SlotFile {
+                    path: entry.file_path.clone(),
+                    stays: stays(slot, &entry.hash),
+                });
+            }
+        }
+        self
+    }
+
+    /// These standings with the files of `records`, those they were judged from, that a person
+    /// placed on an episode by one of `corrections`. No size makes a clip of such a file
+    /// ([`crate::selection::is_a_clip`]).
+    pub(crate) fn with_corrections(
+        mut self,
+        records: &[(String, TorrentRecord)],
+        corrections: &crate::corrections::AllCorrections,
+    ) -> Judged {
+        for (hash, rec) in records {
+            let of_it = corrections.of(hash);
+            let torrent = self.torrents.get_mut(&hash.to_ascii_lowercase());
+            let Some(torrent) = torrent.filter(|_| !of_it.is_empty()) else {
+                continue;
+            };
+            let files = rec.read_files().iter();
+            let as_listed = crate::rd_client::TorrentInfo {
+                files: files
+                    .map(|file| crate::rd_client::TorrentFile {
+                        id: 0,
+                        path: file.path.clone(),
+                        bytes: file.bytes,
+                        selected: 1,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            for (path, correction) in crate::corrections::by_listed_path(of_it, &as_listed) {
+                if let Some(file) = torrent.files.get_mut(&path) {
+                    file.placed_by_a_person = matches!(correction.to, Placement::Episodes { .. });
+                }
+            }
+        }
+        self
+    }
+
+    /// Whether a person placed the file `path` of the torrent `hash` on its episodes.
+    pub(crate) fn is_placed_by_a_person(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.placed_by_a_person)
+    }
+
+    /// The file of the torrent `hash` that `slot` names, when it is one of an episode the torrent
+    /// holds in several files and [`Self::with_slots`] was told of it.
+    pub(crate) fn named_by_its_slot(&self, hash: &str, slot: &str) -> Option<&SlotFile> {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase())?;
+        torrent.doubled.get(slot)?.as_ref()
+    }
+
+    /// Whether the names of the file `path` of the torrent `hash` give only other languages than the
+    /// title's, for a file of an episode the torrent holds in several.
+    pub(crate) fn is_a_dub_by_its_path(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.dub)
     }
 
     /// What the file `path` of the torrent `hash` counts as for `slot`. A kept file whose keep has
@@ -449,13 +795,21 @@ impl Judged {
         torrent.files.get(path)?.searched_at
     }
 
+    /// Whether the file has a reading to judge it by. An AVI never has one.
+    pub(crate) fn was_read(&self, hash: &str, path: &str) -> bool {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(|file| file.read)
+    }
+
     /// Whether the tracks of the file state a wanted language, so it is no dub whatever its name
     /// says.
     pub(crate) fn states_the_language(&self, hash: &str, path: &str) -> bool {
         self.torrents
             .get(&hash.to_ascii_lowercase())
             .and_then(|torrent| torrent.files.get(path))
-            .is_some_and(|file| file.read && file.standing == Standing::Passed { stated: true })
+            .is_some_and(JudgedFile::states_the_language)
     }
 
     /// Whether the reading job is still going through the torrent `hash` at `now`: one of its files
@@ -464,13 +818,27 @@ impl Judged {
     /// throughout is replaced by one pack and not file by file (planning decision 3 of the
     /// unread-files plan).
     pub(crate) fn still_being_read(&self, hash: &str, now: u64) -> bool {
+        self.half_read(hash, now, |file| file.standing == Standing::Due)
+    }
+
+    /// The same for a file of a ruled-out kind, which waits for the files due a read for their
+    /// picture alone as well (ruling 54 of the points plan).
+    pub(crate) fn still_being_read_for_its_kinds(&self, hash: &str, now: u64) -> bool {
+        self.half_read(hash, now, |file| {
+            file.standing == Standing::Due || file.kinds_due
+        })
+    }
+
+    /// Whether one of the files of the torrent `hash` that nobody keeps is `due` and its newest
+    /// reading is under [`HALF_READ_WAIT_SECS`] old at `now`.
+    fn half_read(&self, hash: &str, now: u64, due: impl Fn(&JudgedFile) -> bool) -> bool {
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
             return false;
         };
         let files = || torrent.files.values();
-        let due = files().any(|f| f.standing == Standing::Due && f.kept_but_for.is_none());
+        let one_is_due = files().any(|f| due(f) && f.kept_but_for.is_none());
         let newest = files().filter_map(|f| f.read_at).max();
-        due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
+        one_is_due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
     }
 
     /// Whether an admin keeps a file of the torrent, whose torrent is then never removed for
@@ -497,6 +865,53 @@ impl Judged {
         self
     }
 
+    /// These standings with the torrent `hash`, which is not in the library yet, and its files at
+    /// `paths`: each passed its check by a track that states a wanted language, and has the kinds
+    /// its record gives it. For asking what dedup would do to a release before it is staged.
+    pub(crate) fn with_a_passed_release(
+        mut self,
+        hash: &str,
+        paths: impl Iterator<Item = String>,
+    ) -> Judged {
+        let passed = JudgedFile {
+            standing: Standing::Passed { stated: true },
+            read: true,
+            read_at: None,
+            searched_at: None,
+            kept_but_for: None,
+            newly_wrong: false,
+            dub: false,
+            named: NamedKinds::default(),
+            video: Video::default(),
+            kinds_due: false,
+            placed_by_a_person: false,
+        };
+        let release = JudgedTorrent {
+            files: paths.map(|path| (path, passed.clone())).collect(),
+            unplaced: None,
+            keeps: false,
+            added_directly: false,
+            doubled: HashMap::new(),
+        };
+        self.torrents.insert(hash.to_ascii_lowercase(), release);
+        self
+    }
+
+    /// These standings as they are if every file that waits to be read turns out to be what its
+    /// names say, with languages that pass: what can still happen to the library once the reading
+    /// job is through it. For telling a person so, and for asking whether a release would last
+    /// before it is staged; nothing is moved or removed by it.
+    pub(crate) fn once_read(mut self) -> Judged {
+        let torrents = self.torrents.values_mut();
+        for file in torrents.flat_map(|torrent| torrent.files.values_mut()) {
+            file.kinds_due = false;
+            if file.standing == Standing::Due {
+                file.standing = Standing::Passed { stated: true };
+            }
+        }
+        self
+    }
+
     /// Whether the file `path` of the torrent `hash` has the wrong sound but does not make its copy
     /// redundant yet ([`Self::settled_at`]).
     pub(crate) fn newly_wrong(&self, hash: &str, path: &str) -> bool {
@@ -515,30 +930,72 @@ impl Judged {
     }
 
     /// `rec` with each file's `quality.unverified` as judged: false when it passed, true when it is
-    /// unchecked. A kept file keeps its own, and so does one with any other standing. Never written
-    /// back.
+    /// unchecked. A kept file keeps its own, and so does one with any other standing. Each file's
+    /// quality, a kept one's too, also takes its kinds ([`JudgedFile::set_kinds`]). While the
+    /// files are unread nothing says which of them the copy is, so its kinds are its release's and
+    /// count as due ([`Self::as_the_file`] tells them for one file). So do those of a file the
+    /// record places that these standings do not know, which was placed since they were read. A
+    /// file with no quality gets one of unknown kinds once it is not due any more, so that a
+    /// container DMM cannot read waits for nothing. Never written back.
     pub(crate) fn as_judged(&self, hash: &str, rec: &TorrentRecord) -> TorrentRecord {
         let mut rec = rec.clone();
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
             return rec;
         };
-        let Files::Read(files) = &mut rec.files else {
-            return rec;
-        };
-        for file in files {
-            let Some(judged) = torrent.files.get(&file.path) else {
-                continue;
-            };
-            let kept = slots_of(&file.placement).iter().any(|s| judged.kept_for(s));
-            if let (Some(quality), false) = (&mut file.quality, kept) {
-                match judged.standing {
-                    Standing::Passed { .. } => quality.unverified = false,
-                    Standing::Unchecked(_) => quality.unverified = true,
-                    _ => {}
+        let files = match &mut rec.files {
+            Files::Read(files) => files,
+            Files::Unread { quality, .. } => {
+                if let Some(quality) = quality {
+                    quality.kinds_due = true;
                 }
+                return rec;
             }
-        }
+        };
+        files.iter_mut().for_each(|file| torrent.put_on(file));
         rec
+    }
+
+    /// `file`, one of the torrent `hash`, as [`Self::as_judged`] gives it on its record.
+    pub(crate) fn file_as_judged(&self, hash: &str, mut file: FileRecord) -> FileRecord {
+        if let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) {
+            torrent.put_on(&mut file);
+        }
+        file
+    }
+
+    /// `quality`, that of a copy in the torrent `hash`, as the quality of the torrent's file at
+    /// `path`, for a torrent whose files the scan has not placed: with the kinds of that file, and
+    /// due unless the file was read for its picture or never will be. So the one file the check of
+    /// a fetch has read can take its slot before the scan has placed it.
+    pub(crate) fn as_the_file(
+        &self,
+        hash: &str,
+        path: &str,
+        quality: &QualitySummary,
+    ) -> QualitySummary {
+        let mut quality = quality.clone();
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase());
+        match torrent.and_then(|t| t.files.get(path)) {
+            Some(file) => file.set_kinds(&mut quality),
+            None => quality.kinds_due = Container::from_name(path).is_verifiable(),
+        }
+        quality
+    }
+
+    /// Where the kinds [`Self::as_judged`] puts on `quality`, that of the file `path` of the torrent
+    /// `hash`, come from.
+    pub(crate) fn kinds_from(&self, hash: &str, path: &str, quality: &QualitySummary) -> KindsFrom {
+        self.torrents
+            .get(&hash.to_ascii_lowercase())
+            .and_then(|torrent| torrent.files.get(path))
+            .map_or(KindsFrom::TheName, |file| {
+                KindsFrom::of(quality, file.video)
+            })
+    }
+
+    /// Whether the torrent `hash` was among the records these standings were judged from.
+    pub(crate) fn knows(&self, hash: &str) -> bool {
+        self.torrents.contains_key(&hash.to_ascii_lowercase())
     }
 
     /// `records`, each [as judged](Self::as_judged), for a planner that ranks their files.
@@ -595,10 +1052,10 @@ fn placed_files(
     stored: &Stored<'_>,
     judge: impl Fn(&[Track], TitleRef) -> Standing,
 ) -> HashMap<String, JudgedFile> {
-    let due: HashSet<&str> = files_to_read(rec, stored.readings)
-        .iter()
-        .map(|f| f.path.as_str())
-        .collect();
+    fn paths(files: Vec<&FileRecord>) -> HashSet<&str> {
+        files.into_iter().map(|f| f.path.as_str()).collect()
+    }
+    let due = paths(files_to_read(rec, stored.readings));
     let placed: Vec<(&FileRecord, TitleRef)> = files
         .iter()
         .filter_map(|f| Some((f, f.placement.title()?)))
@@ -607,14 +1064,26 @@ fn placed_files(
     placed
         .into_iter()
         .map(|(file, title)| {
+            let fetch_left_it = if single && Container::from_name(&file.path).is_verifiable() {
+                checked_at_its_fetch(rec, file.quality.as_ref())
+            } else {
+                None
+            };
             let unread = if due.contains(file.path.as_str()) {
                 Standing::Due
-            } else if single && Container::from_name(&file.path).is_verifiable() {
-                checked_at_its_fetch(rec, file.quality.as_ref()).unwrap_or(Standing::Unjudged)
             } else {
-                Standing::Unjudged
+                fetch_left_it.unwrap_or(Standing::Unjudged)
             };
-            let judged = stored.judged(&file.path, unread, |tracks| judge(tracks, title));
+            let mut judged = stored.judged(&file.path, unread, |tracks| judge(tracks, title));
+            // A later read that found no tracks says less than the check of the fetch, which did.
+            let no_tracks = |r: &Reading| r.tracks.is_empty();
+            if let (Some(standing), true) = (
+                fetch_left_it,
+                stored.reading(&file.path).is_some_and(no_tracks),
+            ) {
+                judged.standing = standing;
+                judged.read = false;
+            }
             (file.path.clone(), judged)
         })
         .collect()
@@ -656,6 +1125,12 @@ pub const SETTLE_SECS: u64 = 86_400;
 
 /// How long after a search that found no replacement the next one waits (rule 30).
 pub const SEARCH_AGAIN_SECS: u64 = 7 * 86_400;
+
+/// Whether what an upgrade noted at `at`, of a search or of a release that was of no use, still
+/// holds at `now`: for [`SEARCH_AGAIN_SECS`].
+pub(crate) fn within_the_week(at: u64, now: u64) -> bool {
+    now < at.saturating_add(SEARCH_AGAIN_SECS)
+}
 
 /// How long after a torrent's newest reading its files with the wrong sound wait for the reading
 /// job to read the rest of it ([`Judged::still_being_read`]).
@@ -943,13 +1418,15 @@ pub(crate) mod fixtures {
             .collect()
     }
 
-    /// A reading of [`mkv`]'s tracks, made at 1 and never searched for.
+    /// A reading of [`mkv`]'s tracks, made at 1 and never searched for, of a file that says nothing
+    /// of its picture.
     pub(crate) fn reading(sound: &[&str], subtitles: &[&str]) -> Reading {
         Reading {
             at: 1,
             bytes: 1,
             tracks: mkv(sound, subtitles),
             searched_at: None,
+            video: Some(Video::default()),
         }
     }
 
@@ -982,17 +1459,18 @@ pub(crate) mod fixtures {
     }
 
     /// Store English sound and subtitles as the reading of every file of the library that has none
-    /// and that the reading job reads, as a library stands once the job has been through it.
+    /// and that the reading job reads, for its languages or for its picture, as a library stands once
+    /// the job has been through it.
     pub(crate) async fn read_every_file(store: &crate::store::Store) {
         let read = store.all_readings().await;
         for (hash, rec) in store.all_torrents().await {
-            for file in files_to_read(&rec, None) {
+            for file in files_to_see(&rec, None) {
                 if read.get(&hash).is_some_and(|r| r.contains_key(&file.path)) {
                     continue;
                 }
-                let tracks = mkv(&["eng"], &["eng"]);
+                let read = mkv(&["eng"], &["eng"]).into();
                 store
-                    .put_reading(hash.clone(), file.path.clone(), file.bytes, tracks, 1)
+                    .put_reading(hash.clone(), file.path.clone(), file.bytes, read, 1)
                     .await
                     .unwrap();
             }
@@ -1026,6 +1504,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{in_english, keep, kept, mkv, prefs, reading, readings};
     use super::*;
+    use crate::points::{Codec, Resolution};
     use crate::store::Store;
     use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
     use crate::torrents::HeldTitle;
@@ -1229,8 +1708,8 @@ mod tests {
             cached: true,
             source_tier: 6_000,
             resolution: 1080,
-            score: 1,
             unverified,
+            ..Default::default()
         })
     }
 
@@ -1295,6 +1774,42 @@ mod tests {
             let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
             assert_eq!(judged.standing("a", path, &slot), counts_as, "{path}");
         }
+    }
+
+    /// A reading with no tracks says nothing of the one copy of a torrent DMM fetched, which then
+    /// counts as the check of its fetch left it. The name of such a file is still asked for a dub,
+    /// since no track states a language. A copy added by hand, or one of a fetched pack, has no such
+    /// check to go by.
+    #[test]
+    fn a_fetched_copy_read_with_no_tracks_counts_as_its_fetch_left_it() {
+        let file = |path: &str, unverified: bool| FileRecord {
+            quality: quality(unverified),
+            ..film_file(path, 1, FILM)
+        };
+        let of = |record: TorrentRecord| {
+            let records = [("a".to_string(), record)];
+            let rows = readings(vec![("a", PATH, reading(&[], &[]))]);
+            let judged = Judged::of(&records, &rows, &Keeps::new(), &prefs());
+            let rec = judged.as_judged("a", &records[0].1);
+            (
+                judged.standing("a", PATH, &movie_slot(FILM)),
+                rec.read_files()[0].quality.as_ref().unwrap().unverified,
+                judged.states_the_language("a", PATH),
+            )
+        };
+        let single = |unverified| {
+            let files = vec![file(PATH, unverified)];
+            fetched(&skyfall(), vec![skyfall()], files)
+        };
+        let passed = Standing::Passed { stated: true };
+        let unchecked = Standing::Unchecked(Why::Tracks);
+        assert_eq!(of(single(false)), (passed, false, false));
+        assert_eq!(of(single(true)), (unchecked, true, false));
+        let by_hand = added_directly(vec![skyfall()], vec![file(PATH, false)]);
+        assert_eq!(of(by_hand), (unchecked, true, false));
+        let two = vec![file(PATH, false), file("Film/Other.mkv", false)];
+        let pack = fetched(&skyfall(), vec![skyfall()], two);
+        assert_eq!(of(pack), (unchecked, true, false));
     }
 
     /// Ruling T: the one copy of a torrent DMM fetched is due and read again when a reading of the
@@ -1467,6 +1982,613 @@ mod tests {
         }
     }
 
+    // ── the kinds of a file ──────────────────────────────────────────────────
+
+    /// The quality of the one file, at `path`, of a film added by hand as [`Judged::as_judged`]
+    /// hands it out, with `stored` as its quality and `video` as what was read of its picture.
+    fn as_read(path: &str, stored: QualitySummary, video: Option<Video>) -> QualitySummary {
+        let file = FileRecord {
+            quality: Some(stored),
+            ..film_file(path, 1, FILM)
+        };
+        let records = [(
+            "a".to_string(),
+            added_directly(vec![skyfall()], vec![file.clone()]),
+        )];
+        let row = Reading {
+            video,
+            ..reading(&["eng"], &["eng"])
+        };
+        let readings = readings(vec![("a", path, row)]);
+        let judged = Judged::of(&records, &readings, &Keeps::new(), &prefs());
+        let rec = judged.as_judged("A", &records[0].1);
+        rec.read_files()[0].quality.clone().unwrap()
+    }
+
+    /// The quality of a 1080p release of the source tier `source_tier` whose name states `codec`
+    /// and `picture`.
+    fn named(source_tier: i64, codec: Option<Codec>, picture: Option<Picture>) -> QualitySummary {
+        QualitySummary {
+            source_tier,
+            codec,
+            picture,
+            ..quality(false).unwrap()
+        }
+    }
+
+    const BLURAY: i64 = 6_000;
+    const WEB: i64 = 3_000;
+
+    /// Rule 15: the file, then its own name, then its folders', then the release's.
+    #[test]
+    fn the_file_wins_over_its_name() {
+        use Codec::{Av1, Hevc, H264};
+        use Picture::{DolbyVisionWithHdr10, Hdr10, Hlg, Sdr};
+        let read = |codec, picture| {
+            Some(Video {
+                codec,
+                picture,
+                ..Video::default()
+            })
+        };
+        let release = named(BLURAY, Some(Av1), Some(Hlg));
+        for (path, video, codec, picture) in [
+            (
+                "Film.DV.HDR.x265.mkv",
+                read(Some(H264), Some(Sdr)),
+                H264,
+                Sdr,
+            ),
+            // What the file leaves out is found by name, the codec and the picture apart.
+            (
+                "Film.DV.HDR.x265.mkv",
+                read(Some(H264), None),
+                H264,
+                DolbyVisionWithHdr10,
+            ),
+            ("Film.DV.HDR.x265.mkv", read(None, Some(Sdr)), Hevc, Sdr),
+            ("Film.HDR.x265.mkv", read(None, None), Hevc, Hdr10),
+            ("Film.HDR.x265.mkv", None, Hevc, Hdr10),
+            ("Film.HDR.x265/Film.SDR.mkv", None, Hevc, Sdr),
+            ("Film.x264/HDR/Film.mkv", None, H264, Hdr10),
+            ("Film.x265/x264/Film.mkv", None, H264, Hlg),
+            ("Film/Film.mkv", None, Av1, Hlg),
+        ] {
+            let read = as_read(path, release.clone(), video);
+            assert_eq!(
+                (read.codec, read.picture),
+                (Some(codec), Some(picture)),
+                "{path} {video:?}"
+            );
+        }
+    }
+
+    /// Rule 13 with the source of the release: a file named with Dolby Vision alone and no source is
+    /// asked about by the source of its folder, then of its release.
+    #[test]
+    fn dolby_vision_alone_is_what_the_nearest_source_makes_it() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        for (path, release, picture) in [
+            ("Film.DV.mkv", BLURAY, DolbyVisionWithHdr10),
+            ("Film.DV.mkv", 8_000, DolbyVisionWithHdr10),
+            ("Film.DV.mkv", WEB, DolbyVisionOnly),
+            ("Film.DV.mkv", 0, DolbyVisionOnly),
+            ("Film.BluRay/Film.DV.mkv", WEB, DolbyVisionWithHdr10),
+            ("Film.WEB-DL/Film.DV.mkv", BLURAY, DolbyVisionOnly),
+            ("Film.WEB-DL.DV.mkv", BLURAY, DolbyVisionOnly),
+            ("Film.WEB-DL.DV/Film.mkv", BLURAY, DolbyVisionOnly),
+            // A folder's bare word is a title, not a source.
+            ("Web of Lies/Film.DV.mkv", BLURAY, DolbyVisionWithHdr10),
+        ] {
+            let read = as_read(path, named(release, None, None), None);
+            assert_eq!(read.picture, Some(picture), "{path} in {release}");
+        }
+    }
+
+    /// Rule 13: the source of the file decides, though a farther name says both Dolby Vision and
+    /// BluRay, and a mention of HDR in any name comes before it. The farther name is the file's
+    /// folder, or the release it was fetched as, whose stored quality must say as much.
+    #[test]
+    fn a_web_file_in_a_dolby_vision_disc_release_is_dolby_vision_only() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        let with = DolbyVisionWithHdr10;
+        for (release, file, picture) in [
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.WEB-DL.DV.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.HDTV.mkv",
+                DolbyVisionOnly,
+            ),
+            ("Show.S01.DV.HDR.BluRay", "Show.S01E01.WEB-DL.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.WEB-DL.DV.HDR.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.mkv", with),
+            ("Show.S01.DV.BluRay", "Show.S01E01.REMUX.mkv", with),
+            ("Show.S01.DV.WEB-DL", "Show.S01E01.BluRay.mkv", with),
+            // A bare word of a title is no source, in the name of the file as in a folder's.
+            ("Charlottes.Web.2006.DV.BluRay", "Charlotte's Web.mkv", with),
+            // Beside a picture it is the source.
+            ("Film.DV.BluRay", "Film.WEB.DV.mkv", DolbyVisionOnly),
+        ] {
+            let in_a_folder = as_read(&format!("{release}/{file}"), named(0, None, None), None);
+            assert_eq!(in_a_folder.picture, Some(picture), "{release}/{file}");
+
+            let fetched = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio".into(),
+                description: release.into(),
+                info_hash: "abc".into(),
+                file_idx: None,
+                file_name: None,
+            });
+            let stored = serde_json::to_string(&QualitySummary::of(&fetched)).unwrap();
+            let in_the_release = as_read(file, serde_json::from_str(&stored).unwrap(), None);
+            assert_eq!(in_the_release.picture, Some(picture), "{file} of {release}");
+        }
+    }
+
+    /// Ruling 13 of the points plan: the mention of HDR of its folder or its release is found for a
+    /// file named with Dolby Vision alone, as the source is, in a pack too.
+    #[test]
+    fn dolby_vision_alone_takes_the_mention_of_hdr_of_a_farther_name() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Hlg, Sdr};
+        let with = DolbyVisionWithHdr10;
+        for (path, release, picture) in [
+            ("Film.DV.mkv", Some(with), with),
+            ("Film.DV.mkv", Some(Hdr10), with),
+            ("Film.DV.mkv", Some(Hdr10Plus), with),
+            ("Film.DV.mkv", Some(Hlg), with),
+            ("Film.WEB-DL.DV.mkv", Some(Hdr10), with),
+            ("Film.WEB-DL.DV.HDR/Film.DV.mkv", None, with),
+            ("Film.HDR10+/Season 1/Film.DV.mkv", None, with),
+            ("Film.WEB-DL.DV/Film.mkv", Some(Hdr10), with),
+            ("Film.DV.mkv", Some(DolbyVisionOnly), DolbyVisionOnly),
+            ("Film.DV.mkv", Some(Sdr), DolbyVisionOnly),
+            ("Film.DV.mkv", None, DolbyVisionOnly),
+            // Any other picture of the nearest name stands.
+            ("Film.HDR.mkv", Some(with), Hdr10),
+        ] {
+            let read = as_read(path, named(WEB, None, release), None);
+            assert_eq!(read.picture, Some(picture), "{path} in {release:?}");
+        }
+
+        let show = in_english(show(7, "A Show", "2020"));
+        let files = [1, 2].map(|e| FileRecord {
+            quality: Some(named(WEB, None, Some(with))),
+            ..episode_file(&format!("Show.S01E0{e}.DV.mkv"), 1, 7, &[(1, e)])
+        });
+        let pack = fetched(&show, vec![show.clone()], files.into());
+        let records = [("a".to_string(), pack)];
+        let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
+        for file in judged.as_judged("a", &records[0].1).read_files() {
+            let quality = file.quality.as_ref().unwrap();
+            assert_eq!(quality.picture, Some(with), "{}", file.path);
+        }
+    }
+
+    #[test]
+    fn hdr10_is_hdr10_plus_when_the_name_says_so() {
+        use Picture::{DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Sdr};
+        for (path, release, says, picture) in [
+            ("Film.HDR10+.mkv", None, Hdr10, Hdr10Plus),
+            ("Film.HDR10Plus/Film.mkv", None, Hdr10, Hdr10Plus),
+            ("Film.mkv", Some(Hdr10Plus), Hdr10, Hdr10Plus),
+            // A nearer name that says less does not hide it, nor does Dolby Vision beside it.
+            ("Film.HDR.mkv", Some(Hdr10Plus), Hdr10, Hdr10Plus),
+            ("Film.DV.HDR10+.mkv", None, Hdr10, Hdr10Plus),
+            ("Film.HDR.mkv", None, Hdr10, Hdr10),
+            ("Film.HDR10+.mkv", None, Sdr, Sdr),
+            (
+                "Film.HDR10+.mkv",
+                None,
+                DolbyVisionWithHdr10,
+                DolbyVisionWithHdr10,
+            ),
+        ] {
+            let video = Video {
+                picture: Some(says),
+                ..Video::default()
+            };
+            let read = as_read(path, named(WEB, None, release), Some(video));
+            assert_eq!(read.picture, Some(picture), "{path} {release:?} {says:?}");
+        }
+    }
+
+    /// The kinds, and so the comparisons, count the size of the image where no name gives a
+    /// resolution, and the stored resolution stays as it is.
+    #[test]
+    fn the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution() {
+        let video = Some(Video {
+            width: 1920,
+            height: 802,
+            ..Video::default()
+        });
+        for (stored, counts_as) in [
+            (0, Some(Resolution::P1080)),
+            (720, Some(Resolution::P720)),
+            (2160, Some(Resolution::P2160)),
+        ] {
+            let stored = QualitySummary {
+                resolution: stored,
+                ..named(WEB, None, None)
+            };
+            let read = as_read("Film.mkv", stored.clone(), video);
+            assert_eq!(read.kinds().resolution, counts_as, "{stored:?}");
+            assert_eq!(read.resolution, stored.resolution);
+            let prefs = crate::config::AcquisitionConfig::default().prefs;
+            let rank = |quality| crate::points::rank(Some(quality), &prefs);
+            assert_eq!(rank(&read) > rank(&stored), stored.resolution == 0);
+            assert!(rank(&read) >= rank(&stored));
+        }
+        let unknown = QualitySummary {
+            resolution: 0,
+            ..named(WEB, None, None)
+        };
+        let read = as_read("Film.mkv", unknown, Some(Video::default()));
+        assert_eq!(read.kinds().resolution, None);
+    }
+
+    /// Rule 16: part 4 goes on by what was read before.
+    #[test]
+    fn a_reading_from_before_is_still_judged_for_its_languages() {
+        let records = [("a".to_string(), film_added(skyfall(), PATH))];
+        for (sound, subtitles, counts_as) in [
+            (
+                &["eng"][..],
+                &["eng"][..],
+                Standing::Passed { stated: true },
+            ),
+            (&["rus"], &["eng"], Standing::WrongSound),
+            (&["eng"], &[], Standing::Unchecked(Why::Subtitles)),
+            (&[], &[], Standing::Unchecked(Why::Tracks)),
+        ] {
+            let before = Reading {
+                video: None,
+                ..reading(sound, subtitles)
+            };
+            let before = readings(vec![("a", PATH, before)]);
+            assert_eq!(standing_of(&records, &before), counts_as);
+            assert!(files_to_read(&records[0].1, before.get("a")).len() == 1);
+        }
+    }
+
+    /// Planning decision 9 of the points plan, as ruling 31 narrows it: a release found again counts
+    /// by what was read of the file its search result names, or keeps the kinds of its names. A
+    /// result that names no file takes the codec and the picture of the files that were read when
+    /// they are all alike. What a record of it would hold stays what its name says.
+    #[test]
+    fn a_release_found_again_counts_by_the_file_that_was_read() {
+        use crate::points::Source;
+        let found = |file_name: Option<&str>| {
+            crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+                info_hash: "ABC".into(),
+                file_idx: None,
+                file_name: file_name.map(str::to_string),
+            })
+        };
+        let of = |codec: Option<Codec>| Reading {
+            video: Some(Video {
+                codec,
+                ..Video::default()
+            }),
+            ..reading(&["eng"], &["eng"])
+        };
+        let (h264, hevc) = (Some(Codec::H264), Some(Codec::Hevc));
+        let before = || Reading {
+            video: None,
+            ..reading(&["eng"], &["eng"])
+        };
+        type Rows = Vec<(&'static str, &'static str, Reading)>;
+        // The case, the file the search names, what is stored, where its codec and picture come from,
+        // and the codec it counts by.
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Rows,
+            KindsFrom,
+            Option<Codec>,
+        );
+        let cases: Vec<Case> = vec![
+            ("another release", None, vec![], KindsFrom::TheName, hevc),
+            (
+                "read before its picture",
+                None,
+                vec![("abc", "a.mkv", before())],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "its one file",
+                None,
+                vec![("abc", "a.mkv", of(h264))],
+                KindsFrom::TheFile,
+                h264,
+            ),
+            (
+                "a file whose name alone gives its picture",
+                None,
+                vec![("abc", "a.HDR.mkv", of(h264))],
+                KindsFrom::ButThePicture,
+                h264,
+            ),
+            (
+                "a file that states nothing",
+                None,
+                vec![("abc", "a.mkv", of(None))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "files that differ",
+                None,
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(hevc))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "the file it names",
+                Some("a.mkv"),
+                vec![("abc", "P/a.mkv", of(h264)), ("abc", "P/b.mkv", of(hevc))],
+                KindsFrom::TheFile,
+                h264,
+            ),
+            (
+                "files alike, none of them named",
+                Some("c.mkv"),
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "files alike, and no file named",
+                None,
+                vec![("abc", "a.mkv", of(h264)), ("abc", "b.mkv", of(h264))],
+                KindsFrom::TheFile,
+                h264,
+            ),
+            (
+                "files alike, one of them by its name",
+                None,
+                vec![("abc", "a.mkv", of(hevc)), ("abc", "b.mkv", of(None))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "the named file read before its picture",
+                Some("a.mkv"),
+                vec![("abc", "a.mkv", before()), ("abc", "b.mkv", of(h264))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "two files of the name, unlike each other",
+                Some("a.mkv"),
+                vec![("abc", "1/a.mkv", of(h264)), ("abc", "2/a.mkv", of(hevc))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+            (
+                "another release",
+                Some("a.mkv"),
+                vec![("abd", "a.mkv", of(h264))],
+                KindsFrom::TheName,
+                hevc,
+            ),
+        ];
+        for (case, file_name, rows, kinds_from, codec) in cases {
+            let mut info = found(file_name);
+            let recorded = QualitySummary::of(&info);
+            assert_eq!(
+                super::as_read(&mut info, &readings(rows)),
+                kinds_from,
+                "{case}"
+            );
+            assert_eq!(info.kinds().codec, codec, "{case}");
+            assert_eq!(info.kinds().source, Some(Source::BluRay), "{case}");
+            let after = QualitySummary::of(&info);
+            assert_eq!(after, recorded, "{case}: a record holds what its name says");
+        }
+        // A file whose name says less than its release's counts by its own when the search names it.
+        // One it does not name gives the codec and the picture alone, and only when it names none:
+        // rule 15 finds the resolution and the source from the search result.
+        let path = "Season 1 [720p WEB]/Film.720p.WEB.mkv";
+        let hd_bluray = (Some(Resolution::P1080), Some(Source::BluRay), hevc);
+        for (named, counts_as) in [
+            (
+                Some("Film.720p.WEB.mkv"),
+                (Some(Resolution::P720), Some(Source::Web), h264),
+            ),
+            (None, (Some(Resolution::P1080), Some(Source::BluRay), h264)),
+            (Some("Film.1080p.mkv"), hd_bluray),
+        ] {
+            let mut info = found(named);
+            super::as_read(&mut info, &readings(vec![("abc", path, of(h264))]));
+            let kinds = info.kinds();
+            let kinds = (kinds.resolution, kinds.source, kinds.codec);
+            assert_eq!(kinds, counts_as, "{named:?}");
+        }
+    }
+
+    /// Rule 8 of the points design: what is known of one film of a set rules out no search result
+    /// for another. DMM read film A, in Dolby Vision alone, and the search for B names B's file.
+    #[test]
+    fn a_file_the_search_does_not_name_rules_nothing_out() {
+        let found = |file_name: &str| {
+            let mut info = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "A.and.B.1080p.WEB-DL.x265\nRD+".into(),
+                info_hash: "abc".into(),
+                file_idx: None,
+                file_name: Some(file_name.into()),
+            });
+            let video = Video {
+                codec: Some(Codec::Hevc),
+                picture: Some(Picture::DolbyVisionOnly),
+                ..Video::default()
+            };
+            let read = Reading {
+                video: Some(video),
+                ..reading(&["eng"], &["eng"])
+            };
+            super::as_read(&mut info, &readings(vec![("abc", "Set/A.mkv", read)]));
+            info
+        };
+        let mut prefs = prefs();
+        prefs.points.dolby_vision_only.never = true;
+        let ruled_out = |info| crate::release::hard_filter(&info, &prefs).is_some();
+        assert!(ruled_out(found("A.mkv")));
+        assert!(!ruled_out(found("B.mkv")));
+    }
+
+    /// Rules 15 and 26 of the points design: the resolution held against "Never" is the one the
+    /// file that was read has by its nearest name, so a file at 1080p in a release named 1440p is
+    /// allowed where 1440p is on "Never", and one named no height of its own is not.
+    #[test]
+    fn the_resolution_of_the_file_read_is_held_against_never() {
+        for (file_name, within) in [("Film.2020.1080p.mkv", true), ("Film.2020.mkv", false)] {
+            let mut info = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio".into(),
+                description: format!("Film.2020.1440p.BluRay.x264\n{file_name}\nRD+"),
+                info_hash: "abc".into(),
+                file_idx: None,
+                file_name: Some(file_name.into()),
+            });
+            let drops = |info: &ReleaseInfo| crate::release::hard_filter(info, &prefs()).is_some();
+            assert!(drops(&info), "{file_name}, by the first name");
+            let read = Reading {
+                video: Some(Video::default()),
+                ..reading(&["eng"], &["eng"])
+            };
+            super::as_read(&mut info, &readings(vec![("abc", file_name, read)]));
+            assert_eq!(drops(&info), !within, "{file_name}, read");
+        }
+    }
+
+    /// Rule 16, and what `kinds_due` says of each file (rule 19).
+    #[test]
+    fn a_file_is_due_for_its_picture_until_it_was_read_for_it() {
+        let show = in_english(show(7, "A Show", "2020"));
+        let with_quality = |file: FileRecord| FileRecord {
+            quality: quality(false),
+            ..file
+        };
+        let pack = fetched(
+            &show,
+            vec![show.clone()],
+            [
+                episode_file("S01E01.mkv", 1, 7, &[(1, 1)]),
+                episode_file("S01E02.mp4", 1, 7, &[(1, 2)]),
+                episode_file("S01E03.avi", 1, 7, &[(1, 3)]),
+                crate::torrents::fixtures::unplaced("Sample.mkv", 1),
+            ]
+            .map(with_quality)
+            .into(),
+        );
+        let single = |path: &str| {
+            let file = with_quality(film_file(path, 1, FILM));
+            fetched(&skyfall(), vec![skyfall()], vec![file])
+        };
+        let before = || {
+            Some(Reading {
+                video: None,
+                ..reading(&["eng"], &["eng"])
+            })
+        };
+        let now = || Some(reading(&["eng"], &["eng"]));
+        let pending = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..single(PATH)
+        };
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..single(PATH)
+        };
+        type Rows = Vec<(&'static str, Option<Reading>)>;
+        let cases: Vec<(&str, TorrentRecord, Rows, &[&str])> = vec![
+            (
+                "a pack",
+                pack.clone(),
+                vec![],
+                &["S01E01.mkv", "S01E02.mp4"],
+            ),
+            (
+                "a pack read in part",
+                pack,
+                vec![("S01E01.mkv", now()), ("S01E02.mp4", before())],
+                &["S01E02.mp4"],
+            ),
+            ("a fetched single", single(PATH), vec![], &[PATH]),
+            ("read before", single(PATH), vec![(PATH, before())], &[PATH]),
+            ("a damaged row", single(PATH), vec![(PATH, None)], &[PATH]),
+            ("read", single(PATH), vec![(PATH, now())], &[]),
+            ("an AVI", single("Film.avi"), vec![], &[]),
+            ("a pending copy", pending, vec![], &[]),
+            ("one only shown", shown, vec![], &[]),
+        ];
+        for (case, record, rows, due) in cases {
+            let rows: HashMap<String, Option<Reading>> =
+                rows.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
+            let files = files_to_see(&record, Some(&rows));
+            let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(paths, due, "{case}");
+
+            let records = [("a".to_string(), record)];
+            let stored = Readings::from([("a".to_string(), rows)]);
+            let judged = Judged::of(&records, &stored, &Keeps::new(), &prefs());
+            // The reading job reads no pending copy, but its file is not read yet either.
+            let waits = records[0].1.status == OwnedStatus::Pending;
+            for file in judged.as_judged("a", &records[0].1).read_files() {
+                let quality = file.quality.as_ref().unwrap();
+                let is_due = waits || due.contains(&file.path.as_str());
+                assert_eq!(quality.kinds_due, is_due, "{case}: {}", file.path);
+            }
+        }
+
+        // A copy whose files are unread waits too.
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: vec![],
+                quality: quality(false),
+            },
+            ..single(PATH)
+        };
+        assert!(files_to_see(&unread, None).is_empty());
+        let records = [("a".to_string(), unread)];
+        let judged = Judged::of(&records, &Readings::new(), &Keeps::new(), &prefs());
+        let Files::Unread { quality, .. } = judged.as_judged("a", &records[0].1).files else {
+            panic!("unread");
+        };
+        assert!(quality.unwrap().kinds_due);
+    }
+
+    /// An admin's decision to keep a file is about its languages. Its kinds are as read.
+    #[test]
+    fn a_kept_file_has_the_kinds_it_was_read_with() {
+        let records = [("a".to_string(), film_added(skyfall(), PATH))];
+        let row = Reading {
+            video: Some(Video {
+                codec: Some(Codec::Av1),
+                ..Video::default()
+            }),
+            ..reading(&["eng"], &[])
+        };
+        let rows = readings(vec![("a", PATH, row)]);
+        let judged = Judged::of(&records, &rows, &kept(&[("a", PATH)]), &prefs());
+        let rec = judged.as_judged("a", &records[0].1);
+        let quality = rec.read_files()[0].quality.as_ref().unwrap();
+        assert_eq!(quality.codec, Some(Codec::Av1));
+        assert!(!quality.unverified, "its languages are not judged");
+    }
+
     /// Before the scan has placed a torrent's files, the ones that were read are judged for the
     /// title it was fetched for, and a pack's others are due.
     #[test]
@@ -1540,6 +2662,9 @@ mod tests {
         assert!(settling(Some(changed), changed));
         assert!(settling(Some(changed), changed + 86_399));
         assert!(!settling(Some(changed), changed + 86_400));
+        // A time in the future was noted by a clock that ran ahead: the day has not passed.
+        assert!(settling(Some(changed), changed - 1));
+        assert!(settling(Some(changed), 0));
         assert!(!settling(None, changed));
     }
 
@@ -1600,6 +2725,7 @@ mod tests {
                     assumed: false,
                 }],
                 searched_at: None,
+                video: None,
             }
         );
     }
@@ -1616,9 +2742,9 @@ mod tests {
             let path = format!("{hash}.mkv");
             let record = added_directly(vec![title.clone()], vec![film_file(&path, 5, 7)]);
             store.put_torrent(hash.into(), record).await.unwrap();
-            let tracks = mkv(&[sound], &["eng"]);
+            let read = mkv(&[sound], &["eng"]).into();
             store
-                .put_reading(hash.into(), path.clone(), 5, tracks, 1)
+                .put_reading(hash.into(), path.clone(), 5, read, 1)
                 .await
                 .unwrap();
             let info = crate::rd_client::TorrentInfo {

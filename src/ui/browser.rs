@@ -725,11 +725,11 @@ fn stream(name: &str, hash: &str, sources: u32, size: &str, ready: bool) -> Valu
     })
 }
 
-/// What the release search finds for a stream address `path`: six releases of [`RELEASES_FILM`]
+/// What the release search finds for a stream address `path`: seven releases of [`RELEASES_FILM`]
 /// (the copy the library holds, one not ready, one that failed a check, one turned away, a camera
-/// recording and one above the highest resolution), three of the episode of [`RELEASES_SHOW`] an
-/// admin's page asks for (the episode, a pack of its season and a release of several seasons), and
-/// [`release_stream`] for any other title.
+/// recording, one at 2160p and one in Dolby Vision only, both kinds the household has on "Never"),
+/// three of the episode of [`RELEASES_SHOW`] an admin's page asks for (the episode, a pack of its
+/// season and a release of several seasons), and [`release_stream`] for any other title.
 fn releases_of(path: &str) -> Vec<Value> {
     if path.contains(&imdb_of(RELEASES_FILM.1)) {
         vec![
@@ -773,6 +773,13 @@ fn releases_of(path: &str) -> Vec<Value> {
                 &release_hash(5),
                 15,
                 "58 GB",
+                true,
+            ),
+            stream(
+                "Zwart.Hall.2015.1080p.WEB-DL.DV.x265",
+                &release_hash(10),
+                21,
+                "5 GB",
                 true,
             ),
         ]
@@ -1089,6 +1096,7 @@ async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppSta
         jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
         redundant_removal: Arc::new(tokio::sync::Mutex::new(())),
         jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        dedup_wait_said: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         first_scan,
         env_moved: Arc::from([]),
     }
@@ -1132,8 +1140,8 @@ fn hd() -> QualitySummary {
         cached: true,
         source_tier: 6_000,
         resolution: 1080,
-        score: 0,
         unverified: false,
+        ..Default::default()
     }
 }
 
@@ -1653,7 +1661,7 @@ fn title_json(title: &(MediaType, u64), name: &str) -> Value {
 /// The titles of the household whose releases an admin's page lists, and the one with a pick on
 /// its way, which James lists, so that the admin's and Jo's lists stay as they were, named to come
 /// after Zurich Blue, so that the cards above stay where they were:
-/// - [`RELEASES_FILM`], Zwart Hall, which the library holds in one of the six releases the search
+/// - [`RELEASES_FILM`], Zwart Hall, which the library holds in one of the seven releases the search
 ///   finds ([`releases_of`]). One of the others failed a check two days ago, and Alex turned
 ///   another away three days ago for its picture.
 /// - [`RELEASES_SHOW`], Zwin Estuary, which James lists, so that a release can be picked for it,
@@ -1760,7 +1768,6 @@ async fn hold_releases(app: &AppState, alex: &UserRecord, james: &UserRecord, no
             },
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         })
         .await
         .unwrap();
@@ -1786,7 +1793,8 @@ const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
 ///   each of its five episodes, whose S01E02 Alex marked as bad two days ago for its language. DMM
 ///   read a file of each kind of the pack: S01E01 has English sound and subtitles, S01E02 Russian
 ///   sound, S01E03 no subtitles, and S01E04 is not read yet. S01E05 has French sound, and Alex
-///   keeps it whatever its languages since three days ago.
+///   keeps it whatever its languages since three days ago. The picture of S01E01 is Dolby Vision
+///   only, which the household rules out, and each of the others that were read has one of its own.
 ///
 /// The titles, each with its page's address and its name, and the pages of the two copies.
 async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, now: u64) -> Value {
@@ -1956,20 +1964,41 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         .record_fetch_miss(movie_slot(MARKED_FILM.1), ago(1))
         .await
         .unwrap();
-    let read: [(u32, &[&str], &[&str]); 4] = [
-        (1, &["eng"], &["eng"]),
-        (2, &["rus"], &["eng"]),
-        (3, &["eng"], &[]),
-        (5, &["fre"], &["eng"]),
+    use crate::points::{Codec, Picture};
+    let read = [
+        (
+            1,
+            vec!["eng"],
+            vec!["eng"],
+            Codec::Hevc,
+            Picture::DolbyVisionOnly,
+        ),
+        (2, vec!["rus"], vec!["eng"], Codec::H264, Picture::Sdr),
+        (
+            3,
+            vec!["eng"],
+            vec![],
+            Codec::Hevc,
+            Picture::DolbyVisionWithHdr10,
+        ),
+        (5, vec!["fre"], vec!["eng"], Codec::Hevc, Picture::Hdr10),
     ];
-    for (e, sound, subtitles) in read {
-        let tracks = crate::languages::fixtures::mkv(sound, subtitles);
+    for (e, sound, subtitles, codec, picture) in read {
+        let probed = crate::probe::Probed {
+            tracks: crate::languages::fixtures::mkv(&sound, &subtitles),
+            video: crate::probe::Video {
+                codec: Some(codec),
+                picture: Some(picture),
+                width: 1920,
+                height: 1080,
+            },
+        };
         store
             .put_reading(
                 pack_hash.clone(),
                 pack_file(e),
                 1_500_000_000,
-                tracks,
+                probed,
                 ago(1),
             )
             .await
@@ -2172,6 +2201,11 @@ async fn household_of(jellyfin: bool) -> Scenario {
     settings.identity.debrid_account = Some(ACCOUNT.to_string());
     // English subtitles are wanted, so a file without them is drawn as one that fails the check.
     settings.quality.subtitle_language = "en".to_string();
+    // Beside 2160p and 1440p, which start on "Never", one kind more is marked so: a release of Zwart
+    // Hall and a file of Zynd Valley's pack are of it. Another release of Zwart Hall is at 2160p.
+    let mut points = crate::points::Points::default();
+    points.dolby_vision_only.never = true;
+    settings.points = Some(points);
     if jellyfin {
         name_jellyfin(&mut settings, &stubs);
     }
@@ -3713,11 +3747,12 @@ mod tests {
         assert!(copies > 10, "{copies}");
     }
 
-    /// The admin's stops of a title's releases draw what the specs check: the film's six releases,
-    /// the camera recording and the one above the highest resolution greyed last, with the copy
-    /// the library holds, the one that failed a check and the one turned away marked; the
-    /// episode's three, the release of several seasons offering no pick; and the film whose pick
-    /// is being fetched saying how far it has got. The member's page of the film lists nothing.
+    /// The admin's stops of a title's releases draw what the specs check: the film's seven releases,
+    /// the camera recording and the two of kinds the household has on "Never", 2160p and Dolby
+    /// Vision only, greyed last, with the copy the library holds, the one that failed a check and the
+    /// one turned away marked; the episode's three, the release of several seasons offering no pick;
+    /// and the film whose pick is being fetched saying how far it has got. The member's page of the
+    /// film lists nothing.
     #[tokio::test]
     async fn the_households_release_stops_draw_what_the_specs_check() {
         let s = household().await;
@@ -3731,24 +3766,27 @@ mod tests {
         assert_eq!(film.matches(r#"<li class="release">"#).count(), 4, "{film}");
         assert_eq!(
             film.matches(r#"<li class="release filtered">"#).count(),
-            2,
+            3,
             "{film}"
         );
         for said in [
-            "6 releases found, best first.",
+            "7 releases found, best first.",
+            r#"<span class="mark">Never fetched: Dolby Vision only</span>"#,
+            "DMM replaces it when a release of a kind you allow turns up.",
             "In the library",
             "Failed a check on ",
             "Never fetched since ",
             "A camera recording",
-            "2160p, above the 1080p limit set in Settings",
-            "DMM replaces it when a release within the limit turns up.",
+            r#"<span class="mark">Never fetched: 2160p</span>"#,
             "Releases DMM never fetches for this title",
         ] {
             assert!(film.contains(said), "{said}: {film}");
         }
-        // The release above the cap, which the cap alone drops, offers "Pick anyway" (rule 17 of
-        // the episode numbering design); the camera recording offers nothing.
-        assert_eq!(film.matches(">Pick anyway</button>").count(), 1, "{film}");
+        // Each of the two of a ruled-out kind offers "Pick anyway" (rule 32 of the points design),
+        // with the sentence that DMM replaces it; the camera recording offers nothing.
+        assert_eq!(film.matches(">Pick anyway</button>").count(), 2, "{film}");
+        let replaced = "DMM replaces it when a release of a kind you allow turns up.";
+        assert_eq!(film.matches(replaced).count(), 2, "{film}");
         assert!(
             film.rfind("release filtered") > film.rfind(r#"<li class="release">"#),
             "{film}"
@@ -3944,8 +3982,8 @@ mod tests {
             "Sound: Russian. Subtitles: English.",
             "Its sound is not in the language set. DMM replaces it when it finds a better release.",
             "Sound: English. No subtitles.",
-            "It has no subtitles in the language set. DMM replaces it when it finds one with the \
-             same picture or better.",
+            "It has no subtitles in the language set. DMM replaces it when it finds one that has \
+             them, with as many points and no worse a source.",
             "DMM has not checked its languages yet.",
             "Sound: French. Subtitles: English.",
         ] {
@@ -3963,6 +4001,26 @@ mod tests {
             page.contains(r#"<p class="languages">DMM has not checked its languages yet.</p>"#),
             "{page}"
         );
+    }
+
+    /// The pack's page says under each episode file what it scores: one of a kind the household
+    /// rules out, one in each of three other pictures, and one whose name is all DMM has.
+    #[tokio::test]
+    async fn the_households_pack_says_what_each_file_scores() {
+        let s = household().await;
+        let pack = s.json["copies"]["pack"].as_str().unwrap();
+        let page = page_of(&s, "admin", pack).await;
+        for line in [
+            "1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby \
+             Vision only.",
+            "1080p, BluRay, H.264, SDR: 1,140 points.",
+            "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.",
+            "1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.",
+            "1080p, BluRay, HEVC, HDR10: 1,155 points.",
+        ] {
+            let drawn = format!(r#"<p class="kinds">{line}</p>"#);
+            assert_eq!(page.matches(&drawn).count(), 1, "{line}: {page}");
+        }
     }
 
     /// The member's stops of the change of a title on her own list draw what the specs press: her

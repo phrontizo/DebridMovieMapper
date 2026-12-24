@@ -5,8 +5,10 @@
 use crate::config::QualityPrefs;
 use crate::corrections::Away;
 use crate::error::AppError;
+use crate::languages::{KindsFrom, Readings};
 use crate::numbering::Numbering;
-use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo, ScorePart};
+use crate::points::AKind;
+use crate::release::{self, HardFilter, Holds, RawCandidate, ReleaseInfo};
 use crate::scraper::Scraper;
 use crate::store::AcquireRequest;
 use crate::turned_away::{Reason, TurnedAway};
@@ -20,16 +22,25 @@ pub(crate) struct Line {
     /// The TMDB season it holds only part of, as its name gives it (`release::part_of`); `holds`
     /// is then `Unknown`.
     pub part_of: Option<u32>,
-    /// How it scored, or the hard filter that dropped it.
-    pub parts: Result<Vec<ScorePart>, HardFilter>,
-    /// `release::score`; `None` for a line a hard filter dropped.
-    pub score: Option<i64>,
+    /// The hard filter that dropped it (`release::hard_filter`), `None` for one that is ranked.
+    pub filter: Option<HardFilter>,
+    /// The points of its four kinds (`Points::parts`), whether it was dropped or not.
+    pub parts: [(Option<AKind>, i64); 4],
+    /// The first of its kinds that is "Never" (`Points::ruled_out`), whatever dropped it.
+    pub ruled_out: Option<AKind>,
+    /// Whether its codec and picture come from its file, which DMM may have read before
+    /// (`languages::as_read`).
+    pub kinds_from: KindsFrom,
+    /// Whether its name gives only sound in other languages than the title's
+    /// (`release::wrong_audio_language`), which puts it after every other as ready.
+    pub another_language: bool,
+    /// Whether its file is too small to be one (`release::is_too_small`), which does so too.
+    pub too_small: bool,
     /// Whether the search result shows a release of several films
     /// (`release::search_result_shows_a_set`).
     pub shows_a_set: bool,
-    /// Whether the resolution cap is the only hard filter that drops it
-    /// (`release::dropped_for_the_cap_alone`).
-    pub cap_alone: bool,
+    /// Whether only a kind an admin ruled out drops it (`release::dropped_by_settings_alone`).
+    pub settings_alone: bool,
 }
 
 /// The most releases a pick may name as passed over (decision 14 of the releases plan): a search
@@ -68,9 +79,10 @@ pub(crate) enum Mark {
 pub(crate) enum Pick {
     /// As any release the list ranks.
     Plain,
-    /// Above the resolution cap, which alone drops it: the copy is a stopgap the upgrade engine
-    /// replaces once a release within the cap turns up (rules 17 and 20 of the numbering design).
-    OverTheCap,
+    /// Of this kind, which an admin ruled out: the upgrade engine replaces the copy once a release
+    /// of no such kind turns up (rules 12 and 32 of the points design). Nothing of it is stored with
+    /// the pick, since whether the kind is ruled out is asked when it matters.
+    RuledOut(AKind),
 }
 
 /// Why a line cannot be picked.
@@ -98,7 +110,8 @@ pub(crate) struct Facts<'a> {
 ///
 /// The one search goes through `scraper`, whose limiter every search shares. A hash the search
 /// gives twice is listed once, as its first result. `prefs` is resolved against the title's
-/// languages, as `acquire` resolves it before it ranks. Nothing is left out for the blacklist, a
+/// languages, as `acquire` resolves it before it ranks, and a release DMM read before is ranked by
+/// its file as `readings` hold it. Nothing is left out for the blacklist, a
 /// correction or a turned-away row: [`marks`] shows those. A show request that names no episode
 /// is refused with [`AppError::NoEpisode`] and searches nothing: the search would answer for the
 /// first episode, and every line would read as a film. `req` names the episode by TMDB's number;
@@ -109,6 +122,7 @@ pub(crate) async fn search(
     prefs: &QualityPrefs,
     req: &AcquireRequest,
     numbering: Option<&Numbering>,
+    readings: &Readings,
 ) -> Result<ReleaseList, AppError> {
     if crate::acquire::requests_no_episode(req) {
         return Err(AppError::NoEpisode);
@@ -130,8 +144,8 @@ pub(crate) async fn search(
         if !seen.insert(hash.clone()) {
             continue;
         }
-        let line = line(c, &prefs, searched, numbering);
-        if line.score.is_some() {
+        let line = line(c, &prefs, searched, numbering, readings);
+        if line.filter.is_none() {
             infos.push(line.info.clone());
             scored.insert(hash, line);
         } else {
@@ -271,17 +285,15 @@ pub(crate) fn dmms_choice(
         .or_else(|| eligible.first().copied())
 }
 
-/// Whether `line`, with its `marks`, can be picked, and how: not when a hard filter other than the
-/// resolution cap dropped it, it holds several seasons, a correction moved it away, or it is turned
-/// away. A line the cap alone drops is picked [`Pick::OverTheCap`] (rule 17 of the numbering
-/// design). A release that failed one of DMM's checks can be (rule 8).
+/// Whether `line`, with its `marks`, can be picked, and how: not when a hard filter other than a
+/// ruled-out kind dropped it, it holds several seasons, a correction moved it away, or it is turned
+/// away. One of a ruled-out kind is picked [`Pick::RuledOut`] (rule 32 of the points design). A
+/// release that failed one of DMM's checks can be (rule 8).
 pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> {
-    let pick = if line.parts.is_ok() && line.score.is_some() {
-        Pick::Plain
-    } else if line.cap_alone {
-        Pick::OverTheCap
-    } else {
-        return Err(Unpickable::Filtered);
+    let pick = match line.filter {
+        None => Pick::Plain,
+        Some(HardFilter::RuledOut(kind)) if line.settings_alone => Pick::RuledOut(kind),
+        Some(_) => return Err(Unpickable::Filtered),
     };
     if matches!(line.holds, Holds::Seasons(..)) {
         return Err(Unpickable::SeveralSeasons);
@@ -299,7 +311,7 @@ pub(crate) fn pickable(line: &Line, marks: &[Mark]) -> Result<Pick, Unpickable> 
 }
 
 /// The releases a pick of `hash` passes over (rule 10), lowercased, best first: the hashes ranked
-/// above it in `list`, or, for a release `list.ranked` does not hold (one above the cap), every
+/// above it in `list`, or, for a release `list.ranked` does not hold (one picked anyway), every
 /// hash it ranks (rule 20 of the numbering design), cut to the [`MOST_PASSED_OVER`] the pick form
 /// takes.
 pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
@@ -315,22 +327,29 @@ pub(crate) fn passed_over(list: &ReleaseList, hash: &str) -> Vec<String> {
         .collect()
 }
 
-/// The line of the search result `c`, scored under `prefs`, for the episode `searched` (none for a
-/// film) of a show translated by `numbering`.
+/// The line of the search result `c`, judged under `prefs` and by its file where `readings` hold
+/// it, for the episode `searched` (none for a film) of a show translated by `numbering`.
 fn line(
     c: &RawCandidate,
     prefs: &QualityPrefs,
     searched: Option<(u32, u32)>,
     numbering: Option<&Numbering>,
+    readings: &Readings,
 ) -> Line {
-    let info = release::parse(c);
+    let mut info = release::parse(c);
+    let kinds_from = crate::languages::as_read(&mut info, readings);
+    let kinds = info.kinds();
     Line {
         holds: release::holds_of(c, searched, numbering),
         part_of: release::part_of(c, searched, numbering),
-        parts: release::score_parts(&info, prefs),
-        score: release::score(&info, prefs),
+        filter: release::hard_filter(&info, prefs),
+        parts: prefs.points.parts(&kinds),
+        ruled_out: prefs.points.ruled_out(&kinds),
+        kinds_from,
+        another_language: release::wrong_audio_language(&info, prefs),
+        too_small: release::is_too_small(&info),
         shows_a_set: release::search_result_shows_a_set(c),
-        cap_alone: release::dropped_for_the_cap_alone(&info, prefs),
+        settings_alone: release::dropped_by_settings_alone(&info, prefs),
         info,
     }
 }
@@ -338,7 +357,8 @@ fn line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AudioReq, MaxResolution, SubReq};
+    use crate::config::{AudioReq, SubReq};
+    use crate::points::Resolution::P2160;
     use crate::release::Source;
     use crate::scraper::{MediaKind, MockScraper};
     use crate::turned_away::fixtures::{episode, read, row};
@@ -347,13 +367,14 @@ mod tests {
 
     fn prefs() -> QualityPrefs {
         QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
+            points: Default::default(),
         }
     }
+
+    /// The kind that the starting points rule out of a 2160p release.
+    const NEVER_2160P: AKind = AKind::Resolution(P2160);
 
     fn request(kind: MediaKind, episode: Option<(u32, u32)>) -> AcquireRequest {
         let media_type = match kind {
@@ -420,7 +441,9 @@ mod tests {
     #[tokio::test]
     async fn the_list_is_ranked_as_rank_ranks_and_the_filtered_come_last() {
         let req = film();
-        let list = search(&mock(five()), &prefs(), &req, None).await.unwrap();
+        let list = search(&mock(five()), &prefs(), &req, None, &Readings::new())
+            .await
+            .unwrap();
         let resolved = prefs().with_resolved_audio(Some("en"), &[]);
         let expected: Vec<String> =
             release::rank(five().iter().map(release::parse).collect(), &resolved)
@@ -429,17 +452,13 @@ mod tests {
                 .collect();
         assert_eq!(expected, vec!["aaaa", "eeee", "cccc"]);
         assert_eq!(hashes(&list.ranked), expected);
-        assert!(list
-            .ranked
-            .iter()
-            .all(|l| l.score.is_some() && l.parts.is_ok()));
+        assert!(list.ranked.iter().all(|l| l.filter.is_none()));
         assert_eq!(hashes(&list.filtered), vec!["bbbb", "dddd"]);
         assert_eq!(
-            list.filtered[0].parts,
-            Err(HardFilter::AboveMaxResolution(2160))
+            list.filtered[0].filter,
+            Some(HardFilter::RuledOut(NEVER_2160P))
         );
-        assert_eq!(list.filtered[1].parts, Err(HardFilter::Cam));
-        assert!(list.filtered.iter().all(|l| l.score.is_none()));
+        assert_eq!(list.filtered[1].filter, Some(HardFilter::Cam));
         assert_eq!(list.ranked[0].info.name, "Film.2021.1080p.BluRay.x265");
         assert_eq!(list.ranked[0].holds, Holds::Film);
         assert_eq!(list.ranked[0].info.source, Source::BluRay);
@@ -451,7 +470,7 @@ mod tests {
             cand("ABCD", "First.1080p.BluRay.x265\n👤 5 💾 4 GB"),
             cand("abcd", "Second.720p.WEB.x264\n👤 9 💾 2 GB"),
         ];
-        let list = search(&mock(results), &prefs(), &film(), None)
+        let list = search(&mock(results), &prefs(), &film(), None, &Readings::new())
             .await
             .unwrap();
         assert_eq!(list.ranked.len() + list.filtered.len(), 1);
@@ -501,13 +520,17 @@ mod tests {
             ..Default::default()
         };
         let req = request(MediaKind::Series, Some((1, 2)));
-        search(&scraper, &prefs(), &req, None).await.unwrap();
+        search(&scraper, &prefs(), &req, None, &Readings::new())
+            .await
+            .unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Series, Some(1), Some(2))]
         );
         let scraper = Recording::default();
-        search(&scraper, &prefs(), &film(), None).await.unwrap();
+        search(&scraper, &prefs(), &film(), None, &Readings::new())
+            .await
+            .unwrap();
         assert_eq!(
             scraper.finds(),
             vec![("tt0000009".to_string(), MediaKind::Movie, None, None)]
@@ -526,7 +549,7 @@ mod tests {
                 episode,
                 ..request(MediaKind::Series, None)
             };
-            let answer = search(&scraper, &prefs(), &req, None).await;
+            let answer = search(&scraper, &prefs(), &req, None, &Readings::new()).await;
             assert!(
                 matches!(answer, Err(AppError::NoEpisode)),
                 "{season:?} {episode:?}: {answer:?}"
@@ -537,7 +560,13 @@ mod tests {
 
     fn line_of(hash: &str, desc: &str, req: &AcquireRequest) -> Line {
         let searched = req.season.zip(req.episode);
-        line(&cand(hash, desc), &prefs(), searched, None)
+        line(
+            &cand(hash, desc),
+            &prefs(),
+            searched,
+            None,
+            &Readings::new(),
+        )
     }
 
     /// The search's seasons 3 and 4 are Money Heist's TMDB season 2. A pack of both is that
@@ -550,7 +579,8 @@ mod tests {
         ];
         let req = request(MediaKind::Series, Some((2, 1)));
         let numbering = crate::numbering::fixtures::money_heist();
-        let list = search(&mock(results), &prefs(), &req, Some(&numbering))
+        let (prefs, scraper, unread) = (prefs(), mock(results), Readings::new());
+        let list = search(&scraper, &prefs, &req, Some(&numbering), &unread)
             .await
             .unwrap();
         let held: Vec<_> = list.ranked.iter().map(|l| (l.holds, l.part_of)).collect();
@@ -760,11 +790,11 @@ mod tests {
         assert!(passed_over(&list, "aaaa").is_empty());
     }
 
-    /// Rule 17 of the numbering design: only a line the cap alone drops can be picked anyway. A
-    /// camera recording, a release neither ready nor shared, one of several seasons, and one turned
-    /// away or corrected away are refused, above the cap as within it.
+    /// Rules 26 and 32 of the points design: only a line that "Never" on its resolution alone drops
+    /// can be picked anyway. A camera recording, a release neither ready nor shared, one of several
+    /// seasons, and one turned away or corrected away are refused, whatever their resolution.
     #[test]
-    fn only_the_cap_makes_a_release_pickable_anyway() {
+    fn a_release_of_a_resolution_on_never_is_pickable_anyway() {
         let held = held();
         let facts = held.facts();
         let film = film();
@@ -775,27 +805,27 @@ mod tests {
         };
         const UHD: &str = "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+";
         let uhd = line_of("hhhh", UHD, &film);
-        assert_eq!(uhd.parts, Err(HardFilter::AboveMaxResolution(2160)));
-        assert!(uhd.cap_alone);
-        assert_eq!(check(&uhd, &film), Ok(Pick::OverTheCap));
+        assert_eq!(uhd.filter, Some(HardFilter::RuledOut(NEVER_2160P)));
+        assert!(uhd.settings_alone);
+        assert_eq!(check(&uhd, &film), Ok(Pick::RuledOut(NEVER_2160P)));
         assert_eq!(
             check(&line_of("hhhh", PLAIN, &film), &film),
             Ok(Pick::Plain)
         );
 
         let cam = line_of("zzzz", "Film.2021.2160p.HDCAM.x264\n👤 20", &film);
-        assert!(!cam.cap_alone);
+        assert!(!cam.settings_alone);
         assert_eq!(check(&cam, &film), Err(Unpickable::Filtered));
         let dead = line_of("yyyy", "Film.2021.2160p.BluRay.x265\n👤 0 💾 30 GB", &film);
         assert_eq!(
-            dead.parts,
-            Err(HardFilter::AboveMaxResolution(2160)),
-            "the cap is the first filter it fails"
+            dead.filter,
+            Some(HardFilter::RuledOut(NEVER_2160P)),
+            "its kind is the first filter it fails"
         );
-        assert!(!dead.cap_alone);
+        assert!(!dead.settings_alone);
         assert_eq!(check(&dead, &film), Err(Unpickable::Filtered));
         let many = line_of("many", "Show.S01-S04.2160p.BluRay.x265\n👤 20", &ep);
-        assert!(many.cap_alone);
+        assert!(many.settings_alone);
         assert_eq!(check(&many, &ep), Err(Unpickable::SeveralSeasons));
         assert_eq!(
             check(&line_of("eeee", UHD, &film), &film),
@@ -805,18 +835,59 @@ mod tests {
             check(&line_of("cccc", UHD, &film), &film),
             Err(Unpickable::TurnedAway)
         );
-        // Rule 8 holds above the cap too: a release that failed a check can be picked.
+        // Rule 8 holds here too: a release that failed a check can be picked.
         assert_eq!(
             check(&line_of("dddd", UHD, &film), &film),
-            Ok(Pick::OverTheCap)
+            Ok(Pick::RuledOut(NEVER_2160P))
         );
     }
 
-    /// A pick above the cap passes over every release the list ranks, best first: each is within
-    /// the cap, so the stopgap is never replaced by one of them (rule 20 of the numbering design).
-    /// The list is cut to what the pick form takes.
+    /// Rule 32 of the points design: a release of a ruled-out kind can be picked anyway, and the
+    /// answer says the kind, the first of the page where it is of several. A camera recording and a
+    /// release neither ready nor shared cannot, whatever their kinds, and with "Never" taken off the
+    /// release is picked as any other. It passes over every ranked release.
     #[test]
-    fn a_pick_above_the_cap_passes_over_every_ranked_release() {
+    fn a_ruled_out_release_can_be_picked_anyway() {
+        let held = held();
+        let facts = held.facts();
+        let film = film();
+        let mut ruled = prefs();
+        ruled.points.hevc.never = true;
+        let line_under = |prefs: &QualityPrefs, desc: &str| {
+            line(&cand("hhhh", desc), prefs, None, None, &Readings::new())
+        };
+        let check = |line: &Line| pickable(line, &marks(line, &film, &facts, false));
+        let kind = AKind::Codec(crate::points::Codec::Hevc);
+        let hevc = line_under(&ruled, PLAIN);
+        assert_eq!(hevc.filter, Some(HardFilter::RuledOut(kind)));
+        assert_eq!(check(&hevc), Ok(Pick::RuledOut(kind)));
+        assert_eq!(check(&line_under(&prefs(), PLAIN)), Ok(Pick::Plain));
+        for (desc, answer) in [
+            (
+                "Film.2021.2160p.BluRay.x265\n👤 50 💾 30 GB\nRD+",
+                Ok(Pick::RuledOut(NEVER_2160P)),
+            ),
+            (
+                "Film.2021.1080p.HDCAM.x265\n👤 20",
+                Err(Unpickable::Filtered),
+            ),
+            (
+                "Film.2021.1080p.BluRay.x265\n👤 0",
+                Err(Unpickable::Filtered),
+            ),
+        ] {
+            assert_eq!(check(&line_under(&ruled, desc)), answer, "{desc}");
+        }
+        let mut list = list_of(vec![line_of("aaaa", PLAIN, &film)]);
+        list.filtered = vec![hevc];
+        assert_eq!(passed_over(&list, "hhhh"), vec!["aaaa"]);
+    }
+
+    /// A pick of a release the list does not rank passes over every one it ranks, best first, so its
+    /// copy is never replaced by one of them (rule 12 of the points design). The list is cut to what
+    /// the pick form takes.
+    #[test]
+    fn a_pick_of_a_filtered_release_passes_over_every_ranked_one() {
         let film = film();
         let mut list = list_of(vec![
             line_of("AAAA", PLAIN, &film),

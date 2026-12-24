@@ -1,8 +1,12 @@
 // A copy's page lets an admin keep a file whose languages fail the check, so no upgrade replaces
 // it, and stop keeping it again (rules 33 to 37 of the unread-files design). Each goes through its
 // confirming screen and leads back to the copy with what was done.
+// It also says what each file scores (rule 33 of the points design).
 import { test, expect } from '@playwright/test';
+import { sidewaysScroll } from '../lib/inpage.js';
+import { shotPath } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
+import { theme } from '../lib/survey.js';
 
 const s = scenario(test, 'household');
 
@@ -34,4 +38,29 @@ test('an admin keeps a file without the wanted subtitles, then stops keeping it'
   await expect(page.getByRole('status')).toHaveText('No longer kept.');
   await expect(thirdEpisode(page)).toContainText('It has no subtitles in the language set.');
   await expect(thirdEpisode(page).getByRole('link', { name: 'Keep this file anyway' })).toBeVisible();
+});
+
+// The five files of the pack: one of a kind the household marks "Never", three whose pictures DMM
+// read, and one it has not read. The screenshots are for people to look at.
+test('each file of a copy says its kinds and its points, on a window of 320 pixels too', async ({ page, context }, testInfo) => {
+  await signIn(context, s, 'admin');
+  const size = page.viewportSize();
+  for (const width of [320, size.width]) {
+    await page.setViewportSize({ width, height: size.height });
+    await page.goto(at(s, s.copies.pack));
+    await expect(page.locator('.files p.kinds')).toHaveText([
+      '1080p, BluRay, HEVC, Dolby Vision only: 1,155 points. You ruled out this kind: Dolby Vision only.',
+      '1080p, BluRay, H.264, SDR: 1,140 points.',
+      '1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.',
+      '1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.',
+      '1080p, BluRay, HEVC, HDR10: 1,155 points.',
+    ]);
+    expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      await page.screenshot({ path: shotPath(testInfo, scheme, `copy-pack-scores-${width}`), fullPage: true });
+    }
+    await theme(page, 'light');
+  }
+  await page.setViewportSize(size);
 });

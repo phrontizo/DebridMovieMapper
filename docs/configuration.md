@@ -1,12 +1,12 @@
 # Configuration
 
-Every setting the service has, with its parser, limits and fallbacks: the six it reads from the environment at every start, and the thirty the settings record in the database holds.
+Every setting the service has, with its parser, limits and fallbacks: the six it reads from the environment at every start, and the twenty-nine the settings record in the database holds.
 The README's environment-variable table is the user-facing version.
 
 ## Where the settings are kept
 
 Six variables are read from the environment at every start: `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESET_PASSWORD_USER` and `RESET_PASSWORD`.
-The other 30 below (`settings::MOVED`) are kept in the database as one settings record, in the `ui_settings` table (`docs/modules/settings.md`).
+The other 29 below (`settings::MOVED`) are kept in the database as one settings record, in the `ui_settings` table (`docs/modules/settings.md`).
 The environment is read for them only when the database has no record yet, at the first start of this build on an existing database or on a new one.
 That start writes the record from the environment and the defaults, through the parsers below, so a value a parser corrects is stored corrected.
 A token or TMDB key that is missing is no error at that point: the record is written without it.
@@ -100,7 +100,12 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 ### Quality
 
-- `MAX_RESOLUTION` (default: `1080`) — hard resolution ceiling for acquisition (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`); candidates above it are excluded.
+- `MAX_RESOLUTION` (default: `1080`): the highest resolution a new database starts with (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`).
+  It seeds the points of a new database and is read for nothing else: every resolution above it starts on "Never", so without it 2160p and 1440p do (`Points::seeded`, rule 26 of the points design).
+  To change which resolutions DMM fetches afterwards, tick or untick "Never" beside them in the group "Points" of the Settings page.
+  A resolution on "Never" is not fetched, and any allowed release replaces the copies the library has of it (`docs/modules/upgrade.md`).
+  A database an earlier build stored a highest resolution in gets "Never" on the resolutions above that one at its first start, and its library is left as it is for a day (`docs/modules/settings.md`).
+  The start-up warning that names variables the stored settings differ from leaves this one out (`settings::env_differing`).
 - `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
   An explicit ISO code ignores spoken languages entirely).
   A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
@@ -110,7 +115,11 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Any other value goes through the same validation as `AUDIO_LANGUAGE`, and a rejected one falls back to `none`.
   A no-language code (`xx`/`zxx`, `probe::is_no_language`) is refused too and falls back to `none` with a warning (`SubReq::parse`).
   For the audio it turns the check off, but the probe's subtitle check has no such exemption, so taken as written it would reject and blacklist every release.
-- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — scoring preferences for HEVC and HDR/Dolby-Vision encodes.
+- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — whether HEVC and HDR/Dolby-Vision encodes earn points.
+  They seed the points of a new database: `PREFER_HEVC=false` gives HEVC 0 points where it otherwise has 15, and `PREFER_HDR=true` gives each HDR and Dolby Vision kind 4 where it otherwise has 0 (`Points::seeded`).
+  The points decide which release is fetched and which copy is served, replaced and removed (`docs/modules/points.md`), and no variable sets any other of them.
+  An admin sets them all in the group "Points" of the Settings page, each from -10,000 to 10,000 with a tick "Never", and the step, from 1 to 10,000 (`docs/modules/ui.md`).
+  The start-up warning that names variables the stored settings differ from leaves these two out, since they say only what a new database starts with (`settings::env_differing`).
 
 ### Library
 
@@ -137,11 +146,11 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 - `UPGRADE_INTERVAL_SECS` (default: 86400 = daily; `0`, or the boolean off-words `off`/`false`/`no`, disables; minimum 600 when non-zero; any other non-number keeps the daily default and warns that the engine is on, `config::parse_upgrade_interval`) — how often to run the quality-upgrade + full-season consolidation pass.
   On by default; set to `0` to disable entirely.
-- `UPGRADE_BUDGET_PER_TICK` (default: unset = no cap, minimum: 1) — cap on the owned titles re-scored per upgrade pass.
+- `UPGRADE_BUDGET_PER_TICK` (default: unset = no cap, minimum: 1) — cap on the owned titles looked at per upgrade pass.
   Unset, every pass visits every eligible title (see `docs/modules/upgrade.md` for the titles it skips): measured on the live library (312 titles), that is ~490 scrapes (~8 min at the 1 s scraper pacing), up to ~2,300 only if every multi-episode pack's sample episode had a better single-episode release, or had results that would improve each of the pack's other files (a season pack listed under the sample's query doesn't count: phases (1) and (2) drop a stream whose name plainly names several episodes before ranking, `upgrade::is_pack_stream`, and one that only turns out to be a pack when staged is staged once and the rest of the pack is skipped).
   A pack the sample's results improve nowhere costs one scrape; one whose sample's results promise an improvement costs one more for each episode they promise it to.
   The default used to be 20, which put a full rotation at ~16 days, so a copy the pass would replace (e.g. an SD Russian-dub pack serving an English show's episode) waited up to two weeks for its turn.
-  Either way titles needing attention go first (`upgrade::Attention`, judged on the `Verified` copies still in the provider account: first a file with the wrong sound, then an unchecked file, or a copy with no recorded quality or an unknown one, `release::is_unknown_quality`), each group least-recently-checked first; under a cap they get half of it (rounded down) and the rest goes to the least-recently-checked remaining titles (`upgrade::upgrade_batch`), so attention titles that never find a better copy can't starve the others.
+  Either way titles needing attention go first (`upgrade::Attention`, judged on the `Verified` copies still in the provider account: first a file with the wrong sound, then a file of a ruled-out kind the pass may replace, then an unchecked file, or a copy with no recorded quality or an unknown one, `points::is_unknown_quality`), each group least-recently-checked first; under a cap they get half of it (rounded down) and the rest goes to the least-recently-checked remaining titles (`upgrade::upgrade_batch`), so attention titles that never find a better copy can't starve the others.
   A title with no copy left in the account is stamped and takes no slot.
 - `UPGRADE_IDLE_SECS` (default: 300, minimum: 30) — seconds without a proxy read before a copy may be swapped, pruned or removed.
   The upgrade engine checks only the torrents a step changes (`ReadActivity::torrents_idle`): a swap or prune waits while a player has read, within the window, a torrent it deletes or takes an episode away from (`upgrade::copies_serving`: every owned copy of the affected episodes, or of the film, plus what their selection slots point at), and a title with a copy being read is skipped for that pass (cursor unchanged) while the pass moves on to the next title.
@@ -156,25 +165,16 @@ The first start writes the record whatever it lacks, so after a start that lacke
   The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset or blank now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
-  A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (quality first: resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`).
-  The languages read from the files come before quality: a copy with the wrong sound, or one nobody has read, makes no other redundant, and for a day after a language setting changed nothing is removed (`docs/modules/languages.md`).
+  A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (as many points or more, then a known resolution and source before an unknown one, then checked before unchecked; see `docs/modules/tasks.md`).
+  A file that DMM still has to read for its codec and picture costs no other copy and is not removed for its quality.
+  The languages read from the files come before quality: a copy with the wrong sound, or one nobody has read, makes no other redundant, and for a day after a language setting or the points changed nothing is removed (`docs/modules/languages.md`, `docs/modules/settings.md`).
   A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design) or is a set DMM could not split (ruling 23 of its plan).
   Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.
   A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.
   This flag doesn't govern the scan loop's same-hash duplicate deletion, which is always on (see `docs/modules/tasks.md`).
-  Nor does the dry run keep several copies of a film: an adopted movie upgrade replaces every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
+  Nor does the dry run keep several copies of a film: an adopted movie upgrade replaces every owned copy of the film, editions and dubs under the same TMDB id included, whatever this flag says.
   It prunes each torrent that held one unless rule 40 keeps it: a torrent another kept title needs, one added directly that holds a file DMM could not place or is a set DMM could not split, or one added directly whose files are unread unless its listing shows a single film (ruling 26, `upgrade::prunable_after_swap`).
   Only `UPGRADE_INTERVAL_SECS=0` stops that.
-- `ALLOW_RESOLUTION_DOWNGRADE` (default unset/`false`) — when `true`/`1`/`yes`/`on`, the upgrade engine may perform a **corrective downgrade**: when `MAX_RESOLUTION` is lowered below an owned copy, it replaces that above-ceiling copy with a ceiling-conforming CACHED release and prunes the higher-res copy (idle-gated, and only when such a replacement exists — a sole over-ceiling copy with no conforming cached release is kept).
-  It applies to engine-acquired copies (acquired under a previously-higher ceiling) and pre-existing account-mirror copies alike: a mirrored over-ceiling file has its real resolution recorded (older mirror records stored `quality: None` and are re-derived from their file names — see `docs/design/account-mirror.md`), so it is **never treated as unknown-lowest quality** — replacing it is always this gated corrective downgrade, except that a film or single episode with the wrong sound is replaced whatever this says (`docs/modules/upgrade.md`).
-  Default is a **dry-run** that only logs the planned downgrades (`upgrade: … would downgrade …`).
-  Pure quality upgrades are unaffected by this flag.
-  For a movie or a singleton episode it never goes below a within-ceiling resolution the title already owns, a copy whose source is untagged included (`upgrade::within_ceiling_floor`): owning a 2160p copy and an untagged 1080p copy under a 1080p ceiling, only a cached 1080p release replaces them, never a 720p one.
-  An over-ceiling season pack (`correct_over_ceiling_packs`) has no such floor: it is replaced by the best cached within-ceiling pack covering its episodes, whatever else the show owns.
-  Only the old pack is pruned, and the scan loop's selection repoint then moves a slot to any better within-ceiling copy the show already owns for that episode.
-  An over-ceiling pack the correction could not prune (`upgrade::prunable_after_swap`) is not corrected at all: one added directly that holds a file DMM could not place (rule 31), or one that holds a copy of another kept title (rule 40).
-  Pack correction skips it before scraping, since keeping it beside a replacement would stage another pack on every visit.
-  A pack DMM fetched that holds no other kept title is corrected like any other, a file DMM could not place included.
 
 ### Advanced
 
@@ -209,12 +209,15 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 ## Retired settings
 
-`config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
+`config::RETIRED_SETTINGS` names eight settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS`, `REMOVE_FINISHED_SHOWS` and `ALLOW_RESOLUTION_DOWNGRADE`.
 Each is ignored.
 Start-up logs one warning that names those of them set to a non-blank value, and carries on (`config::warn_retired_settings`).
 When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title now comes off its user's list and leaves the library after REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
 Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
 `WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
 Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
+`ALLOW_RESOLUTION_DOWNGRADE` let the upgrade engine replace the copies above the highest resolution.
+The engine now replaces every copy of a resolution on "Never" under the points on the Settings page.
+A database that still holds the switch, on or off, is read as if it did not.
 `REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
 Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.

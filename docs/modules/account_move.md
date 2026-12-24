@@ -95,7 +95,7 @@ When the record then names another provider or account than it did, the save is 
 
 ## Bringing the releases over
 
-The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
+The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`, and `Store::put_move_state` at the end of a run), every field of it and of `MoveItem` read with its default when it is missing.
 A state an earlier build stored with a count of copies of several films left in the old account reads without it (rule 43).
 A move therefore goes on after a restart: a new `AppState` over the same store goes on with the releases still waiting (rule 36).
 A row that is read but does not decode counts as no move, so it stops neither watchlist job nor the page, and the next move writes over it; each reading logs one error that names no value of it (`a_move_state_that_does_not_decode_counts_as_no_move`).
@@ -149,7 +149,7 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   A torrent with no copy to check, such as a season pack whose files all sit beside the show, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked (`a_torrent_with_no_copy_to_check_is_brought_over_unchecked`).
   A pack whose files are unread is checked by the first episode its record knows it holds, else by the first its listing names, and is unchecked only when the listing names none (`acquire::observe_checks_a_moved_unread_pack_by_its_first_episode`).
   As after any fetch, a title that was on a list when the run read the lists and whose last entry left while the add ran starts leaving; a title that waits for the designated user, or that only came along, starts none.
-  An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
+  An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`provider::refused_for_the_release`), gives the release up at once, and it is not asked for again (rule 33).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting, counts against the run's limit and counts one failed add, as a 401 or a 403 counted against the release does (below); the release's `MAX_FAILED_ADDS`th (3) failed add gives it up (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
 
@@ -187,6 +187,10 @@ What the rule gives:
 - A move ends, except in one case: three or more releases are left and every add is refused.
   Then it waits, as it must for an account whose subscription lapsed.
 
+While a release waits, the marks of its picks wait with it (ruling 159 of the points plan).
+When another copy of the film or episode reaches the new account first and takes the slot, the pick ends, as it does whenever another release takes its slot.
+A picked copy of a resolution on "Never" does not get the slot back from an allowed copy (`a_copy_that_arrives_before_a_pick_on_never_keeps_its_slot_in_another_account`).
+The picks of a release that is given up end in the write that notes it (`Store::put_move_state`, `the_pick_of_a_release_the_move_gives_up_ends`).
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, it counts as a copy coming in for every title its torrent holds (rule 45): the reconcile run fetches none of them and the episode monitor none of its shows (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`, `while_it_comes_in_it_counts_for_every_title_it_holds`).
 Once it is added, its `Pending` record holds them all, so a fetch for any of them finds it and adds nothing.

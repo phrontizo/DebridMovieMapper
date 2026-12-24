@@ -1,5 +1,6 @@
 use crate::config::{AudioReq, QualityPrefs};
 use crate::numbering::{NamedSeasons, Numbering};
+use crate::points::{AKind, Codec, Kinds, Picture, Resolution};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -17,13 +18,6 @@ pub struct RawCandidate {
     /// `hash_idx_from_url` tests), NOT dead flow to be wired into selection.
     pub file_idx: Option<usize>,
     pub file_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
-    Hevc,
-    Avc,
-    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +46,7 @@ impl Container {
 }
 
 /// Source/release tier. `Cam` covers cam/telesync/telecine/screener/R5/workprint/pre-DVD — these
-/// are hard-rejected (the quality floor). The rest rank by tier (REMUX > BluRay > WEB > HDTV).
+/// are hard-rejected (the quality floor). The points say how the rest rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Cam,
@@ -64,7 +58,8 @@ pub enum Source {
 }
 
 impl Source {
-    /// Ranking bonus by tier. `Cam` is rejected before this is consulted.
+    /// The number a stored quality records the source as (`points::Source::of_tier` reads it back).
+    /// `Cam` and `Other` have 0.
     pub fn tier_score(self) -> i64 {
         match self {
             Source::Remux => 8_000,
@@ -100,23 +95,48 @@ pub struct ReleaseInfo {
     pub info_hash: String,
     pub file_name: Option<String>,
     pub resolution: Option<u16>,
-    pub codec: Codec,
-    pub hdr: bool,
+    /// `None` when the name states no codec.
+    pub codec: Option<Codec>,
+    /// `None` when the name says nothing of the picture.
+    pub picture: Option<Picture>,
+    /// The picture is "with an HDR10 picture" for its disc alone: no name mentions HDR.
+    pub hdr10_from_disc: bool,
     pub languages: Vec<String>,
     pub size_bytes: Option<u64>,
     pub seeders: Option<u32>,
     pub cached: bool,
     pub container: Container,
     pub source: Source,
+    /// The quality of its file, when DMM read the release before (`languages::as_read`). The other
+    /// fields go on saying what its names say, which is what a record keeps of it.
+    pub read: Option<QualitySummary>,
+}
+
+impl ReleaseInfo {
+    /// The kinds its points are counted from (`points.rs`): its file's where DMM read it, else
+    /// those its names state.
+    pub fn kinds(&self) -> Kinds {
+        (self.read.as_ref()).map_or_else(|| self.named_kinds(), QualitySummary::kinds)
+    }
+
+    /// The kinds its names state.
+    fn named_kinds(&self) -> Kinds {
+        Kinds {
+            resolution: self.resolution.and_then(Resolution::of),
+            source: crate::points::Source::of_tier(self.source.tier_score()),
+            codec: self.codec,
+            picture: self.picture,
+        }
+    }
 }
 
 // An optional 2-3 digit framerate suffix (`(?:\d{2,3})?`) is tolerated after the `p` so a
 // framerate-glued token like "2160p60"/"1080p50" is still recognised as its base resolution.
 // There is NO trailing word-boundary: a token glued to a following letter/bit-depth marker
-// ("2160p10bit"/"2160pHDR"/"2160pHEVC") must still read as its base resolution, because `score`
-// lets a `resolution: None` release THROUGH the ceiling check, silently bypassing the
-// `MAX_RESOLUTION` hard-filter. A `\b` there (the prior form) made those tokens match nothing →
-// over-ceiling bypass. The LEADING `\b` is kept (rejecting "x2160p"), and only a literal `\d{3,4}p`
+// ("2160p10bit"/"2160pHDR"/"2160pHEVC") must still read as its base resolution, because
+// `hard_filter` lets a `resolution: None` release THROUGH, silently bypassing a "Never" on its
+// resolution. A `\b` there (the prior form) made those tokens match nothing → fetched all the same.
+// The LEADING `\b` is kept (rejecting "x2160p"), and only a literal `\d{3,4}p`
 // run is matched, so a glued suffix can only turn a would-be-`None` into the correct base
 // resolution — never mis-tag a non-resolution token (no real release name has such a token). The
 // `regex` crate has no lookahead, so this boundary-free form is the portable fix.
@@ -263,7 +283,7 @@ static TS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[ .\-_])ts[ .
 // explicit `web-dl`/`webrip`/etc. checks miss. Separator-bounded (start/end, space, `.`, `-` or `_`
 // on both sides; it only ever sees one line, so no `\n`) so it matches `WEB` as a standalone token
 // but not a substring of another word (`webrip` is handled explicitly; `spiderweb` won't match).
-// Without this, a bare-`WEB` release falls to `Source::Other` (tier 0) — scoring BELOW HDTV and
+// Without this, a bare-`WEB` release falls to `Source::Other`, counting as a source nobody knows and
 // blocking a legitimate HDTV→WEB upgrade. Like the bare cam words it is matched only in a line's
 // `tag_part`, so the title word in
 // `Charlotte's.Web.2006.720p.HDTV` doesn't make an HDTV release WEB. A show line's tag part still
@@ -296,11 +316,95 @@ static SUB_BEFORE_RE: LazyLock<Regex> =
 static SUB_SEP_ONLY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{SUB_SEP}$")).unwrap());
 
-// A separator-bounded Dolby-Vision `dv` token — matches `Movie.2160p.DV.HEVC` (dot-separated, the
-// common Torrentio form) as well as space-separated ` dv `, without false-positiving on words that
-// merely contain "dv". Bounded like `MULTI_RE`, `\n` included: it runs on the joined text too.
-static DV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[ ._\n-])dv(?:[ ._\n-]|$)").unwrap());
+// The tags of a codec or a picture that are short enough to occur inside a word (`DVDRip`, `DAV1D`)
+// count only as a token of their own. `\b` bounds one inside brackets too (`[DV HDR10]`, `[AV1]`).
+// It counts `_` as a word character, so these run on `parse`'s text with `_` mapped to `.`.
+static DV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bdv\b").unwrap());
+static HLG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bhlg\b").unwrap());
+static SDR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsdr\b").unwrap());
+static AV1_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bav1\b").unwrap());
+static ANOTHER_CODEC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:xvid|divx|mpeg-?2|vc-?1)\b").unwrap());
+// `H.265` and `H.264` however the letter and the number are joined (`H 265`, `H-265`). `h265` and
+// `h.265` also count inside a word (`DDP5.1H.265`), see `detect_codec`.
+static H265_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bh[ .-]?265\b").unwrap());
+static H264_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bh[ .-]?264\b").unwrap());
+// Dolby Vision written out, however its two words are joined, or as `DoVi` at the start of a word,
+// so that `DoViHDR10` counts and `Ludovic` does not.
+static DOLBY_VISION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"dolby[ .-]?vision|\bdovi").unwrap());
+
+/// The codec the (lowercased) name/description states.
+fn detect_codec(lower: &str) -> Option<Codec> {
+    let states_any = |tags: &[&str]| tags.iter().any(|tag| lower.contains(tag));
+    if states_any(&["x265", "h265", "h.265", "hevc"]) || H265_RE.is_match(lower) {
+        Some(Codec::Hevc)
+    } else if AV1_RE.is_match(lower) {
+        Some(Codec::Av1)
+    } else if states_any(&["x264", "h264", "h.264", "avc"]) || H264_RE.is_match(lower) {
+        Some(Codec::H264)
+    } else if ANOTHER_CODEC_RE.is_match(lower) {
+        Some(Codec::Another)
+    } else {
+        None
+    }
+}
+
+/// Whether the (lowercased) name/description says HDR10+. `hdr10p` is also the start of
+/// `hdr10plus`.
+fn says_hdr10_plus(lower: &str) -> bool {
+    lower.contains("hdr10+") || lower.contains("hdr10p")
+}
+
+/// The picture the (lowercased) name/description states, and whether it mentions HDR. Dolby Vision
+/// is "only" here, with another picture beside it as the mention: [`dolby_vision`] says which of the
+/// two it is, once every name has been read.
+fn detect_picture(lower: &str) -> (Option<Picture>, bool) {
+    // `hdr` is a substring test, so a glued `2160pHDR` still counts, run with the common tokens that
+    // contain it and say nothing of HDR removed first: `HDRip` (a plain HD rip), `HDRezka` (a
+    // Russian voice-over studio label) and `HDRemux` (a glued "HD Remux").
+    let text = lower
+        .replace("hdrip", " ")
+        .replace("hdrezka", " ")
+        .replace("hdrem", " ");
+    let picture = if says_hdr10_plus(&text) {
+        Some(Picture::Hdr10Plus)
+    } else if HLG_RE.is_match(&text) {
+        Some(Picture::Hlg)
+    } else if text.contains("hdr") {
+        Some(Picture::Hdr10)
+    } else if SDR_RE.is_match(&text) {
+        Some(Picture::Sdr)
+    } else {
+        None
+    };
+    if DOLBY_VISION_RE.is_match(&text) || DV_RE.is_match(&text) {
+        (Some(Picture::DolbyVisionOnly), picture.is_some())
+    } else {
+        (picture, !matches!(picture, None | Some(Picture::Sdr)))
+    }
+}
+
+/// `picture`, with Dolby Vision as what the file holds: "with an HDR10 picture" when a name
+/// mentions HDR, or when `source`, the nearest one its names give, is a BluRay or a Remux, whose
+/// discs always carry one, and "only" for any other (rule 13 of the points design).
+fn dolby_vision(
+    picture: Option<Picture>,
+    source: Option<crate::points::Source>,
+    mentions_hdr: bool,
+) -> Option<Picture> {
+    use crate::points::Source::{BluRay, Remux};
+    match picture? {
+        Picture::DolbyVisionOnly | Picture::DolbyVisionWithHdr10 => {
+            Some(if mentions_hdr || matches!(source, Some(BluRay | Remux)) {
+                Picture::DolbyVisionWithHdr10
+            } else {
+                Picture::DolbyVisionOnly
+            })
+        }
+        other => Some(other),
+    }
+}
 
 /// Classify the release source from its (lowercased) name/description.
 fn detect_source(lower: &str) -> Source {
@@ -351,16 +455,17 @@ fn explicit_web_tag(lower: &str) -> bool {
 
 /// Whether the WEB source [`parse`] reads in `name` rests on nothing but a bare `web` word, in a
 /// name that carries nothing else marking it as a release name: no year, SxxEyy or `Season N`
-/// anchor, no resolution, codec or other source tag, no explicit WEB tag (`WEB-DL`, `WEBRip`, a
-/// streaming code). A line with no anchor is all tag part, so a folder titled `Web of Lies` or
-/// `Web Therapy` parses as a WEB source; `selection::served_rank` reads such a folder as tagging no
-/// source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and `Show.WEB.x264-GRP` keep
-/// their WEB tag.
+/// anchor, no resolution, codec, picture or other source tag, no explicit WEB tag (`WEB-DL`,
+/// `WEBRip`, a streaming code). A line with no anchor is all tag part, so a folder titled `Web of
+/// Lies` or `Web Therapy` parses as a WEB source; `selection::served_quality` reads such a folder
+/// as tagging no source, as it does a folder's cam word. `Show.Complete.1080p.WEB` and
+/// `Show.WEB.x264-GRP` keep their WEB tag.
 pub(crate) fn web_source_is_a_title_word(name: &str) -> bool {
     let lower = name.replace('_', ".").to_ascii_lowercase();
     detect_source(&lower) == Source::Web
         && !explicit_web_tag(&lower)
         && !TAGS_START_RE.is_match(&lower)
+        && detect_picture(&lower).0.is_none()
         && QUALITY_TAG_RE
             .find_iter(&lower)
             .all(|tag| tag.as_str() == "web")
@@ -370,8 +475,8 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
     let text = format!("{}\n{}", c.name, c.description);
     // The regex crate's `\b` counts `_` as a word character, so in an underscore-separated name
     // (`Movie_2019_2160p_UHD_BluRay_x265`) every `\b`-bounded matcher below (the resolution, the cam
-    // and source tags, the language words) would read nothing, and a missing resolution passes the
-    // `MAX_RESOLUTION` ceiling. They read `tags`, the text with `_` mapped to `.` (as
+    // and source tags, the language words) would read nothing, and a missing resolution passes a
+    // "Never" on the one it leaves out. They read `tags`, the text with `_` mapped to `.` (as
     // `vfs::is_video_file` does). It has the same length, so match offsets stay valid. The size, the
     // seeders and the cached marker still read the original `text`.
     let tags = text.replace('_', ".");
@@ -379,7 +484,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
 
     // Prefer an explicit `\d{3,4}p` resolution over a bare `4k`/`uhd` tag REGARDLESS of position: a
     // plain leftmost `captures()` would read a "4K Remastered" tag preceding an actually-`1080p`
-    // release as 2160 (then wrongly exclude it under a 1080 ceiling). Take the first digit resolution
+    // release as 2160 (then wrongly exclude it with 2160p on "Never"). Take the first digit resolution
     // if any; otherwise fall back to a `4k`/`uhd` bareword → 2160.
     let resolution = {
         let mut digit_res = None;
@@ -397,30 +502,23 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         digit_res.or(if had_4k { Some(2160) } else { None })
     };
 
-    let codec = if lower.contains("x265")
-        || lower.contains("h265")
-        || lower.contains("h.265")
-        || lower.contains("hevc")
-    {
-        Codec::Hevc
-    } else if lower.contains("x264")
-        || lower.contains("h264")
-        || lower.contains("h.264")
-        || lower.contains("avc")
-    {
-        Codec::Avc
-    } else {
-        Codec::Other
-    };
-
-    // A substring test, so a glued `2160pHDR` still counts, run with the two common non-HDR tokens
-    // containing "hdr" removed first: `HDRip` (a plain HD rip) and `HDRezka` (a Russian voice-over
-    // studio label).
-    let hdr_text = lower.replace("hdrip", " ").replace("hdrezka", " ");
-    let hdr = hdr_text.contains("hdr")
-        || hdr_text.contains("dolby vision")
-        || hdr_text.contains("dovi")
-        || DV_RE.is_match(&hdr_text);
+    let source = detect_source(&lower);
+    let codec = detect_codec(&lower);
+    // The source of the file decides what its Dolby Vision is, and `source` is that of all the names
+    // together.
+    let (picture, mentions_hdr) = detect_picture(&lower);
+    let file = c
+        .file_name
+        .as_deref()
+        .map_or_else(NamedKinds::default, |name| {
+            NamedKinds::of_path(file_line(c).unwrap_or(name))
+        });
+    let mentions_hdr = mentions_hdr || file.mentions_hdr;
+    let nearest = file
+        .source
+        .or(crate::points::Source::of_tier(source.tier_score()));
+    let picture = dolby_vision(picture, nearest, mentions_hdr);
+    let hdr10_from_disc = picture == Some(Picture::DolbyVisionWithHdr10) && !mentions_hdr;
 
     let cached = CACHED_RE.is_match(&text) || text.contains('\u{26a1}');
 
@@ -453,10 +551,15 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         };
         Some((n * mult) as u64)
     };
+    // A bare size under `LEAST_BYTES` is an episode's in a pack's name (`x265.40MB`) and not the
+    // file's, which would put the pack last (`is_too_small`), so it is passed over.
     let size_bytes = SIZE_MARKED_RE
         .captures_iter(&text)
         .find_map(size_of)
-        .or_else(|| SIZE_RE.captures_iter(&text).find_map(size_of));
+        .or_else(|| {
+            let mut bare = SIZE_RE.captures_iter(&text).filter_map(size_of);
+            bare.find(|bytes| *bytes >= LEAST_BYTES)
+        });
 
     let seeders = SEED_RE
         .captures(&text)
@@ -466,7 +569,7 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
     // SEPARATOR-BOUNDED tokens (`\b…\b`), not raw substrings, so a longer word that merely *contains*
     // a language name doesn't inject a spurious code (e.g. "Germany" must not tag `ger`, "Frenchman"
     // must not tag `fre`, "Russell" must not tag `rus`). This mirrors the bounded `MULTI_RE`/`WEB_RE`
-    // matching and keeps the wrong-audio penalty in `score` honest.
+    // matching, so `wrong_audio_language` puts no release last for its title.
     //
     // A language word ADJACENT to a subtitle marker names a SUBTITLE language, not an audio one, and
     // is skipped — otherwise `[ENG SUB]` on a Japanese title would read as an English dub (inventing
@@ -507,12 +610,12 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
     }
     // Torrentio renders a release's languages as regional-indicator flag emoji (🇷🇺, 🇬🇧 / 🇮🇹).
     // A flag can also name a SUBTITLE language (a VOSTFR release shows 🇫🇷), so this only ever feeds
-    // the soft ranking penalty in `score` — never an exclusion; the probe remains the real gate.
+    // the order of the search results (`rank_key`), never an exclusion; the probe is the real gate.
     for code in flag_languages(&text) {
         push_lang(code);
     }
     // `multi` (multi-language) is matched as a SEPARATOR-BOUNDED token, not a raw substring, because
-    // its `mul` code is a WILDCARD in `score` (`|| l == "mul"` satisfies any required AUDIO_LANGUAGE).
+    // its `mul` code is a WILDCARD in `wrong_audio_language` (it satisfies any AUDIO_LANGUAGE).
     // A raw `contains("multi")` would mis-tag `MultiSubs`/`multichannel` as multi-language and let a
     // wrong-audio release escape the language penalty for a non-default `AUDIO_LANGUAGE` user. For the
     // same reason a `multi` directly followed by a WHOLE subtitle-marker token (Torrentio's `Multi
@@ -531,7 +634,6 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         .as_deref()
         .map(Container::from_name)
         .unwrap_or(Container::Other);
-    let source = detect_source(&lower);
 
     let name = c
         .description
@@ -549,39 +651,45 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         file_name: c.file_name.clone(),
         resolution,
         codec,
-        hdr,
+        picture,
+        hdr10_from_disc,
         languages,
         size_bytes,
         seeders,
         cached,
         container,
         source,
+        read: None,
     }
+}
+
+/// The path of the file the search result `c` plays, when that is only a part of the torrent.
+///
+/// Torrentio's description starts with the torrent's name. The path is then the next line, which
+/// ends in the file's name (`behaviorHints.filename`); otherwise the line of seeders and size
+/// follows.
+fn file_line(c: &RawCandidate) -> Option<&str> {
+    let line = c.description.lines().nth(1)?;
+    (line.rsplit('/').next() == c.file_name.as_deref()).then_some(line)
 }
 
 /// Whether the search result `c` shows that its torrent holds several films (rule 35): it names a
 /// file inside the torrent whose name and the torrent's name clean to different titles.
 ///
-/// Torrentio's description starts with the torrent's name. When the file the result plays is only
-/// a part of the torrent, the next line is that file's path, which ends in the file's name
-/// (`behaviorHints.filename`); otherwise the line of seeders and size follows. A result with no
-/// such line names no file inside the torrent and shows no set, whatever its file is called: a
-/// single film's file is often named in another language than its torrent, or shorter. The file's
-/// own name is cleaned, not its folder's or the torrent's, so a numbered film of a collection
-/// (`22 - Quantum of solace.mkv`) is read as itself. A file smaller than a feature
+/// A result with no [`file_line`] names no file inside the torrent and shows no set, whatever its
+/// file is called: a single film's file is often named in another language than its torrent, or
+/// shorter. The file's own name is cleaned, not its folder's or the torrent's, so a numbered film
+/// of a collection (`22 - Quantum of solace.mkv`) is read as itself. A file smaller than a feature
 /// (`acquire::FEATURE_MIN_BYTES`, by the result's `💾` size, which is the file's own on such a
 /// line) is an extra Torrentio lists apart, such as `The Making of …`, and shows nothing.
 pub fn search_result_shows_a_set(c: &RawCandidate) -> bool {
     let Some(file_name) = c.file_name.as_deref() else {
         return false;
     };
-    let mut lines = c.description.lines();
-    let (Some(torrent_name), Some(file_path)) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    if file_path.rsplit('/').next() != Some(file_name) {
+    if file_line(c).is_none() {
         return false;
     }
+    let torrent_name = c.description.lines().next().unwrap_or_default();
     if parse(c)
         .size_bytes
         .is_some_and(|bytes| bytes < crate::acquire::FEATURE_MIN_BYTES)
@@ -659,12 +767,13 @@ const LANG_WORDS: &[(&str, &str)] = &[
     ("hin", "hin"),
     ("ukr", "ukr"),
     // `multi` is intentionally NOT here — it's matched separator-bounded via `MULTI_RE` (see `parse`)
-    // because its `mul` code is a wildcard in `score`. Subtitle-only markers (`vostfr`, `napisy`,
-    // `subs`) are deliberately absent too: they say nothing about the AUDIO language.
+    // because its `mul` code is a wildcard in `wrong_audio_language`. Subtitle-only markers
+    // (`vostfr`, `napisy`, `subs`) are deliberately absent too: they say nothing about the AUDIO
+    // language.
 ];
 
 /// Torrentio's regional-indicator flags, keyed by the 2-letter country code they spell, mapped to
-/// the ISO 639-2/B code(s) of that country's language (the form `score` compares against). A flag
+/// the ISO 639-2/B code(s) of that country's language ([`wrong_audio_language`]'s form). A flag
 /// Torrentio uses for several languages maps to all of them: 🇮🇳 stands for Hindi, Tamil or Telugu
 /// audio (and other Indian languages), so it satisfies a requirement for any of them while still
 /// marking a release as a dub for, say, an English title.
@@ -752,171 +861,64 @@ static LANG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"\b({alt})\b")).unwrap()
 });
 
-/// The dominant score term: a release already present/cached on the provider outranks any uncached
-/// one. Named so `QualitySummary::mark_cached` can keep a stored score consistent with `score()`.
-pub const CACHED_BONUS: i64 = 1_000_000;
-
-/// Score a release against prefs. `None` = excluded by a hard rule (resolution ceiling,
-/// cam/telesync source, or an uncached zero-seeder release). Higher is better.
-///
-/// Weight hierarchy (by magnitude): cached availability dominates (1_000_000); then resolution
-/// (`height * 100`, so up to ~216k) — note this intentionally outweighs the source-tier band
-/// (1_000–8_000), since a candidate is only ever scored after the `MAX_RESOLUTION` hard-filter, so
-/// "higher resolution within the allowed ceiling" wins over a lower-resolution higher-tier release;
-/// then source tier (1_000–8_000). The remaining preference bonuses are ADDITIVE and combine into
-/// the weighted sum rather than forming a strictly-descending tie-break chain: HEVC (+5_000), HDR
-/// (+3_000), verifiable container (+2_000), bitrate (up to +3_000), seeders (up to +2_000) — so,
-/// e.g., the HEVC bonus can outweigh a one-step source-tier difference, and bitrate can outweigh the
-/// container bonus. See the body for exact magnitudes and the `AUDIO_LANGUAGE`-mismatch penalty.
-/// [`rank`] does not sort on this sum alone: it orders by the cached, resolution and language terms
-/// first and puts a tagged source before an untagged one within them.
-pub fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<i64> {
-    // Quality floor: never acquire a cam / telesync / telecine / screener / R5 / workprint source.
-    if r.source == Source::Cam {
-        return None;
-    }
-    // A release with no parsed resolution is let through rather than excluded (don't
-    // blindly drop potentially-valid releases the scraper failed to tag).
-    if let Some(res) = r.resolution {
-        if res > prefs.max_resolution.height() {
-            return None;
-        }
-    }
-    // An uncached release with zero seeders cannot download — ignore it entirely so the engine
-    // never burns an acquire attempt on a dead torrent (nor leaves a "checking" magnet behind).
-    // Cached releases are exempt: already on the provider, so live peers are irrelevant.
-    if not_ready_no_seeders(r) {
-        return None;
-    }
-    let mut s = coarse_score(r, prefs);
-    s += r.source.tier_score();
-    if prefs.prefer_hevc && r.codec == Codec::Hevc {
-        s += 5_000;
-    }
-    if prefs.prefer_hdr && r.hdr {
-        s += 3_000;
-    }
-    if r.container.is_verifiable() {
-        s += 2_000;
-    }
-    s += (r.seeders.unwrap_or(0).min(1000) as i64) * 2;
-    if let Some(sz) = r.size_bytes {
-        // Penalise fake/sample (<50 MB) and absurd (>80 GB) files. The lower bound targets ACTUAL
-        // samples — a few-second clip is tens of MB — rather than "short" content: a 300 MB floor
-        // wrongly penalised legitimate short TV episodes (e.g. a ~22-min 720p episode) and short
-        // films, which `monitor_episodes` acquires per-episode, deprioritising a perfectly valid
-        // small release below a larger one. The upper bound is generous so a legitimate REMUX
-        // (often 25–40 GB at 1080p — our top source tier) isn't penalised.
-        if !(50_000_000..=80_000_000_000).contains(&sz) {
-            s -= 4_000;
-        } else {
-            // Prefer higher bitrate (larger file) at a given resolution/source — a tiebreaker
-            // capped well below the codec/source weights so it never overrides them.
-            s += (sz / 1_000_000_000).min(15) as i64 * 200; // up to +3000 at ≥15 GB
-        }
-    }
-    Some(s)
+/// What keeps a release from being fetched whatever its points are (rule 9 of the points design),
+/// in the order [`hard_filter`] asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardFilter {
+    /// A cam, telesync, telecine, screener, R5 or workprint.
+    Cam,
+    /// An admin gave this kind "Never".
+    RuledOut(AKind),
+    /// The debrid service does not hold it ready and nobody shares it, so it cannot be fetched.
+    NotReadyNoSeeders,
 }
 
-/// [`score`]'s last hard filter: a release the debrid service does not hold ready and nobody
-/// shares cannot be fetched.
+/// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
+/// or says nothing of a kind, is not dropped for it: many good releases leave it out. A resolution
+/// known only from the size of the image of a file read before drops it too.
+pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
+    if r.source == Source::Cam {
+        Some(HardFilter::Cam)
+    } else if let Some(kind) = prefs.points.ruled_out(&r.kinds()) {
+        Some(HardFilter::RuledOut(kind))
+    } else if not_ready_no_seeders(r) {
+        Some(HardFilter::NotReadyNoSeeders)
+    } else {
+        None
+    }
+}
+
+/// [`hard_filter`]'s last question.
 fn not_ready_no_seeders(r: &ReleaseInfo) -> bool {
     !r.cached && r.seeders == Some(0)
 }
 
-/// Whether the resolution cap is the only hard filter that drops `r` under `prefs`: [`score_parts`]
-/// drops it for being above the cap, and it is no camera recording and is ready or shared, which
-/// are dropped whatever the cap. Such a release is the one an admin may pick anyway (rule 17 of
-/// the numbering design). A release above 2160p, the highest cap, is dropped by the cap alone
-/// under every cap, and [`QualitySummary::of_owned`] gives it the lowest score.
-pub(crate) fn dropped_for_the_cap_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
-    matches!(
-        score_parts(r, prefs),
-        Err(HardFilter::AboveMaxResolution(_))
-    ) && !not_ready_no_seeders(r)
+/// Whether only what an admin set drops `r` under `prefs`, "Never" for one of its kinds: it is no
+/// camera recording, and is ready or shared. Such a release is the one an admin may pick anyway
+/// (rule 32 of the points design).
+pub(crate) fn dropped_by_settings_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+    matches!(hard_filter(r, prefs), Some(HardFilter::RuledOut(_))) && !not_ready_no_seeders(r)
 }
 
-/// The hard filter that keeps a release out of [`score`], in the order `score` applies them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HardFilter {
-    Cam,
-    AboveMaxResolution(u16),
-    NotReadyNoSeeders,
-}
-
-/// One term of [`score`], in the order it adds them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Part {
-    Ready,
-    Resolution(u16),
-    WrongAudio,
-    Source(Source),
-    Hevc,
-    Hdr,
-    Container,
-    Seeders(u32),
-    Size(u64),
-}
-
-/// A term of [`score`] and the points it adds, negative for a penalty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScorePart {
-    pub part: Part,
-    pub points: i64,
-}
-
-/// [`score`] taken apart for the release list's "How it scored": each term that applies to `r`, in
-/// the order `score` adds them, whose points sum to `score`; or the hard filter that drops it.
-pub(crate) fn score_parts(
-    r: &ReleaseInfo,
-    prefs: &QualityPrefs,
-) -> Result<Vec<ScorePart>, HardFilter> {
-    if r.source == Source::Cam {
-        return Err(HardFilter::Cam);
-    }
-    if let Some(res) = r.resolution {
-        if res > prefs.max_resolution.height() {
-            return Err(HardFilter::AboveMaxResolution(res));
+/// What decides between two releases of equal points and an equally known source (rule 11 of the
+/// points design): 2,000 for a file DMM can check, up to 2,000 for those who share it, and up to
+/// 3,000 for its size. It never decides a replacement.
+fn among_equals(r: &ReleaseInfo) -> i64 {
+    let checkable = if r.container.is_verifiable() {
+        2_000
+    } else {
+        0
+    };
+    let shared = i64::from(r.seeders.unwrap_or(0).min(1000)) * 2;
+    let size = match r.size_bytes {
+        None => 0,
+        // The upper bound leaves room for a Remux of 40 GB.
+        Some(bytes) if (LEAST_BYTES..=80_000_000_000).contains(&bytes) => {
+            (bytes / 1_000_000_000).min(15) as i64 * 200
         }
-    }
-    if not_ready_no_seeders(r) {
-        return Err(HardFilter::NotReadyNoSeeders);
-    }
-    let mut parts = Vec::new();
-    let mut add = |part, points| parts.push(ScorePart { part, points });
-    if r.cached {
-        add(Part::Ready, CACHED_BONUS);
-    }
-    if let Some(res) = r.resolution {
-        add(Part::Resolution(res), res as i64 * 100);
-    }
-    if wrong_audio_language(r, prefs) {
-        add(Part::WrongAudio, -50_000);
-    }
-    if r.source != Source::Other {
-        add(Part::Source(r.source), r.source.tier_score());
-    }
-    if prefs.prefer_hevc && r.codec == Codec::Hevc {
-        add(Part::Hevc, 5_000);
-    }
-    if prefs.prefer_hdr && r.hdr {
-        add(Part::Hdr, 3_000);
-    }
-    if r.container.is_verifiable() {
-        add(Part::Container, 2_000);
-    }
-    if let Some(seeders) = r.seeders {
-        add(Part::Seeders(seeders), seeders.min(1000) as i64 * 2);
-    }
-    if let Some(sz) = r.size_bytes {
-        let points = if (50_000_000..=80_000_000_000).contains(&sz) {
-            (sz / 1_000_000_000).min(15) as i64 * 200
-        } else {
-            -4_000
-        };
-        add(Part::Size(sz), points);
-    }
-    Ok(parts)
+        Some(_) => -4_000,
+    };
+    checkable + shared + size
 }
 
 /// What the search result `c` holds of the title searched: `Film` when no episode was searched;
@@ -981,23 +983,7 @@ fn named_seasons(
     })
 }
 
-/// `score`'s coarse terms: cached availability, resolution and the wrong-`AUDIO_LANGUAGE` penalty.
-/// The source tier and the additive bonuses make up the rest of the score. [`rank`] orders by this
-/// first, so the source tie-break it applies within one coarse group never crosses a cached,
-/// resolution or language difference.
-fn coarse_score(r: &ReleaseInfo, prefs: &QualityPrefs) -> i64 {
-    let mut s: i64 = 0;
-    if r.cached {
-        s += CACHED_BONUS;
-    }
-    s += r.resolution.unwrap_or(0) as i64 * 100;
-    if wrong_audio_language(r, prefs) {
-        s -= 50_000;
-    }
-    s
-}
-
-/// Whether `r` carries [`score`]'s wrong-`AUDIO_LANGUAGE` penalty under `prefs`: it names (or flags)
+/// Whether the name of `r` gives only sound in languages `prefs` does not want: it names (or flags)
 /// audio languages and none of them — nor a `mul` multi-audio tag — satisfies a CONCRETE requirement:
 /// one language (`Lang`), or any of several (`AnyOf` — `Original` resolved against the title's TMDB
 /// original + spoken languages by `with_resolved_audio`). A raw `Original` has no per-title context,
@@ -1026,15 +1012,24 @@ pub fn wrong_audio_language(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
         .any(|l| l == "mul" || wants.iter().any(|w| crate::probe::lang_eq(l, w)))
 }
 
-/// The candidates [`score`] accepts, best first. Ordered by `score`'s coarse terms
-/// ([`coarse_score`]: cached, resolution, the language penalty), then a tagged source before an
-/// untagged one (`Source::Other`), then the full score. Within one coarse group a release with no
-/// source tag therefore ranks below every tagged one, whatever its bonuses: it is recorded with
-/// source tier 0, which the upgrade pass treats as unknown quality ([`is_unknown_quality`]) and
-/// replaces with any known release at its resolution, so acquiring it over a tagged release would
-/// only download the title twice. Across coarse groups the order is `score`'s, bar a resolution
-/// gap small enough for the tier and bonuses to overturn (576p against 720p): there the higher
-/// resolution ranks first.
+/// The least a file of a film or an episode can hold: a sample is tens of MB, and an episode of 22
+/// minutes in 720p can be under 300 MB.
+const LEAST_BYTES: u64 = 50_000_000;
+
+/// Whether the file of `r` is known to be under [`LEAST_BYTES`], so a sample or a fake whatever its
+/// name promises. A short film can be that small, so it is not dropped.
+pub(crate) fn is_too_small(r: &ReleaseInfo) -> bool {
+    r.size_bytes.is_some_and(|bytes| bytes < LEAST_BYTES)
+}
+
+/// Whether `r` comes after every other release as ready as it is, and never takes the place of a
+/// copy: its name gives only other languages ([`wrong_audio_language`], rule 10 of the points
+/// design), or its file is too small to be one ([`is_too_small`], ruling 33 of the points plan).
+pub(crate) fn comes_last(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
+    wrong_audio_language(r, prefs) || is_too_small(r)
+}
+
+/// The candidates no hard filter drops ([`hard_filter`]), best first by [`rank_key`].
 pub fn rank(candidates: Vec<ReleaseInfo>, prefs: &QualityPrefs) -> Vec<ReleaseInfo> {
     let mut scored: Vec<(RankKey, ReleaseInfo)> = candidates
         .into_iter()
@@ -1044,37 +1039,208 @@ pub fn rank(candidates: Vec<ReleaseInfo>, prefs: &QualityPrefs) -> Vec<ReleaseIn
     scored.into_iter().map(|(_, r)| r).collect()
 }
 
-/// [`rank`]'s order key, higher first: [`coarse_score`], then whether the source is tagged, then
-/// the full [`score`]. A total order (a plain tuple), so a sort by it is well defined.
-pub(crate) type RankKey = (i64, bool, i64);
+/// The one order of search results, the greater first (rules 9 to 11 of the points design): ready
+/// at the debrid service, not one that [`comes_last`], the points, a known source, and then
+/// [`among_equals`].
+pub(crate) type RankKey = (bool, bool, i64, bool, i64);
 
-/// The key [`rank`] orders `r` by under `prefs`, or `None` when [`score`] rejects it. The upgrade
-/// engine's pack ranker orders by it too, so a pack it stages is the one acquisition would pick.
+/// The key [`rank`] orders `r` by under `prefs`, or `None` when a hard filter drops it. The upgrade
+/// engine orders what it finds by it too, so it stages the release acquisition would fetch.
 pub(crate) fn rank_key(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<RankKey> {
-    let s = score(r, prefs)?;
-    Some((coarse_score(r, prefs), r.source != Source::Other, s))
+    if hard_filter(r, prefs).is_some() {
+        return None;
+    }
+    let kinds = r.kinds();
+    Some((
+        r.cached,
+        !comes_last(r, prefs),
+        prefs.points.total(&kinds),
+        kinds.source.is_some(),
+        among_equals(r),
+    ))
+}
+
+/// What names say of a file's codec and picture: one name, or several read together
+/// ([`NamedKinds::or`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NamedKinds {
+    pub codec: Option<Codec>,
+    pub picture: Option<Picture>,
+    /// One of the names says HDR10+, whatever the picture is.
+    pub hdr10_plus: bool,
+    /// One of the names mentions HDR, Dolby Vision aside.
+    mentions_hdr: bool,
+    /// The source the nearest name that gives one gives.
+    source: Option<crate::points::Source>,
+}
+
+impl NamedKinds {
+    /// What the names on the path of a file say: its own, then those of its folders, the nearest
+    /// first (rule 15 of the points design).
+    pub fn of_path(path: &str) -> Self {
+        path.rsplit('/')
+            .filter(|name| !name.is_empty())
+            .map(Self::of_name)
+            .reduce(Self::or)
+            .unwrap_or_default()
+    }
+
+    fn of_name(name: &str) -> Self {
+        let lower = name.replace('_', ".").to_ascii_lowercase();
+        let (picture, mentions_hdr) = detect_picture(&lower);
+        // `Web of Lies` is a title.
+        let source = (!web_source_is_a_title_word(name))
+            .then(|| crate::points::Source::of_tier(detect_source(&lower).tier_score()))
+            .flatten();
+        NamedKinds {
+            codec: detect_codec(&lower),
+            picture: dolby_vision(picture, source, mentions_hdr),
+            hdr10_plus: says_hdr10_plus(&lower),
+            mentions_hdr,
+            source,
+        }
+    }
+
+    /// What the name of the release `r` says.
+    pub fn of_release(r: &ReleaseInfo) -> Self {
+        Self::of_kinds(r.named_kinds(), r.hdr10_from_disc)
+    }
+
+    /// What the quality `q`, which holds what the names of its release said, says.
+    pub fn of_quality(q: &QualitySummary) -> Self {
+        Self::of_kinds(q.kinds(), q.hdr10_from_disc)
+    }
+
+    fn of_kinds(kinds: Kinds, hdr10_from_disc: bool) -> Self {
+        NamedKinds {
+            codec: kinds.codec,
+            picture: kinds.picture,
+            hdr10_plus: kinds.picture == Some(Picture::Hdr10Plus),
+            mentions_hdr: !hdr10_from_disc
+                && !matches!(
+                    kinds.picture,
+                    None | Some(Picture::Sdr | Picture::DolbyVisionOnly)
+                ),
+            source: kinds.source,
+        }
+    }
+
+    /// Whether the picture is "with an HDR10 picture" for its disc alone, as
+    /// [`QualitySummary::hdr10_from_disc`] records it.
+    pub fn hdr10_from_disc(&self) -> bool {
+        self.picture == Some(Picture::DolbyVisionWithHdr10) && !self.mentions_hdr
+    }
+
+    /// These names, and `farther` for what they leave out.
+    ///
+    /// The nearest name that says anything of the picture gives it. What Dolby Vision is comes from
+    /// all of them ([`dolby_vision`]): from a mention of HDR in any (ruling 13 of the points plan),
+    /// and else from the nearest source, so a farther BluRay says nothing of a WEB file.
+    pub fn or(self, farther: Self) -> Self {
+        let source = self.source.or(farther.source);
+        let mentions_hdr = self.mentions_hdr || farther.mentions_hdr;
+        NamedKinds {
+            codec: self.codec.or(farther.codec),
+            picture: dolby_vision(self.picture.or(farther.picture), source, mentions_hdr),
+            hdr10_plus: self.hdr10_plus || farther.hdr10_plus,
+            mentions_hdr,
+            source,
+        }
+    }
 }
 
 /// A compact, serialisable snapshot of a release's quality, recorded on `TitleCopy` at acquire
 /// time so the upgrade engine can compare a fresh candidate against what we own without
 /// re-parsing the provider listing. All primitives (no enum serde needed); `source_tier` is
 /// `Source::tier_score()`, so a larger value is a higher tier.
+///
+/// Its points are never stored (rule 30 of the points design): `points.rs` works them out from
+/// [`Self::kinds`] whenever they are used. The stored form still holds a `score`, without which the
+/// build before the points cannot read a record ([`score_of_the_build_before`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(into = "Stored")]
 pub struct QualitySummary {
     pub cached: bool,
     pub source_tier: i64,
     pub resolution: u16,
-    pub score: i64,
     /// The release's audio/subtitle tracks could NOT be checked: `observe` accepted it on a probe
     /// `Accept` (an unreadable container — `.avi`, an MP4 whose `moov` couldn't be read — or no
     /// tracks), or it is an account-mirror copy whose file isn't MKV/MP4 (the schema-v8 migration
     /// backfills it for existing records a `selection` entry serves from such a file).
-    /// `is_target_improvement` lets an equal-quality cached release
+    /// `points::improvement` lets an equal-quality cached release
     /// replace such a copy, and the upgrade pass only ever adopts a probe `Pass`, so an unchecked
     /// copy is swapped for a checked one and never the reverse. `false` (the serde default) for a
     /// record persisted before the flag existed.
     #[serde(default)]
     pub unverified: bool,
+    /// The codec the names state, or the file itself on a quality `languages.rs` judged. `None`
+    /// when nothing states one, and on a record written before it was read, which the quality
+    /// backfill then fills.
+    #[serde(default)]
+    pub codec: Option<Codec>,
+    /// The picture, found as the codec is.
+    #[serde(default)]
+    pub picture: Option<Picture>,
+    /// [`ReleaseInfo::hdr10_from_disc`] of the release's name: a file of it whose own name gives
+    /// another source is then in Dolby Vision only. `false` on a record written before.
+    #[serde(default)]
+    pub hdr10_from_disc: bool,
+    /// The resolution the size of the image gives where no name gives one (rule 15), on a quality
+    /// `languages.rs` judged. Apart from `resolution`, which holds what a name gives.
+    #[serde(skip)]
+    pub image_resolution: Option<Resolution>,
+    /// The file still has to be read for its picture (rule 19), on a quality `languages.rs` judged.
+    /// `points::Rank::due` asks it.
+    #[serde(skip)]
+    pub kinds_due: bool,
+}
+
+/// A [`QualitySummary`] as a record holds it.
+#[derive(serde::Serialize)]
+struct Stored {
+    cached: bool,
+    source_tier: i64,
+    resolution: u16,
+    score: i64,
+    unverified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codec: Option<Codec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture: Option<Picture>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hdr10_from_disc: bool,
+}
+
+/// The score the build before the points works out from what a record holds of `q`: 1,000,000 when
+/// it is ready, the tier of its source, 100 for each line of its resolution and 5,000 for HEVC. That
+/// build adds up to 7,000 for the container, the size and the sharers, and 3,000 for HDR where it is
+/// told to, which no record says. It compares copies by the number, so 0 would let it replace a copy
+/// this build wrote with a worse one after a roll back (ruling 32 of the points plan). This build
+/// never reads it.
+fn score_of_the_build_before(q: &QualitySummary) -> i64 {
+    let ready = if q.cached { 1_000_000 } else { 0 };
+    let hevc = if q.codec == Some(Codec::Hevc) {
+        5_000
+    } else {
+        0
+    };
+    ready + q.source_tier + i64::from(q.resolution) * 100 + hevc
+}
+
+impl From<QualitySummary> for Stored {
+    fn from(q: QualitySummary) -> Self {
+        let score = score_of_the_build_before(&q);
+        Stored {
+            cached: q.cached,
+            source_tier: q.source_tier,
+            resolution: q.resolution,
+            score,
+            unverified: q.unverified,
+            codec: q.codec,
+            picture: q.picture,
+            hdr10_from_disc: q.hdr10_from_disc,
+        }
+    }
 }
 
 impl QualitySummary {
@@ -1103,254 +1269,72 @@ impl QualitySummary {
         }
     }
 
-    /// Snapshot a candidate's quality. Always `unverified: false` — the caller sets the flag from
-    /// the probe verdict once the release has actually been checked (or couldn't be).
-    pub fn of(r: &ReleaseInfo, prefs: &QualityPrefs) -> Self {
+    /// The kinds its points are counted from (`points.rs`).
+    pub fn kinds(&self) -> Kinds {
+        Kinds {
+            resolution: Resolution::of(self.resolution).or(self.image_resolution),
+            source: crate::points::Source::of_tier(self.source_tier),
+            codec: self.codec,
+            picture: self.picture,
+        }
+    }
+
+    /// The quality of a release or a file by its names, whatever would keep it from being fetched
+    /// ([`hard_filter`]): a file of a resolution on "Never" keeps its own, so that it is never
+    /// mistaken for one nothing is known of. A cam and an untagged source have tier 0. Always
+    /// `unverified: false`: the caller sets the flag from the probe verdict once the file has been
+    /// checked, or could not be. What a record keeps of a fetched release, whose files are each
+    /// judged by their own readings beside it.
+    pub fn of(r: &ReleaseInfo) -> Self {
+        let named = NamedKinds::of_release(r);
         QualitySummary {
             cached: r.cached,
             source_tier: r.source.tier_score(),
             resolution: r.resolution.unwrap_or(0),
-            score: score(r, prefs).unwrap_or(i64::MIN),
-            unverified: false,
+            codec: named.codec,
+            picture: named.picture,
+            hdr10_from_disc: r.hdr10_from_disc,
+            ..Self::default()
         }
     }
 
-    /// The baseline for an owned copy with NO recorded quality (`quality: None`): unknown on both
-    /// axes, so [`is_unknown_quality`] holds and it ranks below every known quality (see
-    /// [`quality_rank`]). `cached: true` — an owned copy is in the account — so only a KNOWN-quality
-    /// cached candidate improves on it ([`is_target_improvement`]), never another unknown one.
+    /// The quality of the release `r`, which a search found, for a comparison with a copy: that of
+    /// its names, or with the kinds of its file where DMM read it before ([`ReleaseInfo::read`]).
+    pub fn of_candidate(r: &ReleaseInfo) -> Self {
+        let Some(read) = &r.read else {
+            return Self::of(r);
+        };
+        // The resolution of its image stands for the one no name gives.
+        let of_the_image = read.image_resolution.map_or(0, Resolution::height);
+        QualitySummary {
+            cached: r.cached,
+            unverified: false,
+            resolution: match read.resolution {
+                0 => of_the_image,
+                named => named,
+            },
+            kinds_due: false,
+            image_resolution: None,
+            ..read.clone()
+        }
+    }
+
+    /// The baseline for an owned copy with NO recorded quality (`quality: None`), or for one that
+    /// sets no bar, such as a copy with the wrong sound: nothing of it is known, so any ready
+    /// release whose resolution and source are known improves on it
+    /// ([`crate::points::improvement`]).
     pub fn unknown() -> Self {
         QualitySummary {
             cached: true,
-            source_tier: 0,
-            resolution: 0,
-            score: i64::MIN,
-            unverified: false,
+            ..Self::default()
         }
     }
 
-    /// Snapshot an OWNED file's quality for comparison, bypassing the acquisition hard filters that
-    /// make [`score`] return `None`: a file ABOVE the resolution ceiling keeps its real resolution
-    /// (scored as if the ceiling were the maximum, 2160p) instead of being dropped — so an
-    /// over-ceiling copy is never mistaken for unknown-lowest and stays under the corrective-downgrade
-    /// rules; a cam source keeps tier 0 (unknown-lowest); an untagged axis stays 0 (unknown). Equal to
-    /// [`QualitySummary::of`] for any release `score` accepts. Used for account-mirror copies, whose
-    /// quality is derived from the file name rather than a scraped release.
-    pub fn of_owned(r: &ReleaseInfo, prefs: &QualityPrefs) -> Self {
-        let uncapped = QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P2160,
-            ..prefs.clone()
-        };
-        QualitySummary {
-            score: score(r, prefs)
-                .or_else(|| score(r, &uncapped))
-                .unwrap_or(i64::MIN),
-            ..QualitySummary::of(r, prefs)
-        }
-    }
-
-    /// Mark this owned release as now present/cached on the provider — used when an UNCACHED torrent
-    /// finishes downloading (so its acquire-time snapshot recorded `cached: false`). Flips `cached`
-    /// AND adds [`CACHED_BONUS`] to `score` so the stored summary matches what `score()` would yield
-    /// for a cached release. Both are required: `is_target_improvement` short-circuits to "any cached
-    /// candidate is an upgrade" while `!current.cached`, and its fallback compares `score` — so a
-    /// stale `cached:false` (or a score missing the bonus) would let the upgrade engine replace this
-    /// working copy with a LOWER-quality cached release and delete it. Idempotent.
+    /// Mark this owned release as now ready at the debrid service: used when a torrent that was not
+    /// ready when it was fetched has finished downloading.
     pub fn mark_cached(&mut self) {
-        if !self.cached {
-            self.cached = true;
-            self.score = self.score.saturating_add(CACHED_BONUS);
-        }
+        self.cached = true;
     }
-}
-
-/// Whether `q` is UNKNOWN quality — ranked LOW wherever qualities are compared (dedup
-/// keep-priority, upgrade baselines, consolidation): its resolution or source tier is 0 (that axis
-/// untagged). A known RESOLUTION still stays a floor: an unknown copy is below every known quality
-/// at its resolution, never below a lower-resolution one ([`quality_rank`]), and the upgrade pass
-/// only replaces it with a known release at or above that resolution ([`is_target_improvement`]).
-/// A copy with NO recorded quality is unknown too ([`QualitySummary::unknown`]). The one exception
-/// is a copy whose resolution is ABOVE `ceiling` (`MAX_RESOLUTION`): its resolution is known and
-/// higher than anything acquisition would fetch, so it is never unknown-lowest — replacing it is a
-/// corrective downgrade, gated by `ALLOW_RESOLUTION_DOWNGRADE`, whatever its source tier.
-pub fn is_unknown_quality(q: &QualitySummary, ceiling: u16) -> bool {
-    q.resolution <= ceiling && (q.resolution == 0 || q.source_tier == 0)
-}
-
-/// A copy's quality rank, compared field by field (the derived `Ord`): resolution, then source
-/// tier, then checked before unchecked (`unverified` — tracks that could not be read). An untagged
-/// axis is 0, so UNKNOWN quality ([`is_unknown_quality`]) is the lowest at its resolution — a known
-/// source beats an untagged one — but a KNOWN resolution stays a floor: a 1080p copy with an
-/// untagged source outranks a 720p WEB copy, so dedup never trades a known resolution down. An
-/// untagged resolution (0) is the lowest of all, and no recorded quality is below everything.
-/// Score is deliberately NOT part of it: two copies with the same rank are the same quality. The
-/// ceiling plays no part — a copy above `MAX_RESOLUTION` is never ranked down for it (the
-/// corrective downgrade is the upgrade engine's job, under `ALLOW_RESOLUTION_DOWNGRADE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct QualityRank {
-    pub resolution: u16,
-    pub source_tier: i64,
-    pub checked: bool,
-}
-
-/// The [`QualityRank`] of an owned copy's recorded quality (`None` = nothing recorded = the lowest).
-pub fn quality_rank(q: Option<&QualitySummary>) -> QualityRank {
-    match q {
-        Some(q) => QualityRank {
-            resolution: q.resolution,
-            source_tier: q.source_tier,
-            checked: !q.unverified,
-        },
-        None => QualityRank {
-            resolution: 0,
-            source_tier: 0,
-            checked: false,
-        },
-    }
-}
-
-/// The direction of a beneficial swap under the current prefs, or `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Improvement {
-    None,
-    Upgrade,
-    Downgrade,
-}
-
-/// Whether swapping `current` -> `candidate` moves the owned copy toward the ideal under `prefs`,
-/// and in which direction. Generalises the plain upgrade-only comparison to also fire a CORRECTIVE
-/// DOWNGRADE when `current` is above the ceiling (its `effective_score` is penalised, so a
-/// within-ceiling cached `candidate` now scores higher even at a lower raw resolution).
-///
-/// A `candidate` reaching this function has already passed `score()`'s hard filter, so it is always
-/// within the ceiling; its effective score equals its raw score. An `Upgrade` is a strict score gain
-/// plus a category jump: a higher resolution (any tier — resolution dominates), or a higher source
-/// tier at the same resolution (never a tier drop for a bonus). Convergence: within a fixed ceiling
-/// every accepted swap strictly increases the owned effective score (bounded) => no flip-flop — the
-/// one equal-score case, replacing an `unverified` copy, adopts only a probe-checked release, so the
-/// new copy is verified and that rule cannot fire for it again.
-///
-/// UNKNOWN quality ([`is_unknown_quality`]) is the lowest: within the ceiling an unknown current is
-/// improved by any known cached candidate at or above its resolution when that is tagged (scores
-/// ignored — a known resolution stays a floor, so a 1080p copy with an untagged source is never
-/// traded for 720p), and a known current is never improved by an unknown candidate within the
-/// ceiling. Replacing an unknown copy records a known one, so that rule fires at most once per slot
-/// (converges). The one exception: an over-ceiling current is corrected by any within-ceiling
-/// candidate with a tagged resolution, its source untagged included (a corrective `Downgrade`).
-/// `upgrade::rank_changes` orders a tagged source first at each resolution (`rank_key`), so such a
-/// release is adopted only when no tagged one at its resolution qualifies; the next pass may then
-/// upgrade it once.
-pub fn is_target_improvement(
-    current: &QualitySummary,
-    candidate: &QualitySummary,
-    prefs: &QualityPrefs,
-) -> Improvement {
-    if !candidate.cached {
-        return Improvement::None;
-    }
-    if !current.cached {
-        return Improvement::Upgrade;
-    }
-    // Unknown quality ranks below every known quality ([`is_unknown_quality`]). For a WITHIN-ceiling
-    // current that decides the comparison outright, scores ignored: an unknown current is improved by
-    // ANY known-quality cached within-ceiling candidate (the upgrade pass adopts it only on a probe
-    // `Pass`) that keeps its resolution when that is tagged — a known resolution stays a floor, so
-    // this ungated path never trades resolution down — and never by an unknown one; a known current
-    // is never "improved" by an unknown candidate. The swap records the adopted release's known
-    // quality, so the next visit compares two known copies under the rules below — it converges. An
-    // over-ceiling current is never unknown (its known resolution is above the ceiling) and falls
-    // through to the corrective-downgrade rules.
-    let ceiling = prefs.max_resolution.height();
-    if current.resolution <= ceiling {
-        let candidate_known =
-            !is_unknown_quality(candidate, ceiling) && candidate.resolution <= ceiling;
-        if is_unknown_quality(current, ceiling) {
-            let keeps_resolution =
-                current.resolution == 0 || candidate.resolution >= current.resolution;
-            return if candidate_known && keeps_resolution {
-                Improvement::Upgrade
-            } else {
-                Improvement::None
-            };
-        }
-        if !candidate_known {
-            return Improvement::None;
-        }
-    }
-    let cur = effective_score(current, prefs);
-    let cand = effective_score(candidate, prefs);
-    // An owned copy whose tracks could never be checked (`unverified`) is replaced by ANY cached
-    // candidate at the same-or-better effective score and same-or-higher resolution — no category
-    // jump needed. The upgrade pass only adopts a candidate whose probe PASSES, so this trades an
-    // unchecked copy for a checked one at no quality cost; the replacement is recorded verified, so
-    // the rule can't fire again for it (converges). `resolution >=` keeps it from ever trading
-    // resolution (and, since an over-ceiling `current` can't be matched by a within-ceiling
-    // candidate, leaves the corrective-downgrade direction below untouched).
-    if current.unverified && cand >= cur && candidate.resolution >= current.resolution {
-        return Improvement::Upgrade;
-    }
-    if cand <= cur {
-        return Improvement::None;
-    }
-    // At the SAME resolution, require a HIGHER source tier: a marginal same-tier bitrate/HEVC/HDR/
-    // seeder wobble never triggers a swap, and neither does a LOWER tier that out-scores the owned
-    // copy on those additive bonuses (e.g. WEB x265 over BluRay x264: HEVC's +5k beats the 3k tier
-    // gap). Trading the tier for a bonus would also disagree with full-season consolidation, which
-    // judges "no regression" on tier + resolution alone: a show's singles swapped down a tier could
-    // be folded back into the lower-tier pack phase (a2) had split them from, and split again, every
-    // visit. With this rule every upgrade of a verified copy (the unverified rule above aside — and
-    // the upgrade pass only adopts verified copies) raises the resolution, or the tier at the same
-    // resolution: a move no show pass reverses.
-    if candidate.resolution == current.resolution && candidate.source_tier <= current.source_tier {
-        return Improvement::None;
-    }
-    if candidate.resolution < current.resolution {
-        // A lower-resolution candidate is only ever a CORRECTIVE downgrade — and only when `current`
-        // actually sits ABOVE the ceiling. Within the ceiling we never trade resolution for a
-        // higher tier/bonus (a within-ceiling copy can be out-scored at a lower resolution when it
-        // carries e.g. a wrong-audio penalty; that must NOT prune the higher-res copy). Guarding on
-        // the ceiling keeps `rank_changes`'s direction-homogeneous assumption true: an over-ceiling
-        // `current` yields only `Downgrade`s, a within-ceiling `current` only `Upgrade`s.
-        //
-        // Additionally require the candidate to carry a KNOWN resolution (`> 0`). `score()` lets an
-        // untagged release (`resolution == None` -> `0`) through its ceiling filter, so an untagged
-        // candidate is NOT proven within the ceiling — and a corrective downgrade DELETES the known
-        // over-ceiling copy. Adopting an unverifiable-resolution release could leave us still over the
-        // ceiling and record a within-ceiling `resolution: 0` lie. Skip it (`None`): the sole
-        // over-ceiling copy is then kept, matching "no conforming replacement -> keep". A `None` here
-        // is filtered by `rank_changes`, so direction-homogeneity is preserved (the remaining
-        // `Downgrade`s all carry a tagged, provably-within-ceiling resolution).
-        if current.resolution > prefs.max_resolution.height() && candidate.resolution > 0 {
-            Improvement::Downgrade
-        } else {
-            Improvement::None
-        }
-    } else {
-        Improvement::Upgrade
-    }
-}
-
-/// Ceiling-aware score for an OWNED copy. Within the ceiling it is `q.score` unchanged; ABOVE the
-/// ceiling it is heavily penalised so a within-ceiling cached release always outscores it (enabling
-/// a corrective downgrade), and a more-over-ceiling copy scores below a less-over-ceiling one (so the
-/// worst offender is corrected first). Both properties hold UNCONDITIONALLY, regardless of source
-/// tier or bonuses. Used ONLY by the upgrade comparison — `score()`'s hard above-ceiling filter
-/// (acquisition) is deliberately untouched.
-pub fn effective_score(q: &QualitySummary, prefs: &QualityPrefs) -> i64 {
-    let ceiling = prefs.max_resolution.height();
-    if q.resolution <= ceiling {
-        return q.score;
-    }
-    // Penalise by the amount over the ceiling at a per-unit rate that dominates the entire
-    // non-resolution score range (source tier <= 8k, additive bonuses <= ~15k, the up-to-50k
-    // language penalty). This makes both properties hold UNCONDITIONALLY, regardless of tier/bonus:
-    //   * every over-ceiling copy sits far below any within-ceiling cached release, and
-    //   * a more-over-ceiling copy always scores below a less-over-ceiling one (worst offender first).
-    // Saturating arithmetic mirrors `mark_cached` and avoids underflow on an i64::MIN sentinel score.
-    const OVER_CEILING_PENALTY_PER_UNIT: i64 = 100_000;
-    let over = (q.resolution as i64) - ceiling as i64;
-    q.score
-        .saturating_sub(over.saturating_mul(OVER_CEILING_PENALTY_PER_UNIT))
 }
 
 #[cfg(test)]
@@ -1375,12 +1359,22 @@ mod tests {
 
     fn prefs() -> QualityPrefs {
         QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
-            prefer_hevc: true,
-            prefer_hdr: false,
+            points: Default::default(),
         }
+    }
+
+    /// [`prefs`] with no resolution on "Never".
+    fn all_allowed() -> QualityPrefs {
+        let mut prefs = prefs();
+        prefs.points.turn_limit(MaxResolution::P2160);
+        prefs
+    }
+
+    /// A release's place in the order, `None` for one a hard filter drops.
+    fn score(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<RankKey> {
+        rank_key(r, prefs)
     }
 
     fn raw(name: &str, desc: &str, hash: &str, file: Option<&str>) -> RawCandidate {
@@ -1441,7 +1435,7 @@ mod tests {
 
     /// The regex crate's `\b` counts `_` as a word character, so the separator-bounded tag
     /// matchers read nothing in an underscore-separated name: no resolution (which lets a release
-    /// through the `MAX_RESOLUTION` ceiling), no cam source (past the cam floor), no language. A
+    /// past a "Never" on its own), no cam source (past the cam floor), no language. A
     /// name line without its own quality label (another addon than Torrentio) relies on them.
     #[test]
     fn underscore_separated_tags_are_read() {
@@ -1480,8 +1474,8 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(1080));
-        assert_eq!(r.codec, Codec::Hevc);
-        assert!(r.hdr);
+        assert_eq!(r.codec, Some(Codec::Hevc));
+        assert_eq!(r.picture, Some(Picture::Hdr10));
         assert_eq!(r.size_bytes, Some((8.4 * 1_000_000_000.0) as u64));
         assert_eq!(r.seeders, Some(42));
         assert!(r.cached);
@@ -1519,10 +1513,10 @@ mod tests {
     }
 
     #[test]
-    fn framerate_suffixed_resolution_is_still_parsed_and_ceiling_filtered() {
-        // A framerate-glued resolution token ("2160p60") must still be read as 2160 so the
-        // MAX_RESOLUTION hard-filter can exclude it — otherwise `resolution: None` lets an
-        // over-ceiling 4K release through the ceiling check (see `score`). The clean Torrentio
+    fn framerate_suffixed_resolution_is_still_parsed_and_filtered() {
+        // A framerate-glued resolution token ("2160p60") must still be read as 2160 so "Never" on
+        // 2160p can exclude it — otherwise `resolution: None` lets a 4K release through the hard
+        // filter (see `score`). The clean Torrentio
         // `name` line is deliberately omitted here so only the description-side token is available.
         let c = raw(
             "Torrentio",
@@ -1532,17 +1526,17 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(2160), "2160p60 must parse as 2160");
-        // Excluded at a 1080 ceiling.
+        // Excluded with 2160p on "Never".
         assert_eq!(score(&r, &prefs()), None);
     }
 
     #[test]
-    fn letter_glued_resolution_token_is_still_parsed_and_ceiling_filtered() {
+    fn letter_glued_resolution_token_is_still_parsed_and_filtered() {
         // A resolution token glued directly to a following bit-depth/HDR/codec marker
-        // ("2160p10bit", "2160pHDR", "2160pHEVC") must still read as 2160 so the MAX_RESOLUTION
-        // hard-filter can exclude it. The old trailing word-boundary made such tokens match nothing
-        // (`resolution: None`), and `score` lets a None-resolution release THROUGH the ceiling — the
-        // same over-ceiling bypass the framerate-suffix case fixed, but for a glued LETTER. The clean
+        // ("2160p10bit", "2160pHDR", "2160pHEVC") must still read as 2160 so "Never" on 2160p can
+        // exclude it. The old trailing word-boundary made such tokens match nothing
+        // (`resolution: None`), and `score` lets a None-resolution release THROUGH — the same
+        // bypass the framerate-suffix case fixed, but for a glued LETTER. The clean
         // Torrentio `name` line is omitted so only the glued description-side token is available.
         for token in ["2160p10bit", "2160pHDR", "2160pHEVC"] {
             let c = raw(
@@ -1556,7 +1550,7 @@ mod tests {
             assert_eq!(
                 score(&r, &prefs()),
                 None,
-                "{token} must be excluded at a 1080 ceiling"
+                "{token} must be excluded with 2160p on Never"
             );
         }
     }
@@ -1571,14 +1565,14 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(2160));
-        assert_eq!(r.codec, Codec::Avc);
-        assert!(!r.hdr);
+        assert_eq!(r.codec, Some(Codec::H264));
+        assert_eq!(r.picture, None);
         assert!(!r.cached);
         assert_eq!(r.container, Container::Mp4);
     }
 
     #[test]
-    fn score_prefers_verifiable_container_and_hevc() {
+    fn a_container_dmm_can_check_and_hevc_come_first() {
         // Vary ONE axis at a time — the old single mkv(x265)>avi(x264) assertion passed if EITHER the
         // container OR the HEVC bonus existed, masking a regression in the other.
         // (a) Container only: same codec (x265), .mkv (verifiable) vs .avi (not).
@@ -1588,12 +1582,16 @@ mod tests {
             score(&mkv, &prefs()).unwrap() > score(&avi, &prefs()).unwrap(),
             "a verifiable container (.mkv) must outscore a non-verifiable (.avi) at equal codec"
         );
-        // (b) Codec only: same container (.mkv), HEVC (x265) vs AVC (x264).
-        let hevc = parse(&raw("T\n1080p", "A.1080p.x265", "h3", Some("A.1080p.mkv")));
-        let avc = parse(&raw("T\n1080p", "A.1080p.x264", "h4", Some("A.1080p.mkv")));
+        // (b) Codec only: same container (.mkv), HEVC (x265) vs AVC (x264), of a known source, as a
+        // codec beside an unknown one earns nothing (rule 7 of the points design).
+        let web = |codec: &str, hash: &str| {
+            let name = format!("A.1080p.WEB.{codec}");
+            parse(&raw("T\n1080p", &name, hash, Some("A.1080p.mkv")))
+        };
+        let (hevc, avc) = (web("x265", "h3"), web("x264", "h4"));
         assert!(
             score(&hevc, &prefs()).unwrap() > score(&avc, &prefs()).unwrap(),
-            "HEVC must outscore AVC at equal container (PREFER_HEVC default true)"
+            "HEVC must rank above AVC at equal container"
         );
     }
 
@@ -1611,11 +1609,10 @@ mod tests {
     }
 
     /// A release whose name tags no source (`Source::Other`) is recorded with source tier 0, which
-    /// the upgrade pass treats as unknown quality and replaces with any known release at its
-    /// resolution. The HEVC bonus (+5k) outweighs the WEB tier (3k), so ranking on score alone
-    /// added the untagged x265 encode, and the next upgrade pass swapped it for the WEB release
-    /// acquisition had ranked below it. At the same cached state, resolution and language state a
-    /// tagged source ranks first.
+    /// the upgrade pass treats as unknown quality and replaces with any known release of as many
+    /// points. Counted by its codec alone, the untagged x265 encode would be added, and the next
+    /// upgrade pass would swap it for the WEB release below it. So such a release counts as the
+    /// lowest in every other row (rule 7 of the points design).
     #[test]
     fn rank_puts_a_tagged_source_above_an_untagged_one_at_the_same_resolution() {
         let untagged = parse(&raw(
@@ -1632,10 +1629,8 @@ mod tests {
         ));
         assert_eq!(untagged.source, Source::Other, "premise: no source tag");
         assert_eq!(web.source, Source::Web);
-        assert!(
-            score(&untagged, &prefs()).unwrap() > score(&web, &prefs()).unwrap(),
-            "premise: the HEVC bonus out-scores the WEB tier"
-        );
+        assert_eq!(untagged.codec, Some(Codec::Hevc), "premise: a better codec");
+        assert_eq!(web.codec, Some(Codec::H264));
         let ranked = rank(vec![untagged.clone(), web.clone()], &prefs());
         assert_eq!(ranked[0].info_hash, "hweb", "the tagged source ranks first");
         // Input order doesn't matter.
@@ -1643,12 +1638,11 @@ mod tests {
         assert_eq!(ranked[0].info_hash, "hweb");
     }
 
-    /// The tagged-source tie-break never crosses `score`'s coarse terms: a higher resolution, or a
-    /// cached release, still ranks above a tagged one.
+    /// A known source does not make up for what comes before it: a higher resolution, whose points
+    /// are far more, or a release that is ready, still ranks above a tagged one.
     #[test]
     fn rank_keeps_resolution_and_cache_above_the_source_tie_break() {
-        let mut p = prefs();
-        p.max_resolution = MaxResolution::P2160;
+        let p = all_allowed();
         let untagged_2160 = parse(&raw("t", "Film.2160p.x264\nRD+", "h2160", Some("F.mkv")));
         let remux_1080 = parse(&raw(
             "t",
@@ -1685,12 +1679,11 @@ mod tests {
         assert_eq!(ranked, ["h2160", "hremux", "h1080", "h720", "hunc"]);
     }
 
-    /// The wrong-`AUDIO_LANGUAGE` penalty keeps its weight across resolutions: it is one of the
-    /// coarse terms `rank` orders by first, exactly as in `score`.
+    /// Rule 10 of the points design: among releases that are ready, one whose name gives only other
+    /// languages comes after every one that does not, whatever its points.
     #[test]
-    fn rank_keeps_the_language_penalty_order_across_resolutions() {
-        let mut p = prefs();
-        p.max_resolution = MaxResolution::P2160;
+    fn another_language_comes_last_among_the_ready() {
+        let mut p = all_allowed();
         p.audio = AudioReq::Lang("eng".to_string());
         let wrong_2160 = parse(&raw(
             "t",
@@ -1704,11 +1697,11 @@ mod tests {
             "hr1080",
             Some("F.mkv"),
         ));
-        let ranked = rank(vec![right_1080, wrong_2160], &p);
-        assert_eq!(
-            ranked[0].info_hash, "hw2160",
-            "a wrong-language 2160p still outranks a 1080p, as its score does"
-        );
+        // Not ready, in the right language: after every ready one.
+        let not_ready = parse(&raw("t", "Film.2160p.REMUX.x265", "hnot", Some("F.mkv")));
+        let ranked = rank(vec![not_ready, wrong_2160, right_1080], &p);
+        let order: Vec<&str> = ranked.iter().map(|r| r.info_hash.as_str()).collect();
+        assert_eq!(order, ["hr1080", "hw2160", "hnot"]);
 
         let wrong_1080 = parse(&raw(
             "t",
@@ -2007,7 +2000,8 @@ mod tests {
         // tag must not cancel the Korean audio tag's penalty.
         let kor = s("Movie.2020.KOREAN.1080p.WEB-DL.ENG.SUB", &en).unwrap();
         let plain = s("Movie.2020.1080p.WEB-DL", &en).unwrap();
-        assert!(plain - kor >= 50_000, "kor={kor} plain={plain}");
+        assert_eq!((plain.1, kor.1), (true, false));
+        assert!(plain > kor, "kor={kor:?} plain={plain:?}");
     }
 
     #[test]
@@ -2022,9 +2016,10 @@ mod tests {
         ));
         let web = parse(&raw("t", "Show.S01E04.1080p.WEB", "h2", Some("Show.mkv")));
         let (rus_s, web_s) = (score(&rus, &p).unwrap(), score(&web, &p).unwrap());
+        assert_eq!((rus_s.1, web_s.1), (false, true));
         assert!(
-            web_s - rus_s >= 50_000,
-            "a Rus-tagged release must take the wrong-audio penalty: rus={rus_s} web={web_s}"
+            web_s > rus_s,
+            "a Rus-tagged release must come after: rus={rus_s:?} web={web_s:?}"
         );
     }
 
@@ -2083,7 +2078,8 @@ mod tests {
             en_s, un_s,
             "a spoken-language release must not be penalised"
         );
-        assert!(un_s - de_s >= 50_000, "de={de_s} untagged={un_s}");
+        assert_eq!((un_s.1, de_s.1), (true, false));
+        assert!(un_s > de_s, "de={de_s:?} untagged={un_s:?}");
     }
 
     #[test]
@@ -2121,7 +2117,7 @@ mod tests {
             Some("A.mkv"),
         ));
         // A legitimate short episode/film (150 MB) is NOT sample-penalised: it sits in the valid
-        // band, so it scores ~4000 higher than a true 20 MB sample (both have ~0 bitrate bonus).
+        // band, so it ranks above a true 20 MB sample of the same points.
         let short_ep = parse(&raw(
             "t",
             "A.1080p.x265\n\u{1f4be} 150 MB",
@@ -2131,7 +2127,7 @@ mod tests {
         assert!(score(&normal, &prefs()).unwrap() > score(&tiny, &prefs()).unwrap());
         assert!(score(&normal, &prefs()).unwrap() > score(&absurd, &prefs()).unwrap());
         assert!(
-            score(&short_ep, &prefs()).unwrap() - score(&tiny, &prefs()).unwrap() >= 4_000,
+            among_equals(&short_ep) - among_equals(&tiny) >= 4_000,
             "a 150 MB short episode must avoid the sample penalty that a 20 MB clip incurs"
         );
         // Higher bitrate (larger) preferred at the same resolution/source…
@@ -2386,53 +2382,40 @@ mod tests {
     }
 
     #[test]
-    fn quality_summary_of_captures_score_and_fallbacks() {
-        // (a) A normal in-ceiling cached release: real score (not the sentinel), resolution + tier set.
-        let normal = QualitySummary::of(
-            &parse(&raw(
-                "Torrentio\n1080p",
-                "Movie.2025.1080p.BluRay.x265\nRD+",
-                "h",
-                Some("Movie.mkv"),
-            )),
-            &prefs(),
-        );
+    fn quality_summary_of_captures_the_kinds_and_fallbacks() {
+        // (a) A normal in-ceiling cached release: resolution + tier set.
+        let normal = QualitySummary::of(&parse(&raw(
+            "Torrentio\n1080p",
+            "Movie.2025.1080p.BluRay.x265\nRD+",
+            "h",
+            Some("Movie.mkv"),
+        )));
         assert!(normal.cached, "RD+ marks it cached");
         assert_eq!(normal.resolution, 1080);
         assert!(normal.source_tier > 0, "BluRay is a known tier");
-        assert_ne!(
-            normal.score,
-            i64::MIN,
-            "an acceptable release has a real score"
-        );
 
-        // (b) An EXCLUDED release (above the P1080 ceiling) → `score` is None → `of` records the
-        // i64::MIN sentinel, which `is_target_improvement`'s strict `>` comparison relies on.
-        let excluded = QualitySummary::of(
-            &parse(&raw(
-                "Torrentio\n2160p",
-                "Movie.2025.2160p.BluRay.x265\nRD+",
-                "h",
-                Some("Movie.mkv"),
-            )),
-            &prefs(),
-        );
+        // (b) An EXCLUDED release (above the P1080 ceiling) keeps its resolution, and improves on
+        // nothing, not even on a copy nothing is known of.
+        let excluded = QualitySummary::of(&parse(&raw(
+            "Torrentio\n2160p",
+            "Movie.2025.2160p.BluRay.x265\nRD+",
+            "h",
+            Some("Movie.mkv"),
+        )));
+        assert_eq!(excluded.resolution, 2160);
         assert_eq!(
-            excluded.score,
-            i64::MIN,
-            "an above-ceiling release scores the sentinel, never an upgrade target"
+            crate::points::improvement(&QualitySummary::unknown(), &excluded, &prefs()),
+            crate::points::Improvement::None,
+            "an above-ceiling release is never an upgrade target"
         );
 
         // (c) An untagged-resolution release → the `unwrap_or(0)` fallback yields resolution 0.
-        let untagged = QualitySummary::of(
-            &parse(&raw(
-                "Torrentio",
-                "Movie.BluRay.x265\nRD+",
-                "h",
-                Some("Movie.mkv"),
-            )),
-            &prefs(),
-        );
+        let untagged = QualitySummary::of(&parse(&raw(
+            "Torrentio",
+            "Movie.BluRay.x265\nRD+",
+            "h",
+            Some("Movie.mkv"),
+        )));
         assert_eq!(untagged.resolution, 0, "no resolution token → 0");
     }
 
@@ -2472,7 +2455,7 @@ mod tests {
     fn bare_web_source_tag_is_web_not_other() {
         // The canonical scene `WEB` tag (no `-DL`/`Rip`) must classify as Source::Web, not Other —
         // otherwise it scores BELOW HDTV at the same resolution and blocks a legitimate HDTV→WEB
-        // upgrade (`is_target_improvement` needs the candidate's tier > the owned tier).
+        // upgrade (`points::improvement` needs the candidate's tier > the owned tier).
         for name in [
             "Show.S01E01.1080p.WEB.H264-GROUP",
             "Show S01E01 1080p WEB x264",
@@ -2546,24 +2529,25 @@ mod tests {
 
     #[test]
     fn meaningful_upgrade_requires_cached_category_jump() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
         let owned_web_1080_cached = QualitySummary {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 1,
             unverified: false,
+            ..Default::default()
         };
         // uncached candidate is never an upgrade
         let cand_uncached = QualitySummary {
             cached: false,
             source_tier: 8_000,
             resolution: 2160,
-            score: 9,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_uncached, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_uncached, &prefs()),
             Improvement::None
         );
         // cached, higher tier → upgrade
@@ -2571,11 +2555,11 @@ mod tests {
             cached: true,
             source_tier: 8_000,
             resolution: 1080,
-            score: 5,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_remux, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_remux, &prefs()),
             Improvement::Upgrade
         );
         // cached, same tier + same resolution → NOT an upgrade (marginal)
@@ -2583,11 +2567,11 @@ mod tests {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 999,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_web_1080_cached, &cand_same, &prefs()),
+            improvement(&owned_web_1080_cached, &cand_same, &prefs()),
             Improvement::None
         );
         // cached, higher resolution (within the P1080 ceiling — a fresh 720p owned copy) → upgrade
@@ -2595,79 +2579,80 @@ mod tests {
             cached: true,
             source_tier: 3_000,
             resolution: 720,
-            score: 1,
             unverified: false,
+            ..Default::default()
         };
         let cand_1080 = QualitySummary {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 2,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_720, &cand_1080, &prefs()),
+            improvement(&owned_720, &cand_1080, &prefs()),
             Improvement::Upgrade
         );
-        // owned uncached → any cached candidate upgrades it
+        // An owned copy recorded before it was ready is replaced by the step more alone, as any copy
+        // (rule 18 of the points design).
         let owned_uncached = QualitySummary {
             cached: false,
             source_tier: 6_000,
             resolution: 1080,
-            score: 0,
             unverified: false,
+            ..Default::default()
         };
         assert_eq!(
-            is_target_improvement(&owned_uncached, &cand_same, &prefs()),
+            improvement(&owned_uncached, &cand_same, &prefs()),
+            Improvement::None
+        );
+        assert_eq!(
+            improvement(&owned_uncached, &cand_remux, &prefs()),
             Improvement::Upgrade
         );
     }
 
     #[test]
-    fn meaningful_upgrade_follows_score_no_flip_flop_no_cross_axis_strand() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
-        // A P2160 ceiling keeps every candidate here (up to 2160p) within-ceiling, so
-        // `effective_score` reduces to the plain `score` — matching the ceiling-unaware upgrade
-        // comparison this test was originally written against.
-        let prefs = QualityPrefs {
-            max_resolution: MaxResolution::P2160,
-            ..prefs()
-        };
-        // Realistic scores: cached(1_000_000) + tier + resolution*100 (resolution dominates).
+    fn meaningful_upgrade_follows_the_points_no_flip_flop_no_cross_axis_strand() {
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
+        // No candidate here (up to 2160p) is on "Never".
+        let prefs = all_allowed();
+        // With the starting points a step of the resolution counts more than any source.
         let bluray_720 = QualitySummary {
             cached: true,
             source_tier: 6_000, // BluRay
             resolution: 720,
-            score: 1_078_000,
             unverified: false,
+            ..Default::default()
         };
         let web_1080 = QualitySummary {
             cached: true,
             source_tier: 3_000, // Web
             resolution: 1080,
-            score: 1_111_000,
             unverified: false,
+            ..Default::default()
         };
         let remux_1080 = QualitySummary {
             cached: true,
             source_tier: 8_000, // Remux
             resolution: 1080,
-            score: 1_116_000,
             unverified: false,
+            ..Default::default()
         };
         let web_2160 = QualitySummary {
             cached: true,
             source_tier: 3_000,
             resolution: 2160,
-            score: 1_219_000,
             unverified: false,
+            ..Default::default()
         };
 
         // Legitimate cross-axis upgrade: 720p BluRay → 1080p WEB scores higher (resolution wins),
         // so the engine prefers it — must be an upgrade (a no-regression-on-both-axes rule would
         // wrongly strand the library on the 720p BluRay).
         assert_eq!(
-            is_target_improvement(&bluray_720, &web_1080, &prefs),
+            improvement(&bluray_720, &web_1080, &prefs),
             Improvement::Upgrade,
             "higher-scored cross-axis (720p BluRay → 1080p WEB) must upgrade"
         );
@@ -2675,61 +2660,59 @@ mod tests {
         // No flip-flop on the 2160p WEB ↔ 1080p REMUX pair: only the score-increasing direction
         // qualifies, so it converges to 2160p WEB and never oscillates.
         assert_eq!(
-            is_target_improvement(&remux_1080, &web_2160, &prefs),
+            improvement(&remux_1080, &web_2160, &prefs),
             Improvement::Upgrade,
             "1080p REMUX → 2160p WEB is the higher-scored direction → upgrade (converge)"
         );
         assert_eq!(
-            is_target_improvement(&web_2160, &remux_1080, &prefs),
+            improvement(&web_2160, &remux_1080, &prefs),
             Improvement::None,
             "2160p WEB → 1080p REMUX is a score downgrade → NOT an upgrade (no flip-flop)"
         );
 
-        // Same tier + resolution, higher score (bitrate wobble) → NOT an upgrade (no churn).
+        // Less than the step more, here for the codec → NOT an upgrade (no churn).
         let web_1080_marginal = QualitySummary {
-            cached: true,
-            source_tier: 3_000,
-            resolution: 1080,
-            score: 1_111_500, // slightly higher than web_1080 but same tier+res
-            unverified: false,
+            codec: Some(Codec::Hevc),
+            ..web_1080.clone()
         };
         assert_eq!(
-            is_target_improvement(&web_1080, &web_1080_marginal, &prefs),
+            improvement(&web_1080, &web_1080_marginal, &prefs),
             Improvement::None,
-            "marginal same-tier-same-resolution score wobble is not an upgrade"
+            "less than the step more is not an upgrade"
         );
     }
 
+    /// Rules 4 and 18 of the points design: at the same resolution the starting points let no codec
+    /// make up for a lower source, though an admin's may.
     #[test]
-    fn same_resolution_lower_tier_is_never_an_upgrade_even_when_it_scores_higher() {
-        use super::{is_target_improvement, Improvement, QualitySummary};
-        // At the same resolution only a HIGHER source tier is a category jump. A lower-tier release
-        // can out-score the owned copy on the additive bonuses (HEVC's +5k beats BluRay's +3k tier
-        // gap over WEB), but swapping to it would trade the source tier for a bonus: full-season
-        // consolidation (tier + resolution only) could then fold the singles back into a lower-tier
-        // pack that phase (a2) splits again — a cycle through all three show passes.
+    fn same_resolution_lower_tier_is_no_upgrade_with_the_starting_points() {
+        use super::QualitySummary;
+        use crate::points::{improvement, Improvement};
         let q = |name: &str| {
-            QualitySummary::of(
-                &parse(&raw("Torrentio\n1080p", &format!("{name}\nRD+"), "h", None)),
-                &prefs(),
-            )
+            QualitySummary::of(&parse(&raw(
+                "Torrentio\n1080p",
+                &format!("{name}\nRD+"),
+                "h",
+                None,
+            )))
         };
         let bluray_x264 = q("Show.S01E01.1080p.BluRay.x264-BD\n👤 20 💾 2 GB");
         let web_x265 = q("Show.S01E01.1080p.WEB-DL.x265-HV\n👤 20 💾 1.1 GB");
-        assert!(
-            web_x265.score > bluray_x264.score && web_x265.source_tier < bluray_x264.source_tier,
-            "fixture: the WEB x265 out-scores the BluRay x264 at a lower tier ({web_x265:?} vs {bluray_x264:?})"
-        );
         assert_eq!(
-            is_target_improvement(&bluray_x264, &web_x265, &prefs()),
+            improvement(&bluray_x264, &web_x265, &prefs()),
             Improvement::None,
-            "a same-resolution tier drop is not an upgrade, whatever the score"
+            "a same-resolution tier drop is not an upgrade, whatever the codec"
         );
-        // The higher-tier direction is still an upgrade when it scores higher.
-        let web_x264 = q("Show.S01.1080p.WEB-DL.x264-GRP\n👤 20 💾 12 GB");
-        assert!(bluray_x264.score > web_x264.score, "fixture");
+        let mut hevc_first = prefs();
+        hevc_first.points.hevc.points = 50;
         assert_eq!(
-            is_target_improvement(&web_x264, &bluray_x264, &prefs()),
+            improvement(&bluray_x264, &web_x265, &hevc_first),
+            Improvement::Upgrade
+        );
+        // The higher-tier direction is still an upgrade.
+        let web_x264 = q("Show.S01.1080p.WEB-DL.x264-GRP\n👤 20 💾 12 GB");
+        assert_eq!(
+            improvement(&web_x264, &bluray_x264, &prefs()),
             Improvement::Upgrade,
             "WEB -> BluRay at the same resolution is a category jump"
         );
@@ -2818,58 +2801,439 @@ mod tests {
 
     #[test]
     fn parse_detects_hdr_and_dolby_vision_variants_without_false_positives() {
-        // HDR / Dolby-Vision tags drive the PREFER_HDR scoring bonus. The `dovi` and separator-bounded
-        // ` dv ` forms must be detected; a `dvdscr` (DVD-screener) token contains "dv" but must NOT
+        // HDR / Dolby-Vision tags say which kind of picture a release has. The `dovi` and
+        // separator-bounded ` dv ` forms must be detected; a `dvdscr` (DVD-screener) token contains "dv" but must NOT
         // be mistaken for Dolby Vision (it's a screener source, filtered separately).
-        let dovi = raw("x", "Movie.2020.2160p.WEB-DL.DoVi.HDR10-GRP", "a", None);
-        assert!(parse(&dovi).hdr, "DoVi → hdr");
-        let dv = raw("x", "Movie.2020.2160p.WEB-DL dv HEVC-GRP", "b", None);
-        assert!(parse(&dv).hdr, "separator-bounded ' dv ' → hdr");
-        let dv_dot = raw("x", "Movie.2020.2160p.WEB-DL.DV.HEVC-GRP", "e", None);
-        assert!(
-            parse(&dv_dot).hdr,
-            "dot-separated '.DV.' (the common Torrentio form) → hdr"
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus};
+        let picture = |name: &str| parse(&raw("x", name, "a", None)).picture;
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL.DoVi.HDR10-GRP"),
+            Some(DolbyVisionWithHdr10),
+            "DoVi"
         );
-        let dolby = raw("x", "Movie 2020 2160p Dolby Vision WEB-DL GRP", "c", None);
-        assert!(parse(&dolby).hdr, "spaced 'dolby vision' → hdr");
-        let screener = raw("x", "Movie.2020.DVDSCR.x264-GRP", "d", None);
-        assert!(
-            !parse(&screener).hdr,
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL dv HEVC-GRP"),
+            Some(DolbyVisionOnly),
+            "separator-bounded ' dv '"
+        );
+        assert_eq!(
+            picture("Movie.2020.2160p.WEB-DL.DV.HEVC-GRP"),
+            Some(DolbyVisionOnly),
+            "dot-separated '.DV.' (the common Torrentio form)"
+        );
+        assert_eq!(
+            picture("Movie 2020 2160p Dolby Vision WEB-DL GRP"),
+            Some(DolbyVisionOnly),
+            "spaced 'dolby vision'"
+        );
+        assert_eq!(
+            picture("Movie.2020.DVDSCR.x264-GRP"),
+            None,
             "DVDSCR contains 'dv' but must NOT be read as Dolby Vision"
         );
-        let dvd = raw("x", "Movie.2020.1080p.DVD.x264-GRP", "f", None);
-        assert!(
-            !parse(&dvd).hdr,
+        assert_eq!(
+            picture("Movie.2020.1080p.DVD.x264-GRP"),
+            None,
             "'DVD' contains 'dv' but must NOT be read as Dolby Vision"
         );
         // `HDRip` (a plain HD rip) and `HDRezka` (a Russian voice-over studio) contain "hdr" but
         // are not HDR.
-        let hdrip = raw("x", "Movie.2019.720p.HDRip.x264", "g", None);
-        assert!(!parse(&hdrip).hdr, "HDRip is not HDR");
-        let hdrezka = raw("x", "Movie.2020.1080p.WEB-DL.HDRezka.Studio", "h", None);
-        assert!(!parse(&hdrezka).hdr, "HDRezka is not HDR");
+        assert_eq!(
+            picture("Movie.2019.720p.HDRip.x264"),
+            None,
+            "HDRip is not HDR"
+        );
+        assert_eq!(
+            picture("Movie.2020.1080p.WEB-DL.HDRezka.Studio"),
+            None,
+            "HDRezka is not HDR"
+        );
         // Real HDR tags, including one glued to the resolution, still are.
-        let hdr10 = raw("x", "Movie.2020.2160p.HDR10+.WEB-DL", "i", None);
-        assert!(parse(&hdr10).hdr, "HDR10+ → hdr");
-        let glued = raw("x", "Movie.2160pHDR.x265", "j", None);
-        assert!(parse(&glued).hdr, "glued 2160pHDR → hdr");
-        let both = raw("x", "Movie.2020.2160p.HDR.HDRip.x265", "k", None);
-        assert!(parse(&both).hdr, "an HDR tag next to HDRip still counts");
+        assert_eq!(
+            picture("Movie.2020.2160p.HDR10+.WEB-DL"),
+            Some(Hdr10Plus),
+            "HDR10+"
+        );
+        assert_eq!(
+            picture("Movie.2160pHDR.x265"),
+            Some(Hdr10),
+            "glued 2160pHDR"
+        );
+        assert_eq!(
+            picture("Movie.2020.2160p.HDR.HDRip.x265"),
+            Some(Hdr10),
+            "an HDR tag next to HDRip still counts"
+        );
+    }
+
+    /// Task 1's table of the points plan (rule 13), a name or more for each of its lines.
+    #[test]
+    fn a_name_gives_its_codec_and_picture() {
+        use crate::points::Picture::{
+            DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hdr10Plus, Hlg, Sdr,
+        };
+        use Codec::{Another, Av1, Hevc, H264};
+        let mut misread = Vec::new();
+        for (name, codec, picture) in [
+            // The codec.
+            ("Movie.2020.1080p.WEB-DL.x265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.h265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.H.265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.HEVC-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.AV1-GRP", Some(Av1), None),
+            ("Movie (2020) [1080p][AV1]", Some(Av1), None),
+            ("Movie_2020_1080p_WEB_AV1_Opus", Some(Av1), None),
+            ("Movie.2020.1080p.WEB-DL.x264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H.264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.BluRay.Remux.AVC-GRP", Some(H264), None),
+            ("Movie.2000.DVDRip.XviD-GRP", Some(Another), None),
+            ("Movie.2000.DVDRip.DivX-GRP", Some(Another), None),
+            ("Movie.2000.1080i.HDTV.MPEG2-GRP", Some(Another), None),
+            ("Movie.2000.1080i.HDTV.MPEG-2-GRP", Some(Another), None),
+            ("Movie.2000.1080p.BluRay.VC-1-GRP", Some(Another), None),
+            ("Movie.2000.1080p.BluRay.VC1-GRP", Some(Another), None),
+            ("Movie.2020.1080p.WEB-DL-GRP", None, None),
+            // The letters inside a longer word are no token.
+            ("DAV1D.2020.1080p.WEB-DL.XviDeo-GRP", None, None),
+            // The picture.
+            (
+                "Movie.2020.2160p.WEB-DL.DV.HDR.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.DoVi.HDR10Plus.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie 2020 2160p WEB-DL Dolby Vision HLG x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie (2020) [WEBDL-2160p][DV HDR10][HEVC]-GRP",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            // Decision 4 of the points plan: any other picture beside Dolby Vision.
+            (
+                "Movie.2020.2160p.WEB-DL.DV.SDR.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Gattaca 1997 UHD BluRay 1080p DD Atmos 5 1 DoVi HDR10  x265-SM737",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.UHD.BluRay.2160p.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.REMUX.DoVi.HEVC",
+                Some(Hevc),
+                Some(DolbyVisionWithHdr10),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie 2020 2160p WEB-DL Dolby Vision x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.HDTV.DoVi.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.DV.x265",
+                Some(Hevc),
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.2160p.WEB-DL.HDR10+.AV1",
+                Some(Av1),
+                Some(Hdr10Plus),
+            ),
+            ("Movie.2020.2160p.WEB-DL.HDR10Plus", None, Some(Hdr10Plus)),
+            ("Movie.2020.2160p.WEB-DL.HDR10P", None, Some(Hdr10Plus)),
+            ("Movie.2020.2160p.HDTV.HLG.x265", Some(Hevc), Some(Hlg)),
+            ("Movie.2020.2160p.HDTV.HLG.HDR.x265", Some(Hevc), Some(Hlg)),
+            ("Movie.2020.2160p.WEB-DL.HDR.x265", Some(Hevc), Some(Hdr10)),
+            (
+                "Movie.2020.2160p.WEB-DL.HDR10.x265",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            ("Movie.2160pHDR.x265", Some(Hevc), Some(Hdr10)),
+            ("Movie.2020.2160p.WEB-DL.SDR.x265", Some(Hevc), Some(Sdr)),
+            // HDRip and HDRezka say nothing of the picture.
+            ("Movie.2020.HDRip.x264", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.HDRezka.Studio", None, None),
+            ("Movie.2020.DVDSCR.x264", Some(H264), None),
+            // Nor does a glued "HD Remux", which leaves an HDR mark of its own standing.
+            ("Movie.2019.1080p.HDRemux.x264", Some(H264), None),
+            ("Movie.2019.2160p.UHDRemux.HEVC", Some(Hevc), None),
+            ("Movie.2019.2160p.HDRemux.HDR.HEVC", Some(Hevc), Some(Hdr10)),
+            (
+                "Movie.2019.2160p.UHDRemux.HDR10.HEVC",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            ("Movie.2019.2160p.HDR.Remux.HEVC", Some(Hevc), Some(Hdr10)),
+            // Any `hdrem`, a glued "HD Remastered" too.
+            ("Movie.1982.1080p.HDRemastered.x264", Some(H264), None),
+            (
+                "Movie.1982.2160p.HDRemastered.HDR.x265",
+                Some(Hevc),
+                Some(Hdr10),
+            ),
+            // The two words of Dolby Vision, however they are joined.
+            (
+                "Movie 2020 WEB-DL Dolby Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.WEB-DL.Dolby.Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie.2020.WEB-DL.Dolby-Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            (
+                "Movie_2020_WEB-DL_Dolby_Vision",
+                None,
+                Some(DolbyVisionOnly),
+            ),
+            ("Movie.2020.WEB-DL.DolbyVision", None, Some(DolbyVisionOnly)),
+            // `dovi` starts a word: glued to the next mark it counts, inside a name it does not.
+            (
+                "Movie.2020.WEB-DL.DoViHDR10",
+                None,
+                Some(DolbyVisionWithHdr10),
+            ),
+            ("Movie.2020.WEB-DL.DoViP5", None, Some(DolbyVisionOnly)),
+            ("Ludovic.2020.1080p.WEB-DL.x264", Some(H264), None),
+            // H.265 and H.264, however they are joined.
+            ("Movie 2020 1080p WEB-DL H 265-GRP", Some(Hevc), None),
+            ("Movie.2020.1080p.WEB-DL.H-265-GRP", Some(Hevc), None),
+            ("Movie_2020_1080p_WEB-DL_H_265-GRP", Some(Hevc), None),
+            ("Movie 2020 1080p WEB-DL H 264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.H-264-GRP", Some(H264), None),
+            ("Movie_2020_1080p_WEB-DL_H_264-GRP", Some(H264), None),
+            ("Movie.2020.1080p.WEB-DL.DDP5.1H.264-GRP", Some(H264), None),
+            ("Bach 265 2020 1080p WEB-DL", None, None),
+            ("Movie 2020 1080p WEB-DL H 2650", None, None),
+        ] {
+            let info = parse(&raw("", name, "h", None));
+            if (info.codec, info.picture) != (codec, picture) {
+                misread.push(format!(
+                    "{name}: {:?} {:?}, not {codec:?} {picture:?}",
+                    info.codec, info.picture
+                ));
+            }
+        }
+        assert!(misread.is_empty(), "{}", misread.join("\n"));
+    }
+
+    #[test]
+    fn a_name_gives_the_four_kinds_it_states() {
+        use crate::points::{Kinds, Picture, Resolution, Source as Kind};
+        let kinds = |name: &str| parse(&raw("", name, "h", None)).kinds();
+        assert_eq!(
+            kinds("Movie.2020.1200p.BluRay.x264.SDR"),
+            Kinds {
+                resolution: Some(Resolution::P1080),
+                source: Some(Kind::BluRay),
+                codec: Some(Codec::H264),
+                picture: Some(Picture::Sdr),
+            }
+        );
+        assert_eq!(kinds("Movie 2020"), Kinds::default());
+    }
+
+    /// A search result gives its codec and picture to the quality recorded for it, and an owned
+    /// copy's quality takes them from its name the same way. A result whose second line names a
+    /// file with Dolby Vision alone is asked about by the source of the release (rule 13).
+    #[test]
+    fn a_quality_holds_the_kinds_of_the_name() {
+        use crate::points::{Kinds, Picture, Resolution, Source as Kind};
+        let found = |description: &str| parse(&raw("Torrentio\n4k", description, "h", None));
+        let kinds = Kinds {
+            resolution: Some(Resolution::P2160),
+            source: Some(Kind::Web),
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+        };
+        let r = found("Movie.2020.2160p.WEB-DL.HDR.x265-GRP\n👤 5 💾 9 GB");
+        assert_eq!(QualitySummary::of(&r).kinds(), kinds);
+        assert_eq!(QualitySummary::of_candidate(&r).kinds(), kinds);
+        assert_eq!(QualitySummary::unknown().kinds(), Kinds::default());
+
+        let r = found("Movie 2020 UHD BluRay 2160p x265\nMovie.DV.mkv\n👤 5 💾 9 GB");
+        let quality = QualitySummary::of(&r);
+        assert_eq!(quality.picture, Some(Picture::DolbyVisionWithHdr10));
+    }
+
+    /// Rule 13: a search result that names its file has the picture that file's nearest source
+    /// decides, and its points and what is recorded of it say the same. The source stays the one
+    /// found in all the names, as rule 15 has it.
+    #[test]
+    fn a_search_result_has_the_picture_the_source_of_its_file_decides() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10};
+        let with = DolbyVisionWithHdr10;
+        for (torrent, line, file, picture) in [
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01.DV.BluRay/Show.S01E01.WEB-DL.mkv\n",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Season 1 [WEB-DL]/Show.S01E01.mkv\n",
+                "Show.S01E01.mkv",
+                DolbyVisionOnly,
+            ),
+            // Its file is named by the player's hint alone.
+            (
+                "Show.S01E01.DV.BluRay",
+                "",
+                "Show.S01E01.WEB-DL.mkv",
+                DolbyVisionOnly,
+            ),
+            (
+                "Show.S01E01.DV.BluRay",
+                "",
+                "Show.S01E01.WEB-DL.HDR.mkv",
+                with,
+            ),
+            (
+                "Show.S01.DV.HDR.BluRay",
+                "Show.S01E01.WEB-DL.mkv\n",
+                "Show.S01E01.WEB-DL.mkv",
+                with,
+            ),
+            (
+                "Show.S01.DV.BluRay",
+                "Show.S01E01.mkv\n",
+                "Show.S01E01.mkv",
+                with,
+            ),
+            (
+                "Charlottes.Web.2006.DV.BluRay",
+                "",
+                "Charlotte's Web.mkv",
+                with,
+            ),
+        ] {
+            let r = parse(&raw(
+                "Torrentio",
+                &format!("{torrent}\n{line}👤 5 💾 9 GB"),
+                "h",
+                Some(file),
+            ));
+            let case = format!("{line}{file} in {torrent}");
+            assert_eq!(r.source, Source::BluRay, "{case}");
+            assert_eq!(r.kinds().picture, Some(picture), "{case}");
+            assert_eq!(QualitySummary::of(&r).picture, Some(picture), "{case}");
+        }
+    }
+
+    /// A quality of the build before this one decodes with no codec and no picture, and what
+    /// `Judged::as_judged` sets for one pass is never written.
+    #[test]
+    fn a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass() {
+        let before = r#"{"cached":true,"source_tier":3000,"resolution":1080,"score":7}"#;
+        let decoded: QualitySummary = serde_json::from_str(before).unwrap();
+        let plain = QualitySummary {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            ..Default::default()
+        };
+        assert_eq!(decoded, plain);
+
+        // Whether the HDR10 picture is only the disc's is written when it is so. A record without
+        // it counts as before, as one whose name mentions HDR.
+        let of = |hdr10_from_disc| QualitySummary {
+            picture: Some(Picture::DolbyVisionWithHdr10),
+            hdr10_from_disc,
+            ..plain.clone()
+        };
+        let web = NamedKinds::of_path("Show.S01E01.WEB-DL.mkv");
+        for (from_disc, picture) in [
+            (true, Picture::DolbyVisionOnly),
+            (false, Picture::DolbyVisionWithHdr10),
+        ] {
+            let json = serde_json::to_string(&of(from_disc)).unwrap();
+            assert_eq!(json.contains("hdr10_from_disc"), from_disc, "{json}");
+            let read: QualitySummary = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, of(from_disc));
+            let of_a_file = web.or(NamedKinds::of_quality(&read));
+            assert_eq!(of_a_file.picture, Some(picture), "{json}");
+        }
+
+        let stored = QualitySummary {
+            codec: Some(Codec::Av1),
+            picture: Some(crate::points::Picture::Hlg),
+            ..plain
+        };
+        let judged = QualitySummary {
+            image_resolution: Some(Resolution::P720),
+            kinds_due: true,
+            ..stored.clone()
+        };
+        let json = serde_json::to_string(&judged).unwrap();
+        assert_eq!(
+            serde_json::from_str::<QualitySummary>(&json).unwrap(),
+            stored
+        );
+    }
+
+    /// Each picture a name states is told apart, SDR among them, and a name that states none has none.
+    #[test]
+    fn every_picture_a_name_states_is_its_own() {
+        for (tag, picture) in [
+            ("HDR", Some(Picture::Hdr10)),
+            ("HDR10+", Some(Picture::Hdr10Plus)),
+            ("HLG", Some(Picture::Hlg)),
+            ("DV", Some(Picture::DolbyVisionOnly)),
+            ("DV.HDR", Some(Picture::DolbyVisionWithHdr10)),
+            ("SDR", Some(Picture::Sdr)),
+            ("DDP5.1", None),
+        ] {
+            let name = format!("Movie.2020.2160p.WEB-DL.{tag}.x265");
+            let parsed = parse(&raw("", &name, "h", None));
+            assert_eq!(parsed.picture, picture, "{name}");
+        }
     }
 
     #[test]
     fn parse_detects_dotted_h265_and_h264_codecs() {
         // Torrentio names sometimes spell the codec with a dot (H.265 / H.264); these must map to
-        // Hevc/Avc, not Codec::Other — otherwise a HEVC encode silently loses the PREFER_HEVC bonus.
+        // Hevc/H264, not to no codec — otherwise a HEVC encode silently loses HEVC's points.
         assert_eq!(
             parse(&raw("x", "Movie.2020.1080p.WEB-DL.H.265-GRP", "a", None)).codec,
-            Codec::Hevc,
+            Some(Codec::Hevc),
             "H.265 → Hevc"
         );
         assert_eq!(
             parse(&raw("x", "Movie.2020.1080p.WEB-DL.H.264-GRP", "b", None)).codec,
-            Codec::Avc,
-            "H.264 → Avc"
+            Some(Codec::H264),
+            "H.264 → H264"
         );
     }
 
@@ -2982,82 +3346,66 @@ mod tests {
 
     #[test]
     fn score_passes_through_a_resolution_less_release() {
-        // A release with no parseable resolution token must still be SCORED (passed through the
-        // MAX_RESOLUTION ceiling), not excluded. Cached so the uncached-zero-seeder floor doesn't
-        // confound the ceiling behaviour under test.
+        // A release with no parseable resolution token must still be SCORED (rule 8 of the points
+        // design), not excluded. Cached so the uncached-zero-seeder floor doesn't confound the
+        // behaviour under test.
         let c = raw("x", "Movie.BluRay.x265-GRP\nRD+", "a", None);
         let r = parse(&c);
         assert_eq!(r.resolution, None, "no resolution token → None");
         assert!(
             score(&r, &prefs()).is_some(),
-            "a resolution-less release must still be scored, not excluded by the ceiling"
+            "a resolution-less release must still be scored, not excluded by a Never"
         );
     }
 
     #[test]
-    fn is_target_improvement_requires_strictly_greater_score_at_equal_score() {
-        // The flip-flop-prevention guarantee rests on the score comparison being STRICT (`>`). Two
-        // cached releases with an EQUAL score but a genuine tier/resolution category jump must NOT be
-        // upgrades of each other — if this regressed to `>=`, the upgrade engine would swap+prune
-        // forever each idle tick (churn + a torn-down stream).
-        // A P2160 ceiling keeps the resolution-jump candidate within-ceiling here too, so the
-        // equal-score comparison — not the over-ceiling penalty — is what's under test.
-        let prefs = QualityPrefs {
-            max_resolution: MaxResolution::P2160,
-            ..prefs()
-        };
-        let cur_tier = QualitySummary {
+    fn improvement_requires_more_points_at_equal_points() {
+        use crate::points::{improvement, Improvement};
+        // The flip-flop-prevention guarantee rests on the step. Two cached releases of EQUAL points
+        // but another source or resolution must NOT be upgrades of each other, or the upgrade
+        // engine would swap+prune forever each idle tick (churn + a torn-down stream).
+        // The candidate of a higher resolution is not on "Never".
+        let mut prefs = all_allowed();
+        prefs.points.remux.points = prefs.points.web.points;
+        prefs.points.p2160.points = prefs.points.p1080.points;
+        let cur = QualitySummary {
             cached: true,
             source_tier: 3_000,
             resolution: 1080,
-            score: 100,
             unverified: false,
+            ..Default::default()
         };
         let cand_higher_tier = QualitySummary {
-            cached: true,
-            source_tier: 8_000, // a real tier jump…
-            resolution: 1080,
-            score: 100, // …but identical score
-            unverified: false,
+            source_tier: 8_000, // a real tier jump, of identical points
+            ..cur.clone()
         };
         assert_eq!(
-            is_target_improvement(&cur_tier, &cand_higher_tier, &prefs),
+            improvement(&cur, &cand_higher_tier, &prefs),
             Improvement::None,
-            "equal score + tier jump must NOT be an upgrade (strict > guards against flip-flop)"
+            "equal points + tier jump must NOT be an upgrade"
         );
-        let cur_res = QualitySummary {
-            cached: true,
-            source_tier: 3_000,
-            resolution: 1080,
-            score: 200,
-            unverified: false,
-        };
         let cand_higher_res = QualitySummary {
-            cached: true,
-            source_tier: 3_000,
-            resolution: 2160, // a real resolution jump…
-            score: 200,       // …but identical score
-            unverified: false,
+            resolution: 2160, // a real resolution jump, of identical points
+            ..cur.clone()
         };
         assert_eq!(
-            is_target_improvement(&cur_res, &cand_higher_res, &prefs),
+            improvement(&cur, &cand_higher_res, &prefs),
             Improvement::None,
-            "equal score + resolution jump must NOT be an upgrade"
+            "equal points + resolution jump must NOT be an upgrade"
         );
     }
 
     #[test]
-    fn mark_cached_flips_flag_adds_bonus_and_is_idempotent() {
-        // An uncached snapshot scored without the cached bonus…
+    fn mark_cached_flips_the_flag_alone_and_is_idempotent() {
+        // A snapshot of a release that was not ready…
         let uncached = parse(&raw(
             "t",
             "A.1080p.WEB.x265\n\u{1f4be} 8 GB",
             "h",
             Some("A.mkv"),
         ));
-        let mut q = QualitySummary::of(&uncached, &prefs());
+        let mut q = QualitySummary::of(&uncached);
         assert!(!q.cached);
-        let base_score = q.score;
         // …must, once the torrent is present/cached, equal what `of()` yields for the cached release.
         q.mark_cached();
         let cached = parse(&raw(
@@ -3066,27 +3414,22 @@ mod tests {
             "h",
             Some("A.mkv"),
         ));
-        let cached_q = QualitySummary::of(
-            &ReleaseInfo {
-                cached: true,
-                ..cached
-            },
-            &prefs(),
-        );
+        let cached_q = QualitySummary::of(&ReleaseInfo {
+            cached: true,
+            ..cached
+        });
         assert!(q.cached);
-        assert_eq!(q.score, base_score + CACHED_BONUS);
         assert_eq!(
-            q.score, cached_q.score,
-            "mark_cached must match a freshly-scored cached release"
+            q, cached_q,
+            "mark_cached must match the quality of a release that is ready"
         );
-        // Idempotent: a second call must not double-add the bonus.
-        let after = q.score;
         q.mark_cached();
-        assert_eq!(q.score, after);
+        assert_eq!(q, cached_q);
     }
 
     #[test]
     fn upgrade_does_not_downgrade_resolution_after_uncached_copy_is_marked_cached() {
+        use crate::points::{improvement, Improvement};
         // Regression for the stale-`cached` bug: a movie acquired while UNCACHED (1080p WEB) records
         // `cached:false`; once it downloads, `record_verified` calls `mark_cached`. After that, a
         // LOWER-resolution but higher-tier CACHED candidate (720p BluRay) must NOT be a "meaningful
@@ -3097,9 +3440,7 @@ mod tests {
             "h1",
             Some("Movie.mkv"),
         ));
-        let mut current = QualitySummary::of(&owned_uncached, &prefs());
-        // Before the fix `current.cached` stayed false → the `!current.cached` short-circuit made the
-        // 720p candidate a (wrong) upgrade. After `mark_cached`, the score comparison runs correctly.
+        let mut current = QualitySummary::of(&owned_uncached);
         current.mark_cached();
         let cand_720_bluray = parse(&raw(
             "t",
@@ -3107,16 +3448,13 @@ mod tests {
             "h2",
             Some("Movie.mkv"),
         ));
-        let candidate = QualitySummary::of(
-            &ReleaseInfo {
-                cached: true,
-                ..cand_720_bluray
-            },
-            &prefs(),
-        );
+        let candidate = QualitySummary::of(&ReleaseInfo {
+            cached: true,
+            ..cand_720_bluray
+        });
         assert!(candidate.cached && current.cached);
         assert_eq!(
-            is_target_improvement(&current, &candidate, &prefs()),
+            improvement(&current, &candidate, &prefs()),
             Improvement::None,
             "a lower-resolution cached release must not upgrade a now-cached higher-resolution owned copy"
         );
@@ -3124,16 +3462,15 @@ mod tests {
 
     #[cfg(test)]
     mod target_improvement_tests {
-        use super::{is_target_improvement, Improvement, QualitySummary};
+        use super::QualitySummary;
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::{improvement, Improvement};
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                prefer_hevc: true,
-                prefer_hdr: false,
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
         fn cached(res: u16, tier: i64) -> QualitySummary {
@@ -3141,84 +3478,68 @@ mod tests {
                 cached: true,
                 source_tier: tier,
                 resolution: res,
-                score: 1_000_000 + tier + res as i64 * 100,
                 unverified: false,
+                ..Default::default()
             }
         }
 
         #[test]
-        fn over_ceiling_current_and_untagged_candidate_is_not_downgrade() {
-            // A corrective downgrade DELETES the known over-ceiling copy, so it must only ever replace
-            // it with a PROVABLY within-ceiling release. An untagged candidate (`resolution == 0`) is
-            // NOT filtered by `score()` (it lets unknown resolutions through), so it might actually
-            // still be over the ceiling — and would then be pruned-in and recorded as a within-ceiling
-            // `resolution: 0` lie. It must read as `None`, so the sole over-ceiling copy is kept rather
-            // than swapped for an unverifiable one.
+        fn an_untagged_candidate_replaces_no_known_copy_but_one_on_never() {
+            // With 1080p worth more than 2160p, a 1080p release replaces a known 2160p copy. One
+            // whose resolution nothing tags counts as the lowest (rule 7 of the points design), so
+            // it does not.
+            let mut p = prefs(MaxResolution::P2160);
+            p.points.p2160.points = 900;
             let cur = cached(2160, 8_000);
-            let mut untagged = cached(1080, 6_000);
-            untagged.resolution = 0; // scraper failed to tag the resolution
-            assert_eq!(
-                is_target_improvement(&cur, &untagged, &prefs(MaxResolution::P1080)),
-                Improvement::None,
-                "an untagged-resolution candidate must not trigger a corrective downgrade"
-            );
-            // A tagged within-ceiling candidate still downgrades (guard is scoped to untagged only).
+            let untagged = cached(0, 6_000);
+            assert_eq!(improvement(&cur, &untagged, &p), Improvement::None);
             let tagged = cached(1080, 6_000);
-            assert_eq!(
-                is_target_improvement(&cur, &tagged, &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
-            );
+            assert_eq!(improvement(&cur, &tagged, &p), Improvement::Upgrade);
+            // With DMM's points and nothing on "Never" neither does, and with 2160p on "Never" any
+            // release that is not ruled out does (rules 8, 22 and 26).
+            let p = prefs(MaxResolution::P2160);
+            assert_eq!(improvement(&cur, &tagged, &p), Improvement::None);
+            let p = prefs(MaxResolution::P1080);
+            for new in [&tagged, &untagged] {
+                assert_eq!(improvement(&cur, new, &p), Improvement::Upgrade);
+            }
         }
 
         #[test]
         fn within_ceiling_current_is_not_downgraded_for_higher_tier_lower_res() {
-            // Regression: a WITHIN-ceiling current copy must never be traded DOWN in resolution for a
-            // higher-tier/bonus lower-res candidate. Here the current 1080p (exactly at the 1080
-            // ceiling) carries a wrong-audio penalty, so a 720p REMUX+HEVC candidate out-scores it —
-            // but 720p is a resolution regression and the current copy is NOT over the ceiling, so
-            // this must be `None`, not `Downgrade`. As `Downgrade` it would, under
-            // ALLOW_RESOLUTION_DOWNGRADE, prune the 1080p copy — a silent resolution loss the flag
-            // never authorised (the flag only corrects copies sitting ABOVE the ceiling).
-            let cur = QualitySummary {
-                cached: true,
-                source_tier: 3_000, // WEB
-                resolution: 1080,   // exactly at the ceiling -> within
-                // 1_000_000 + 3_000 + 108_000 - 50_000 (wrong-audio penalty) = 1_061_000
-                score: 1_061_000,
-                unverified: false,
-            };
+            // Regression: with the starting points a WITHIN-ceiling current copy must never be traded
+            // DOWN in resolution for a lower-res candidate of a better source and codec.
+            let cur = cached(1080, 3_000); // WEB, exactly at the ceiling -> within
             let cand = QualitySummary {
-                cached: true,
-                source_tier: 8_000, // REMUX
-                resolution: 720,
-                // 1_000_000 + 8_000 + 72_000 + 5_000 (hevc) = 1_085_000 (> cur)
-                score: 1_085_000,
-                unverified: false,
+                codec: Some(crate::points::Codec::Hevc),
+                ..cached(720, 8_000) // REMUX
             };
-            assert!(
-                cand.score > cur.score,
-                "test setup: candidate must out-score current"
-            );
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "within-ceiling current must not be downgraded to a lower resolution"
             );
         }
 
         #[test]
-        fn uncached_current_any_cached_is_upgrade() {
+        fn an_uncached_current_is_judged_by_its_points() {
+            // Rule 18 of the points design: whether a held copy was ready plays no part.
             let mut cur = cached(1080, 3_000);
             cur.cached = false;
-            let cand = cached(720, 1_000);
+            let p = prefs(MaxResolution::P1080);
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cached(720, 1_000), &p),
+                Improvement::None
+            );
+            assert_eq!(
+                improvement(&cur, &cached(1080, 6_000), &p),
                 Improvement::Upgrade
             );
         }
 
         #[test]
-        fn unverified_current_is_improved_by_equal_score_candidate() {
+        fn unverified_current_is_improved_by_a_candidate_of_equal_points() {
+            use crate::points::Codec;
             // An owned copy whose tracks could never be checked (an `.avi`, or an MP4 whose `moov`
             // couldn't be read) is replaced by an EQUAL-quality cached release — no category jump
             // needed — because the replacement will be probed (the upgrade pass only adopts a
@@ -3226,23 +3547,23 @@ mod tests {
             let mut cur = cached(1080, 3_000);
             cur.unverified = true;
             let cand = cached(1080, 3_000);
-            assert_eq!(cand.score, cur.score, "test setup: equal score");
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::Upgrade
             );
-            // A higher-scoring same-category candidate qualifies too (`>=`, not only `==`).
+            // One of more points qualifies too, though it is less than the step (`>=`, not only
+            // `==`).
             let mut better = cached(1080, 3_000);
-            better.score += 500;
+            better.codec = Some(Codec::Hevc);
             assert_eq!(
-                is_target_improvement(&cur, &better, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &better, &prefs(MaxResolution::P1080)),
                 Improvement::Upgrade
             );
-            // A LOWER-scoring same-resolution candidate does not: the swap must never cost quality.
-            let mut worse = cached(1080, 3_000);
-            worse.score -= 1;
+            // One of FEWER points does not: the swap must never cost quality.
+            cur.codec = Some(Codec::Hevc);
+            let worse = cached(1080, 3_000);
             assert_eq!(
-                is_target_improvement(&cur, &worse, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &worse, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
         }
@@ -3255,36 +3576,38 @@ mod tests {
             assert!(!cur.unverified);
             let cand = cached(1080, 3_000);
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
             let mut wobble = cached(1080, 3_000);
-            wobble.score += 500;
+            wobble.codec = Some(crate::points::Codec::Hevc);
             assert_eq!(
-                is_target_improvement(&cur, &wobble, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &wobble, &prefs(MaxResolution::P1080)),
                 Improvement::None
             );
         }
 
         #[test]
         fn unverified_current_never_trades_resolution() {
-            // The unverified rule needs `resolution >= current`: a within-ceiling unverified copy is
-            // never traded DOWN in resolution, even for a higher-scoring candidate.
+            // With DMM's points an unverified copy is never traded DOWN in resolution, even for a
+            // candidate of the best source, but for one of a resolution on "Never" (rule 22).
             let mut cur = cached(1080, 3_000);
             cur.unverified = true;
-            let mut cand = cached(720, 8_000);
-            cand.score = cur.score + 10_000;
+            let cand = cached(720, 8_000);
             assert_eq!(
-                is_target_improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
+                improvement(&cur, &cand, &prefs(MaxResolution::P1080)),
                 Improvement::None,
                 "a lower-resolution candidate must not replace a within-ceiling unverified copy"
             );
-            // Over-ceiling corrective-downgrade semantics are unchanged by the flag.
             let mut over = cached(2160, 8_000);
             over.unverified = true;
             assert_eq!(
-                is_target_improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
-                Improvement::Downgrade
+                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P2160)),
+                Improvement::None
+            );
+            assert_eq!(
+                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
+                Improvement::Upgrade
             );
         }
 
@@ -3302,180 +3625,166 @@ mod tests {
     }
 
     #[cfg(test)]
-    mod effective_score_tests {
-        use super::{effective_score, QualitySummary};
+    mod bar_and_never_tests {
+        use super::QualitySummary;
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::bar;
+
+        /// Which of `copies` sets the bar.
+        fn bar_of(copies: &[QualitySummary], p: &QualityPrefs) -> usize {
+            let copies = copies.iter().cloned().map(Some).zip(0..);
+            bar(p, copies).unwrap().1
+        }
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                prefer_hevc: true,
-                prefer_hdr: false,
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
 
-        // A cached release scored by score(): CACHED_BONUS + tier + resolution*100 (+ bonuses).
         fn cached(res: u16, tier: i64) -> QualitySummary {
             QualitySummary {
                 cached: true,
                 source_tier: tier,
                 resolution: res,
-                score: 1_000_000 + tier + res as i64 * 100,
                 unverified: false,
+                ..Default::default()
             }
         }
 
         #[test]
-        fn within_ceiling_is_unchanged() {
-            let q = cached(1080, 6_000);
-            assert_eq!(effective_score(&q, &prefs(MaxResolution::P1080)), q.score);
-            // At the ceiling exactly is still "within".
-            assert_eq!(effective_score(&q, &prefs(MaxResolution::P2160)), q.score);
+        fn two_copies_of_an_allowed_resolution_are_judged_by_their_source() {
+            let copies = [cached(1080, 3_000), cached(1080, 6_000)];
+            assert_eq!(bar_of(&copies, &prefs(MaxResolution::P1080)), 1);
+            assert_eq!(bar_of(&copies, &prefs(MaxResolution::P2160)), 1);
         }
 
         #[test]
-        fn above_ceiling_scores_below_any_within_ceiling_cached() {
-            let over = cached(2160, 8_000); // 4K REMUX, ceiling 1080
-            let p = prefs(MaxResolution::P1080);
-            let over_eff = effective_score(&over, &p);
-            // Worst-case comparators that are WITHIN the 1080 ceiling and cached:
+        fn a_copy_of_a_higher_resolution_sets_the_bar_by_its_points_unless_it_is_on_never() {
+            let over = cached(2160, 3_000); // 4K WEB
+            let p = prefs(MaxResolution::P2160);
+            let mut never = p.clone();
+            never.points.p2160.never = true;
+            let mut lower_first = p.clone();
+            lower_first.points.p2160.points = 400;
+            // Comparators of an allowed resolution, cached:
             for within in [cached(1080, 8_000), cached(1080, 3_000), cached(480, 1_000)] {
-                assert!(
-                    over_eff < effective_score(&within, &p),
-                    "over-ceiling {over_eff} must be below within-ceiling {}",
-                    within.score
-                );
+                let copies = [over.clone(), within.clone()];
+                assert_eq!(bar_of(&copies, &p), 0, "{within:?}");
+                assert_eq!(bar_of(&copies, &never), 1, "{within:?}");
+                assert_eq!(bar_of(&copies, &lower_first), 1, "{within:?}");
             }
         }
 
         #[test]
-        fn more_over_ceiling_scores_below_less_over_ceiling() {
+        fn of_two_of_resolutions_on_never_the_one_with_more_points_sets_the_bar() {
             let p = prefs(MaxResolution::P720);
-            // Less-over-ceiling copy with the WEAKEST non-resolution score...
-            let less_over = QualitySummary {
-                cached: true,
-                source_tier: 0,
-                resolution: 1080,
-                score: 1_000_000 + 1080 * 100,
-                unverified: false,
-            };
-            // ...must still beat a more-over-ceiling copy with the STRONGEST (max tier + bonuses).
-            let more_over = QualitySummary {
-                cached: true,
-                source_tier: 8_000,
-                resolution: 2160,
-                score: 1_000_000 + 8_000 + 2160 * 100 + 15_000,
-                unverified: false,
-            };
-            assert!(effective_score(&more_over, &p) < effective_score(&less_over, &p));
+            // The best of sources is on the higher resolution, and there on the lower one.
+            for (more, less) in [(8_000, 0), (0, 8_000)] {
+                let copies = [cached(1080, less), cached(2160, more)];
+                assert_eq!(bar_of(&copies, &p), 1);
+            }
+            let mut lower_first = p.clone();
+            lower_first.points.p1080.points = 3_000;
+            let copies = [cached(1080, 3_000), cached(2160, 8_000)];
+            assert_eq!(bar_of(&copies, &lower_first), 0);
         }
     }
 
     /// Unknown quality is LOW quality: a `None` summary, or one whose resolution or source tier is 0
-    /// (that axis untagged), ranks below every known quality — EXCEPT a copy whose recorded resolution
-    /// is above `MAX_RESOLUTION`, which is never unknown-lowest (it stays under the corrective-downgrade
-    /// rules and `ALLOW_RESOLUTION_DOWNGRADE`).
+    /// (that axis untagged), ranks below every known quality of its resolution.
     #[cfg(test)]
     mod unknown_quality_tests {
-        use super::{
-            is_target_improvement, is_unknown_quality, parse, quality_rank, Improvement,
-            QualitySummary, RawCandidate,
-        };
+        use super::{parse, QualitySummary, RawCandidate};
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
+        use crate::points::{improvement, is_unknown_quality, Improvement};
+
+        fn quality_rank(q: Option<&QualitySummary>) -> crate::points::Rank {
+            crate::points::rank(q, &prefs(MaxResolution::P2160))
+        }
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                prefer_hevc: true,
-                prefer_hdr: false,
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
-        fn q(res: u16, tier: i64, score: i64) -> QualitySummary {
+        fn q(res: u16, tier: i64) -> QualitySummary {
             QualitySummary {
                 cached: true,
                 source_tier: tier,
                 resolution: res,
-                score,
                 unverified: false,
+                ..Default::default()
             }
         }
 
         #[test]
-        fn unknown_is_none_or_an_untagged_axis_but_never_an_over_ceiling_resolution() {
-            assert!(is_unknown_quality(&QualitySummary::unknown(), 1080));
-            assert!(
-                is_unknown_quality(&q(0, 3_000, 9), 1080),
-                "resolution untagged"
-            );
-            assert!(
-                is_unknown_quality(&q(1080, 0, 9), 1080),
-                "source tier untagged"
-            );
-            assert!(
-                !is_unknown_quality(&q(720, 3_000, 9), 1080),
-                "both axes known"
-            );
-            assert!(
-                !is_unknown_quality(&q(2160, 0, 9), 1080),
-                "a resolution above the ceiling is never unknown-lowest, whatever its tier"
-            );
-            assert!(
-                is_unknown_quality(&q(2160, 0, 9), 2160),
-                "at a 2160 ceiling the same copy is within the ceiling, so its untagged tier is unknown"
-            );
+        fn unknown_is_none_or_an_untagged_axis_whatever_the_resolution() {
+            assert!(is_unknown_quality(&QualitySummary::unknown()));
+            assert!(is_unknown_quality(&q(0, 3_000)), "resolution untagged");
+            assert!(is_unknown_quality(&q(1080, 0)), "source tier untagged");
+            assert!(!is_unknown_quality(&q(720, 3_000)), "both axes known");
+            assert!(is_unknown_quality(&q(2160, 0)), "at 2160p too");
+            assert!(!is_unknown_quality(&q(2160, 3_000)));
         }
 
+        /// With the starting points the rank goes as it went before them: by the resolution, then
+        /// the source, then the check (rule 4 of the points design).
         #[test]
         fn quality_rank_is_resolution_then_tier_then_checked() {
-            let web720 = quality_rank(Some(&q(720, 3_000, 1)));
-            let untagged_source_1080 = quality_rank(Some(&q(1080, 0, 1)));
-            let untagged_res_remux = quality_rank(Some(&q(0, 8_000, 999_999)));
+            let web720 = quality_rank(Some(&q(720, 3_000)));
+            let untagged_source_1080 = quality_rank(Some(&q(1080, 0)));
+            let untagged_res_remux = quality_rank(Some(&q(0, 8_000)));
             let none = quality_rank(None);
             assert!(
                 untagged_source_1080 > web720,
                 "a known resolution stays a floor: 1080p with an untagged source outranks 720p WEB"
             );
             assert!(
-                quality_rank(Some(&q(1080, 1_000, 1))) > untagged_source_1080,
+                quality_rank(Some(&q(1080, 1_000))) > untagged_source_1080,
                 "at the same resolution a known source tier beats an untagged one"
             );
             assert!(
                 web720 > untagged_res_remux,
-                "an untagged resolution is the lowest, whatever its tier or score"
+                "an untagged resolution is the lowest, whatever its tier"
             );
             assert!(
                 untagged_res_remux > none,
                 "a recorded tier beats nothing at all"
             );
             assert!(
-                quality_rank(Some(&q(1080, 8_000, 1))) > quality_rank(Some(&q(1080, 6_000, 9))),
-                "same resolution → higher tier wins (score is not part of the rank)"
+                quality_rank(Some(&q(1080, 8_000))) > quality_rank(Some(&q(1080, 6_000))),
+                "same resolution → higher tier wins"
             );
             assert!(
-                quality_rank(Some(&q(2160, 3_000, 1))) > quality_rank(Some(&q(1080, 8_000, 9))),
-                "resolution dominates tier, and an over-ceiling copy is never ranked down"
+                quality_rank(Some(&q(2160, 3_000))) > quality_rank(Some(&q(1080, 8_000))),
+                "resolution dominates tier"
             );
             assert!(
-                quality_rank(Some(&q(2160, 0, 1))) > quality_rank(Some(&q(1080, 8_000, 9))),
-                "an over-ceiling copy with an untagged tier is not unknown-lowest"
+                quality_rank(Some(&q(2160, 0))) > quality_rank(Some(&q(1080, 8_000))),
+                "a 2160p copy keeps its resolution as a floor with an untagged tier"
             );
+            let not_ready = QualitySummary {
+                cached: false,
+                ..q(1080, 6_000)
+            };
             assert_eq!(
-                quality_rank(Some(&q(1080, 6_000, 1))),
-                quality_rank(Some(&q(1080, 6_000, 9))),
-                "same resolution + tier = same quality (score ignored)"
+                quality_rank(Some(&q(1080, 6_000))),
+                quality_rank(Some(&not_ready)),
+                "the same kinds = same quality"
             );
-            let mut unchecked = q(1080, 6_000, 9);
+            let mut unchecked = q(1080, 6_000);
             unchecked.unverified = true;
             assert!(
-                quality_rank(Some(&q(1080, 6_000, 1))) > quality_rank(Some(&unchecked)),
+                quality_rank(Some(&q(1080, 6_000))) > quality_rank(Some(&unchecked)),
                 "at the same resolution and tier a checked copy beats an unchecked one"
             );
             assert!(
-                quality_rank(Some(&unchecked)) > quality_rank(Some(&q(1080, 3_000, 9))),
+                quality_rank(Some(&unchecked)) > quality_rank(Some(&q(1080, 3_000))),
                 "but `unverified` never outweighs a better tier"
             );
         }
@@ -3483,112 +3792,113 @@ mod tests {
         #[test]
         fn any_known_within_ceiling_candidate_improves_an_unknown_current() {
             let p = prefs(MaxResolution::P1080);
-            let known = q(720, 3_000, 1_000_100);
+            let known = q(720, 3_000);
             for current in [
                 QualitySummary::unknown(),
-                q(0, 3_000, 9_000_000), // resolution untagged, even with a higher score
-                q(720, 0, 9_000_000),   // source untagged, at the same resolution
-                q(0, 0, 1),
+                q(0, 3_000), // resolution untagged
+                q(720, 0),   // source untagged, at the same resolution
+                q(0, 0),
             ] {
                 assert_eq!(
-                    is_target_improvement(&current, &known, &p),
+                    improvement(&current, &known, &p),
                     Improvement::Upgrade,
                     "{current:?} is unknown → any known cached within-ceiling candidate improves it"
                 );
                 assert_eq!(
-                    is_target_improvement(&current, &q(1080, 0, 9_999_999), &p),
+                    improvement(&current, &q(1080, 0), &p),
                     Improvement::None,
                     "an UNKNOWN candidate never improves an unknown current (no unknown→unknown churn)"
                 );
                 let mut uncached = known.clone();
                 uncached.cached = false;
                 assert_eq!(
-                    is_target_improvement(&current, &uncached, &p),
+                    improvement(&current, &uncached, &p),
                     Improvement::None,
                     "an uncached candidate is never an improvement"
                 );
             }
         }
 
-        /// An unknown copy whose RESOLUTION is known keeps it as a floor: only a known candidate at
-        /// that resolution or higher improves it, so a 1080p copy with an untagged source is never
-        /// replaced by a 720p release on the ungated upgrade path (only a corrective downgrade, under
-        /// `ALLOW_RESOLUTION_DOWNGRADE`, ever trades resolution down).
+        /// An unknown copy whose RESOLUTION is known keeps the points of it, so with the starting
+        /// points a 1080p copy with an untagged source is never replaced by a 720p release on the
+        /// ungated upgrade path (rules 7 and 21 of the points design).
         #[test]
         fn an_unknown_current_keeps_its_known_resolution_as_a_floor() {
             let p = prefs(MaxResolution::P1080);
-            let untagged_source_1080 = q(1080, 0, 9_000_000);
+            let untagged_source_1080 = q(1080, 0);
             assert_eq!(
-                is_target_improvement(&untagged_source_1080, &q(720, 6_000, 1_000_100), &p),
+                improvement(&untagged_source_1080, &q(720, 6_000), &p),
                 Improvement::None,
                 "a known 720p BluRay never replaces a 1080p copy with an untagged source"
             );
             assert_eq!(
-                is_target_improvement(&untagged_source_1080, &q(1080, 1_000, 1), &p),
+                improvement(&untagged_source_1080, &q(1080, 1_000), &p),
                 Improvement::Upgrade,
-                "a known 1080p release does, whatever its score"
+                "a known 1080p release does, the lowest of sources too"
             );
             assert_eq!(
-                is_target_improvement(&q(720, 0, 9_000_000), &q(1080, 3_000, 1), &p),
+                improvement(&q(720, 0), &q(1080, 3_000), &p),
                 Improvement::Upgrade,
                 "and so does a higher resolution"
             );
             assert_eq!(
-                is_target_improvement(&q(0, 8_000, 9_000_000), &q(720, 3_000, 1), &p),
+                improvement(&q(0, 8_000), &q(720, 3_000), &p),
                 Improvement::Upgrade,
-                "an untagged resolution sets no floor"
+                "an untagged resolution counts as the lowest"
             );
         }
 
         #[test]
         fn an_unknown_candidate_never_improves_a_known_within_ceiling_current() {
             let p = prefs(MaxResolution::P2160);
-            let current = q(720, 3_000, 1_075_000);
-            // Higher resolution AND higher score, but its source tier is untagged → unknown → lower.
-            let cand = q(1080, 0, 1_110_000);
+            let current = q(720, 3_000);
+            // Higher resolution AND more points, but its source tier is untagged → unknown.
+            let cand = q(1080, 0);
             assert_eq!(
-                is_target_improvement(&current, &cand, &p),
+                improvement(&current, &cand, &p),
                 Improvement::None,
                 "unknown quality ranks below every known quality"
             );
         }
 
         #[test]
-        fn an_over_ceiling_untagged_tier_copy_stays_under_the_corrective_downgrade_rules() {
-            let p = prefs(MaxResolution::P1080);
-            let over = q(2160, 0, 1_216_000);
+        fn an_untagged_2160p_copy_keeps_its_resolution_as_a_floor() {
+            let mut p = prefs(MaxResolution::P2160);
+            let over = q(2160, 0);
             assert_eq!(
-                is_target_improvement(&over, &q(1080, 6_000, 1_114_000), &p),
-                Improvement::Downgrade,
-                "an over-ceiling copy is replaced only as a gated corrective downgrade, never as unknown"
+                improvement(&over, &q(1080, 6_000), &p),
+                Improvement::None,
+                "a 1080p release never has the points of 2160p"
+            );
+            // It is an unknown copy, so as many points are enough where the admin gave them.
+            p.points.p2160.points = 1_080;
+            assert_eq!(
+                improvement(&over, &q(1080, 1_000), &p),
+                Improvement::Upgrade
             );
         }
 
         #[test]
         fn replacing_an_unknown_copy_converges() {
             let p = prefs(MaxResolution::P1080);
-            let adopted = q(1080, 3_000, 1_113_000);
+            let adopted = q(1080, 3_000);
             assert_eq!(
-                is_target_improvement(&QualitySummary::unknown(), &adopted, &p),
+                improvement(&QualitySummary::unknown(), &adopted, &p),
                 Improvement::Upgrade
             );
             // Once adopted the copy is known: the same release, an equal one, or any unknown one is
             // no improvement on the next visit.
-            for again in [
-                adopted.clone(),
-                q(1080, 3_000, 1_113_500),
-                q(0, 8_000, 9_999_999),
-            ] {
-                assert_eq!(
-                    is_target_improvement(&adopted, &again, &p),
-                    Improvement::None
-                );
+            let hevc = QualitySummary {
+                codec: Some(crate::points::Codec::Hevc),
+                ..adopted.clone()
+            };
+            for again in [adopted.clone(), hevc, q(0, 8_000)] {
+                assert_eq!(improvement(&adopted, &again, &p), Improvement::None);
             }
         }
 
         #[test]
-        fn of_owned_records_an_over_ceiling_file_instead_of_dropping_it() {
-            let p = prefs(MaxResolution::P1080);
+        fn an_over_ceiling_file_is_recorded_with_its_resolution() {
             let r = |name: &str| {
                 let mut r = parse(&RawCandidate {
                     name: name.into(),
@@ -3600,38 +3910,27 @@ mod tests {
                 r.cached = true;
                 r
             };
-            let over = QualitySummary::of_owned(&r("Show.S04E05.2160p.WEB.h265-GRP.mkv"), &p);
+            let over = QualitySummary::of(&r("Show.S04E05.2160p.WEB.h265-GRP.mkv"));
             assert_eq!((over.resolution, over.source_tier), (2160, 3_000));
             assert!(over.cached);
-            assert!(
-                over.score > 1_000_000,
-                "scored as if uncapped (not the hard-filter sentinel), got {}",
-                over.score
-            );
-            assert!(!is_unknown_quality(&over, 1080));
-            let within = QualitySummary::of_owned(&r("Movie.2020.1080p.BluRay.x264.mkv"), &p);
-            assert_eq!(
-                within,
-                QualitySummary::of(&r("Movie.2020.1080p.BluRay.x264.mkv"), &p)
-            );
-            let untagged = QualitySummary::of_owned(&r("The Matrix (1999).mkv"), &p);
+            assert!(!is_unknown_quality(&over));
+            let untagged = QualitySummary::of(&r("The Matrix (1999).mkv"));
             assert_eq!((untagged.resolution, untagged.source_tier), (0, 0));
-            assert!(is_unknown_quality(&untagged, 1080));
-            let cam = QualitySummary::of_owned(&r("Movie.2024.1080p.CAM.x264.mkv"), &p);
+            assert!(is_unknown_quality(&untagged));
+            let cam = QualitySummary::of(&r("Movie.2024.1080p.CAM.x264.mkv"));
             assert_eq!(
                 cam.source_tier, 0,
                 "a cam copy is unknown-lowest, never acquired over"
             );
-            assert!(is_unknown_quality(&cam, 1080));
+            assert!(is_unknown_quality(&cam));
         }
     }
 
-    /// `wrong_audio_language` is exactly the condition `score`'s wrong-`AUDIO_LANGUAGE` penalty
-    /// applies on: a release naming (or flagging) only audio languages outside a CONCRETE
-    /// requirement. Untagged and multi-audio releases, and a raw `original` (no per-title language),
-    /// never carry it.
+    /// `wrong_audio_language` is exactly the condition `rank_key` puts a release last on: a release
+    /// naming (or flagging) only audio languages outside a CONCRETE requirement. Untagged and
+    /// multi-audio releases, and a raw `original` (no per-title language), never are.
     #[test]
-    fn wrong_audio_language_matches_the_score_penalty() {
+    fn wrong_audio_language_matches_the_order() {
         let rel = |tag: &str, flag: &str| {
             parse(&raw(
                 "Torrentio\n1080p",
@@ -3745,87 +4044,223 @@ mod tests {
         .collect()
     }
 
+    /// Every release is either dropped by a hard filter or has a place in the order, whose points
+    /// are those of its four kinds.
     #[test]
-    fn the_parts_add_up_to_the_score() {
+    fn a_release_has_a_place_unless_a_hard_filter_drops_it() {
+        let mut never = prefs();
+        never.points.hdr10.never = true;
         let preferences = [
             prefs(),
             QualityPrefs {
-                max_resolution: MaxResolution::P2160,
-                prefer_hevc: false,
-                prefer_hdr: true,
+                points: crate::points::Points::seeded(false, true, MaxResolution::P2160),
                 ..prefs()
             },
             prefs().with_resolved_audio(Some("en"), &[]),
             QualityPrefs {
                 audio: AudioReq::Lang("ru".into()),
-                max_resolution: MaxResolution::P2160,
-                ..prefs()
+                ..all_allowed()
             },
+            never,
         ];
         for p in &preferences {
             for r in scored_fixtures() {
-                let summed = score_parts(&r, p)
-                    .ok()
-                    .map(|parts| parts.iter().map(|x| x.points).sum::<i64>());
-                assert_eq!(summed, score(&r, p), "{} under {p:?}", r.name);
+                let points = rank_key(&r, p).map(|(_, _, points, ..)| points);
+                let counted = p.points.total(&r.kinds());
+                let expected = hard_filter(&r, p).is_none().then_some(counted);
+                assert_eq!(points, expected, "{} under {p:?}", r.name);
             }
         }
     }
 
+    /// Ruling 33 of the points plan: a ready release of under 50 MB comes after every other ready
+    /// one, level with one in another language, and before one that is not ready. The size is the
+    /// one the search marks as its file's: a size in the release's name can be an episode's.
     #[test]
-    fn the_parts_come_in_the_order_score_adds_them() {
+    fn a_release_too_small_to_be_one_comes_last_among_the_ready() {
+        let mut p = prefs();
+        p.audio = AudioReq::Lang("eng".to_string());
+        let found = |hash: &str, name: &str, rest: &str| {
+            parse(&raw("t", &format!("{name}\n{rest}"), hash, Some("A.mkv")))
+        };
+        let ranked = rank(
+            vec![
+                found("hnot", "A.1080p.REMUX.x265", "\u{1f4be} 30 GB"),
+                found("htiny", "A.1080p.REMUX.x265", "\u{1f4be} 20 MB\nRD+"),
+                found("hrus", "A.1080p.BluRay.x265.Rus", "\u{1f4be} 9 GB\nRD+"),
+                found("hlow", "A.480p.HDTV.x264", "\u{1f4be} 50 MB\nRD+"),
+                found("hnosize", "A.480p.x264", "RD+"),
+            ],
+            &p,
+        );
+        let order: Vec<&str> = ranked.iter().map(|r| r.info_hash.as_str()).collect();
+        assert_eq!(order, ["hlow", "hnosize", "htiny", "hrus", "hnot"]);
+
+        for (description, size, too_small) in [
+            (
+                "S.S01.720p.x265.40MB\n\u{1f4be} 5.2 GB",
+                Some(5_200_000_000),
+                false,
+            ),
+            ("S.S01.720p [40MB/ep] x265", None, false),
+            ("S.S01.720p.x265.40MB 2.5 GB", Some(2_500_000_000), false),
+            (
+                "S.S01.720p.x265.900MB\n\u{1f4be} 49.9 MB",
+                Some(49_900_000),
+                true,
+            ),
+        ] {
+            let r = parse(&raw("t", description, "h", Some("A.mkv")));
+            assert_eq!(r.size_bytes, size, "{description}");
+            assert_eq!(is_too_small(&r), too_small, "{description}");
+        }
+    }
+
+    /// Ruling 32 of the points plan: the score a record is written with is the one the build before
+    /// gives a release of the same kinds. `score_before` is its `release::score` at 5abb75b, less
+    /// what no record says: the container, the size, the sharers, HDR and the languages.
+    #[test]
+    fn a_quality_is_written_with_the_score_the_build_before_gives_it() {
+        fn score_before(r: &ReleaseInfo) -> i64 {
+            let mut s: i64 = 0;
+            if r.cached {
+                s += 1_000_000;
+            }
+            s += r.resolution.unwrap_or(0) as i64 * 100;
+            s += match r.source {
+                Source::Remux => 8_000,
+                Source::BluRay => 6_000,
+                Source::Web => 3_000,
+                Source::Hdtv => 1_000,
+                Source::Cam | Source::Other => 0,
+            };
+            if r.codec == Some(Codec::Hevc) {
+                s += 5_000;
+            }
+            s
+        }
+        let mut seen = std::collections::HashSet::new();
+        for resolution in ["2160p.", "1080p.", "720p.", "480p.", ""] {
+            for source in ["REMUX.", "BluRay.", "WEB-DL.", "HDTV.", ""] {
+                for codec in ["x265", "x264", "GRP"] {
+                    for ready in ["\nRD+", ""] {
+                        let name = format!("A.2020.{resolution}{source}{codec}{ready}");
+                        let r = parse(&raw("t", &name, "h", None));
+                        let row = serde_json::to_value(QualitySummary::of(&r)).unwrap();
+                        assert_eq!(row["score"], score_before(&r), "{name}");
+                        seen.insert(score_before(&r));
+                    }
+                }
+            }
+        }
+        // HDTV in HEVC scores as BluRay does, and WEB in HEVC as a Remux.
+        assert_eq!(seen.len(), 5 * 8 * 2, "each kind tells in the score");
+    }
+
+    /// Rules 9 to 11 of the points design, in the order they are asked.
+    #[test]
+    fn the_order_asks_each_question_in_its_turn() {
         let r = parse(&raw(
             "Torrentio\n1080p",
             "Movie.2023.1080p.BluRay.x265\n\u{1f464} 12 \u{1f4be} 8 GB\nRD+",
             "h",
             Some("Movie.2023.1080p.BluRay.x265.mkv"),
         ));
-        let parts: Vec<Part> = score_parts(&r, &prefs())
-            .unwrap()
-            .into_iter()
-            .map(|p| p.part)
-            .collect();
-        assert_eq!(
-            parts,
-            vec![
-                Part::Ready,
-                Part::Resolution(1080),
-                Part::Source(Source::BluRay),
-                Part::Hevc,
-                Part::Container,
-                Part::Seeders(12),
-                Part::Size(8_000_000_000),
-            ]
-        );
-        let points: Vec<i64> = score_parts(&r, &prefs())
-            .unwrap()
-            .into_iter()
-            .map(|p| p.points)
-            .collect();
-        assert_eq!(
-            points,
-            vec![CACHED_BONUS, 108_000, 6_000, 5_000, 2_000, 24, 1_600]
-        );
+        let points = 1_080 + 60 + 15;
+        let among_equals = 2_000 + 24 + 1_600;
+        let place = rank_key(&r, &prefs()).unwrap();
+        assert_eq!(place, (true, true, points, true, among_equals));
         let wrong = parse(&raw(
             "Torrentio",
-            "M.2020.720p.WEB.Rus\n\u{1f1f7}\u{1f1fa}",
+            "M.2020.720p.Rus\n\u{1f1f7}\u{1f1fa}",
             "h",
             None,
         ));
         let english = prefs().with_resolved_audio(Some("en"), &[]);
-        assert_eq!(
-            score_parts(&wrong, &english).unwrap()[..2],
-            [
-                ScorePart {
-                    part: Part::Resolution(720),
-                    points: 72_000
-                },
-                ScorePart {
-                    part: Part::WrongAudio,
-                    points: -50_000
-                },
+        let place = rank_key(&wrong, &english).unwrap();
+        assert_eq!(place, (false, false, 720 + 10, false, 0));
+    }
+
+    /// Rule 9: whatever the points are.
+    #[test]
+    fn a_ready_release_comes_before_one_with_more_points() {
+        let ready = parse(&raw("t", "A.480p.HDTV.x264\nRD+", "hready", Some("A.mkv")));
+        let better = parse(&raw(
+            "t",
+            "A.1080p.BluRay.REMUX.x265\n\u{1f464} 900 \u{1f4be} 30 GB",
+            "hbetter",
+            Some("A.mkv"),
+        ));
+        let ranked = rank(vec![better, ready], &prefs());
+        let order: Vec<&str> = ranked.iter().map(|r| r.info_hash.as_str()).collect();
+        assert_eq!(order, ["hready", "hbetter"]);
+    }
+
+    /// Rule 11: at equal points a known source, then the container, the sharers and the size.
+    #[test]
+    fn equal_points_fall_back_to_size_and_seeders() {
+        let found = |hash: &str, name: &str, rest: &str, file: &str| {
+            parse(&raw("t", &format!("{name}\n{rest}\nRD+"), hash, Some(file)))
+        };
+        let releases = || {
+            vec![
+                found("havi", "A.1080p.HDTV.x264", "\u{1f4be} 9 GB", "A.avi"),
+                // Unknown counts as the lowest of each row, so as many points as HDTV in H.264.
+                found(
+                    "hnone",
+                    "A.1080p.x265",
+                    "\u{1f464} 900 \u{1f4be} 9 GB",
+                    "A.mkv",
+                ),
+                found("hsmall", "A.1080p.HDTV.x264", "\u{1f4be} 2 GB", "A.mkv"),
+                found("hbig", "A.1080p.HDTV.x264", "\u{1f4be} 9 GB", "A.mkv"),
+                found(
+                    "hshared",
+                    "A.1080p.HDTV.x264",
+                    "\u{1f464} 900 \u{1f4be} 2 GB",
+                    "A.mkv",
+                ),
             ]
-        );
+        };
+        let points: Vec<i64> = releases()
+            .iter()
+            .map(|r| prefs().points.total(&r.kinds()))
+            .collect();
+        assert_eq!(points, [1_090; 5]);
+        let ranked = rank(releases(), &prefs());
+        let order: Vec<&str> = ranked.iter().map(|r| r.info_hash.as_str()).collect();
+        assert_eq!(order, ["hshared", "hbig", "hsmall", "havi", "hnone"]);
+        // None of it makes up for one point.
+        let mut p = prefs();
+        p.points.hevc.points = 1;
+        let hevc = found("hhevc", "A.1080p.HDTV.x265", "\u{1f4be} 90 GB", "A.avi");
+        let mut all = releases();
+        all.push(hevc);
+        assert_eq!(rank(all, &p)[0].info_hash, "hhevc");
+    }
+
+    /// Rule 8.
+    #[test]
+    fn a_ruled_out_release_is_dropped() {
+        let mut p = prefs();
+        p.points.dolby_vision_only.never = true;
+        let dv = parse(&raw("t", "A.1080p.WEB-DL.DV.x265\nRD+", "h", None));
+        let kind = AKind::Picture(Picture::DolbyVisionOnly);
+        assert_eq!(hard_filter(&dv, &p), Some(HardFilter::RuledOut(kind)));
+        assert!(rank(vec![dv.clone()], &p).is_empty());
+        assert_eq!(rank(vec![dv], &prefs()).len(), 1);
+    }
+
+    /// Rule 8: a name that says nothing is not ruled out, though it counts as SDR.
+    #[test]
+    fn a_release_of_unknown_kind_is_not() {
+        let mut p = prefs();
+        for kind in [&mut p.points.sdr, &mut p.points.another, &mut p.points.p480] {
+            kind.never = true;
+        }
+        let untagged = parse(&raw("t", "A.Film.2020\nRD+", "h", None));
+        assert_eq!(untagged.kinds(), Kinds::default());
+        assert_eq!(rank(vec![untagged], &p).len(), 1);
     }
 
     #[test]
@@ -3837,16 +4272,57 @@ mod tests {
             "h",
             None,
         ));
-        assert_eq!(score_parts(&cam, &p), Err(HardFilter::Cam));
+        assert_eq!(hard_filter(&cam, &p), Some(HardFilter::Cam));
         let uhd = parse(&raw("Torrentio", "A.2160p.x265\nRD+", "h", None));
-        assert_eq!(
-            score_parts(&uhd, &p),
-            Err(HardFilter::AboveMaxResolution(2160))
-        );
+        let ruled_out = |of| Some(HardFilter::RuledOut(AKind::Resolution(of)));
+        assert_eq!(hard_filter(&uhd, &p), ruled_out(Resolution::P2160));
         let dead = parse(&raw("Torrentio", "A.1080p.x265\n\u{1f464} 0", "h", None));
-        assert_eq!(score_parts(&dead, &p), Err(HardFilter::NotReadyNoSeeders));
+        assert_eq!(hard_filter(&dead, &p), Some(HardFilter::NotReadyNoSeeders));
         for r in [&cam, &uhd, &dead] {
             assert_eq!(score(r, &p), None);
+        }
+        // Of several, the first; a release is dropped by the settings alone only where neither of
+        // the others would drop it (rule 32).
+        let mut p = p;
+        assert!(dropped_by_settings_alone(&uhd, &p));
+        p.points.p1080.never = true;
+        assert_eq!(hard_filter(&dead, &p), ruled_out(Resolution::P1080));
+        for r in [&cam, &dead] {
+            assert!(!dropped_by_settings_alone(r, &p));
+        }
+    }
+
+    /// Rules 15 and 26 of the points design: "Never" on a resolution drops a release that names a
+    /// height of that kind, and one whose name gives none and whose file, read before, shows it by
+    /// the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
+    #[test]
+    fn a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image() {
+        let filter = |r: &ReleaseInfo| hard_filter(r, &prefs());
+        let ruled_out = |of| Some(HardFilter::RuledOut(AKind::Resolution(of)));
+        for (height, expected) in [
+            ("4320p", ruled_out(Resolution::P2160)),
+            ("2160p", ruled_out(Resolution::P2160)),
+            ("4k", ruled_out(Resolution::P2160)),
+            ("1440p", ruled_out(Resolution::P1440)),
+            ("1200p", None),
+            ("1080p", None),
+            ("480p", None),
+        ] {
+            let r = parse(&raw("t", &format!("A.{height}.x265\nRD+"), "h", None));
+            assert_eq!(filter(&r), expected, "{height}");
+        }
+        let mut r = parse(&raw("t", "A.BluRay.x265\nRD+", "h", None));
+        assert_eq!(filter(&r), None, "nothing says its resolution");
+        for (of, expected) in [
+            (Resolution::P2160, ruled_out(Resolution::P2160)),
+            (Resolution::P1440, ruled_out(Resolution::P1440)),
+            (Resolution::P1080, None),
+        ] {
+            r.read = Some(QualitySummary {
+                image_resolution: Some(of),
+                ..QualitySummary::of(&r)
+            });
+            assert_eq!(filter(&r), expected, "an image of {of:?}");
         }
     }
 

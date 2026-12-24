@@ -968,10 +968,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             );
             Handled::AuthRefused(status)
         }
-        Added::Failed { status, .. }
-            if crate::error::ConnectionFailure::of_status(status)
-                == crate::error::ConnectionFailure::Refused =>
-        {
+        Added::Failed { status, .. } if crate::provider::refused_for_the_release(status) => {
             info!(
                 "move: the new account refused {} (tmdb {}); given up",
                 short_hash(&hash),
@@ -1039,7 +1036,8 @@ fn count_refused(refused: &mut Vec<RefusedHere>, state: &mut MoveState) {
 ///
 /// It first reads the move's state, the records, the lists and the new account's listing; when one
 /// cannot be read, or the listing is a suspect empty one, it handles nothing and the next run tries
-/// again. The state is written back only when the run handled something; a write that fails leaves
+/// again. The state is written back only when the run handled something, and with it the picks of
+/// each release given up end (`Store::put_move_state`); a write that fails leaves
 /// the next run to find the same outcomes again in the store, except that a release the account
 /// refused is asked for once more and a failed add is not counted.
 pub async fn run_once(app: &AppState) -> usize {
@@ -1118,6 +1116,10 @@ pub async fn run_once(app: &AppState) -> usize {
     // Whether the run stopped before it walked the whole list, and whether another release still
     // needs an add: either leaves a refusal with nothing to compare it with uncounted.
     let (mut cut_short, mut another_needs_an_add) = (false, false);
+    // Those the run leaves neither waiting nor brought over are given up, with their picks.
+    let mut given_up: HashSet<String> = (state.waiting.iter())
+        .map(|item| item.hash.to_ascii_lowercase())
+        .collect();
     let mut items = std::mem::take(&mut state.waiting).into_iter();
     for mut item in items.by_ref() {
         if app.run_gate.switch_waiting() {
@@ -1132,6 +1134,7 @@ pub async fn run_once(app: &AppState) -> usize {
             Handled::BroughtOver => {
                 state.brought_over += 1;
                 handled += 1;
+                given_up.remove(&item.hash.to_ascii_lowercase());
             }
             Handled::GivenUp => {
                 state.given_up += 1;
@@ -1213,8 +1216,12 @@ pub async fn run_once(app: &AppState) -> usize {
     kept.extend(items);
     kept.extend(refused.into_iter().map(|r| r.item));
     state.waiting = kept;
+    for item in &state.waiting {
+        given_up.remove(&item.hash.to_ascii_lowercase());
+    }
     if handled > 0 {
-        if let Err(e) = save_state(&app.store, &state).await {
+        let given_up = given_up.into_iter().collect();
+        if let Err(e) = app.store.put_move_state(&state, given_up).await {
             warn!("move: the state of the account move could not be saved ({e})");
         }
         info!(
@@ -1245,8 +1252,8 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 100,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -1571,7 +1578,7 @@ mod tests {
     // ── start ────────────────────────────────────────────────────────────────
 
     use crate::acquire::{Prober, TitleCheck, TitleValidator};
-    use crate::probe::{ProbeError, Track};
+    use crate::probe::{ProbeError, Probed};
     use crate::provider::{DebridProvider, MockProvider};
     use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
     use crate::settings::Settings;
@@ -1816,8 +1823,8 @@ mod tests {
         let account = new_account(&[]).await;
         let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = app_on(store.clone(), old.clone(), Some(&account)).await;
-        let mut record = old_record();
-        record.quality.prefer_hdr = true;
+        let limit = crate::config::MaxResolution::P1080;
+        let record = old_record().with_points(crate::points::Points::seeded(true, true, limit));
         crate::settings::save(&store, &record).await.unwrap();
         listed(&store, MediaKind::Movie, 1).await;
         store
@@ -2809,11 +2816,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Prober for Probe {
-        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+        async fn probe(&self, url: &str) -> Result<Probed, ProbeError> {
             if url.contains("corrupt") {
                 Err(ProbeError::Corrupt)
             } else {
-                Ok(Vec::new())
+                Ok(Probed::default())
             }
         }
     }
@@ -3537,7 +3544,6 @@ mod tests {
         crate::tasks::record_mirror_owned(
             &store,
             &app.tmdb_client,
-            &app.config.get().acquisition.prefs,
             std::slice::from_ref(&shown),
             &store.numberings(),
             crate::now_unix_secs(),
@@ -3621,7 +3627,6 @@ mod tests {
             crate::tasks::record_mirror_owned(
                 &store,
                 &app.tmdb_client,
-                &app.config.get().acquisition.prefs,
                 std::slice::from_ref(&shown),
                 &store.numberings(),
                 crate::now_unix_secs(),
@@ -3683,7 +3688,6 @@ mod tests {
         let pass = crate::tasks::record_mirror_owned(
             &store,
             &app.tmdb_client,
-            &app.config.get().acquisition.prefs,
             &crate::tasks::test_support::shown_as_identified(vec![
                 (
                     film_info("held"),
@@ -3813,7 +3817,7 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl Prober for Unasked {
-            async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+            async fn probe(&self, _url: &str) -> Result<Probed, ProbeError> {
                 panic!("nothing is probed")
             }
         }
@@ -4063,7 +4067,7 @@ mod tests {
             ("/Two.2002.720p.mkv", 2 * GB),
         ] {
             store
-                .put_reading("set".into(), path.into(), bytes, vec![], 1)
+                .put_reading("set".into(), path.into(), bytes, Default::default(), 1)
                 .await
                 .unwrap();
             let keep = crate::languages::Keep {
@@ -4766,6 +4770,26 @@ mod tests {
         let state = load_state(&store).await.unwrap().unwrap();
         assert_eq!((state.brought_over, state.given_up), (0, 2));
         assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// Ruling 159 of the points plan: the pick of a release ends when the move gives the release up,
+    /// refused by the new account here, and not when it was brought over or still waits.
+    #[tokio::test]
+    async fn the_pick_of_a_release_the_move_gives_up_ends() {
+        let items = [("refused", 1), ("here", 2), ("busy", 3)];
+        let (store, app, _) = moving(&[], &[("refused", 404), ("busy", 503)], &items).await;
+        let here = owned(MediaKind::Movie, 2, None, &[]);
+        store.put_owned("here".into(), here).await.unwrap();
+        let mark = crate::selection::fixtures::mark;
+        let marks = items.map(|(hash, id)| (crate::store::movie_slot(id), mark(hash)));
+        store.put_slot_picks(marks.to_vec()).await.unwrap();
+        run_once(&app).await;
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        assert_eq!(waiting(&store).await, ["busy"]);
+        let mut left: Vec<String> = store.stored_slot_picks().await.into_keys().collect();
+        left.sort();
+        assert_eq!(left, [2, 3].map(crate::store::movie_slot));
     }
 
     /// Only an answer that refuses the release, a 4xx other than 408 and 429, gives it up at once

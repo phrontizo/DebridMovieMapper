@@ -1421,7 +1421,7 @@ mod tests {
         let mut new = old.clone();
         new.watchlist.removal_delay_secs = 1;
         new.upgrade.interval_secs = 0;
-        new.acquisition.prefs.prefer_hdr = !new.acquisition.prefs.prefer_hdr;
+        new.acquisition.prefs.points.hdr10.points += 4;
         new.scan_interval_secs = 600;
         c.apply(&new).unwrap();
         let after = clients(&c);

@@ -14,16 +14,18 @@ use crate::config::{
     JellyfinConfig, Limits, MaxResolution, NotALanguage, SubReq, UpgradeConfig, WatchlistConfig,
     ACQUIRE_DEAD_TIMEOUT_SECS, AUDIO_ORIGINAL, AUDIO_ORIGINAL_MEANS, CDN_FIRST_READ_MB,
     EPISODE_CHECK_INTERVAL_SECS, EPISODE_FILE_NAMES_WORDS, FETCH_BUDGET_PER_RUN,
-    JELLYFIN_SYNC_INTERVAL_SECS, MAX_ACQUIRE_ATTEMPTS, MAX_RESOLUTION_WORDS, REMOVAL_DELAY_SECS,
-    SCAN_INTERVAL_SECS, SCRAPER_MIN_INTERVAL_MS, STALL_TIMEOUT_SECS, SUBTITLE_NONE_MEANS,
-    SUBTITLE_NONE_WORDS, UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS, UPGRADE_INTERVAL_SECS,
-    UPGRADE_OFF_WORDS, WATCHLIST_SYNC_INTERVAL_SECS,
+    JELLYFIN_SYNC_INTERVAL_SECS, MAX_ACQUIRE_ATTEMPTS, REMOVAL_DELAY_SECS, SCAN_INTERVAL_SECS,
+    SCRAPER_MIN_INTERVAL_MS, STALL_TIMEOUT_SECS, SUBTITLE_NONE_MEANS, SUBTITLE_NONE_WORDS,
+    UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS, UPGRADE_INTERVAL_SECS, UPGRADE_OFF_WORDS,
+    WATCHLIST_SYNC_INTERVAL_SECS,
 };
 use crate::error::AppError;
+use crate::points::{Points, KIND_FIELDS, KIND_LIMITS, STEP_LIMITS};
 use crate::provider::{choose_provider, ProviderKind};
 use crate::store::Store;
 use crate::vfs::EpisodeNames;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::ops::RangeInclusive;
 use tracing::{info, warn};
 
 /// The `ui_settings` key the record is kept under.
@@ -34,9 +36,14 @@ pub const SETTINGS_KEY: &str = "settings";
 /// happened: `seeded`, `raised` or `kept`.
 const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
 
+/// The `ui_settings` key of a second copy of the record's points, written with every save of the
+/// record. A build that does not know the points drops them when it writes the record, and
+/// [`load_or_seed`] then takes them from here.
+pub(crate) const POINTS_KEPT_KEY: &str = "points_kept";
+
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
-pub const MOVED: [&str; 30] = [
+pub const MOVED: [&str; 29] = [
     "RD_API_TOKEN",
     "TORBOX_API_KEY",
     "SCRAPER_ADDON_URL",
@@ -58,7 +65,6 @@ pub const MOVED: [&str; 30] = [
     "UPGRADE_BUDGET_PER_TICK",
     "UPGRADE_IDLE_SECS",
     "DEDUP_REMOVE_DUPLICATES",
-    "ALLOW_RESOLUTION_DOWNGRADE",
     "SCAN_INTERVAL_SECS",
     "WATCHLIST_SYNC_INTERVAL_SECS",
     "EPISODE_CHECK_INTERVAL_SECS",
@@ -82,6 +88,20 @@ pub struct Settings {
     pub upgrades: UpgradeSettings,
     pub advanced: AdvancedSettings,
     pub identity: Identity,
+    /// `None` only in a record an older build wrote, or one whose points are no JSON object, until
+    /// [`load_or_seed`] fills it. The record goes on holding the switches `prefer_hevc` and
+    /// `prefer_hdr` and the highest resolution `max_resolution` as these points stand for them, for
+    /// a build that goes back. This build reads the two switches only where there are no points, and
+    /// the highest resolution only at start-up ([`fill_points`]).
+    #[serde(default, deserialize_with = "points_if_readable")]
+    pub points: Option<Points>,
+}
+
+/// The points of a stored record: `None` where the field is no JSON object, so that it never stops
+/// a start for which the rest of the record reads.
+fn points_if_readable<'de, D: Deserializer<'de>>(stored: D) -> Result<Option<Points>, D::Error> {
+    let stored = serde_json::Value::deserialize(stored)?;
+    Ok(serde_json::from_value(stored).ok())
 }
 
 /// The debrid provider and the release search. `provider` is `"realdebrid"` or `"torbox"`, and
@@ -116,7 +136,8 @@ pub struct JellyfinSettings {
 }
 
 /// `MAX_RESOLUTION` (`720p`, `1080p` or `2160p`), `AUDIO_LANGUAGE` (`original` or a language
-/// code), `SUBTITLE_LANGUAGE` (`none` or a language code), `PREFER_HEVC` and `PREFER_HDR`.
+/// code), `SUBTITLE_LANGUAGE` (`none` or a language code), `PREFER_HEVC` and `PREFER_HDR`. The
+/// first and the last two are kept for a build without the points ([`Settings::points`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QualitySettings {
@@ -137,7 +158,7 @@ pub struct LibrarySettings {
     pub episode_file_names: String,
 }
 
-/// The upgrade engine and the two removal switches. `upgrade_interval_secs` 0 turns the engine
+/// The upgrade engine and the removal of duplicates. `upgrade_interval_secs` 0 turns the engine
 /// off, and `upgrade_budget_per_tick` `None` is no cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -146,7 +167,6 @@ pub struct UpgradeSettings {
     pub upgrade_budget_per_tick: Option<u32>,
     pub upgrade_idle_secs: u64,
     pub dedup_remove_duplicates: bool,
-    pub allow_resolution_downgrade: bool,
 }
 
 /// The intervals, the acquisition timeouts and attempts, and the first read's size in MB.
@@ -534,6 +554,7 @@ impl Settings {
         let episode_file_names = parse_episode_file_names(lookup("EPISODE_FILE_NAMES"));
         let acquire_dead_timeout = lookup("ACQUIRE_DEAD_TIMEOUT_SECS");
         let prefs = &acquisition.prefs;
+        let (prefer_hevc, prefer_hdr) = prefs.points.switches();
         Settings {
             debrid: DebridSettings {
                 provider: provider
@@ -555,11 +576,11 @@ impl Settings {
                 rclone_mount_path: non_blank(lookup("JELLYFIN_RCLONE_MOUNT_PATH").as_deref()),
             },
             quality: QualitySettings {
-                max_resolution: prefs.max_resolution.word().to_string(),
+                max_resolution: prefs.points.limit().word().to_string(),
                 audio_language: audio_text(&prefs.audio),
                 subtitle_language: subtitle_text(&prefs.subtitle),
-                prefer_hevc: prefs.prefer_hevc,
-                prefer_hdr: prefs.prefer_hdr,
+                prefer_hevc,
+                prefer_hdr,
             },
             library: LibrarySettings {
                 removal_delay_secs: watchlist.removal_delay_secs,
@@ -571,11 +592,6 @@ impl Settings {
                 upgrade_budget_per_tick: upgrade.budget_per_tick,
                 upgrade_idle_secs: upgrade.idle_secs,
                 dedup_remove_duplicates: seed_dedup(lookup("DEDUP_REMOVE_DUPLICATES")),
-                allow_resolution_downgrade: AcquisitionConfig::parse_bool(
-                    lookup("ALLOW_RESOLUTION_DOWNGRADE"),
-                    "ALLOW_RESOLUTION_DOWNGRADE",
-                    false,
-                ),
             },
             advanced: AdvancedSettings {
                 scan_interval_secs: parse_scan_interval(lookup("SCAN_INTERVAL_SECS")),
@@ -590,7 +606,32 @@ impl Settings {
                 cdn_first_read_mb: parse_cdn_first_read_mb(lookup("CDN_FIRST_READ_MB")),
             },
             identity: Identity::default(),
+            points: Some(prefs.points.clone()),
         }
+    }
+
+    /// The record's points, or where it has none those its two switches and its highest resolution
+    /// stand for (rules 5 and 26 of the points design).
+    fn points_in_force(&self) -> Points {
+        self.points.clone().unwrap_or_else(|| {
+            let q = &self.quality;
+            Points::seeded(q.prefer_hevc, q.prefer_hdr, self.stored_limit())
+        })
+    }
+
+    /// The highest resolution the record holds. A word nobody knows is 1080p, as the build before
+    /// the points reads it.
+    fn stored_limit(&self) -> MaxResolution {
+        MaxResolution::parse(text(&self.quality.max_resolution))
+    }
+
+    /// The record with `points`, and its two switches and its highest resolution as they stand for
+    /// them.
+    pub(crate) fn with_points(mut self, points: Points) -> Settings {
+        (self.quality.prefer_hevc, self.quality.prefer_hdr) = points.switches();
+        self.quality.max_resolution = points.limit().word().to_string();
+        self.points = Some(points);
+        self
     }
 
     /// The running configuration this record and the environment-only values give. Each value goes
@@ -606,15 +647,18 @@ impl Settings {
             &self.upgrades,
             &self.advanced,
         );
+        let points = self.points_in_force();
+        let (prefer_hevc, prefer_hdr) = points.switches();
         let mut acquisition = AcquisitionConfig::from_parts(
-            text(&q.max_resolution),
+            text(points.limit().word()),
             text(&q.audio_language),
             text(&q.subtitle_language),
-            text(q.prefer_hevc),
-            text(q.prefer_hdr),
+            text(prefer_hevc),
+            text(prefer_hdr),
             text(a.stall_timeout_secs),
             text(a.max_acquire_attempts),
         );
+        acquisition.prefs.points = points;
         acquisition.scraper_addon_url = non_blank(d.scraper_addon_url.as_deref());
         acquisition.scraper_proxy_url = non_blank(d.scraper_proxy_url.as_deref());
         acquisition.acquire_dead_timeout_secs =
@@ -644,7 +688,6 @@ impl Settings {
                 text(u.upgrade_idle_secs),
             ),
             dedup_remove_duplicates: u.dedup_remove_duplicates,
-            allow_resolution_downgrade: u.allow_resolution_downgrade,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(text(a.cdn_first_read_mb)),
             episode_file_names: parse_episode_file_names(text(&l.episode_file_names)),
             jellyfin: self.jellyfin.connection(),
@@ -681,7 +724,9 @@ fn unwritable(cause: &str) -> AppError {
 
 /// The stored record, or `None` when the database has none. A record that cannot be read, or does
 /// not decode as settings, is an `AppError::SettingsRecord` that says so and names the cause (the
-/// store's, or where decoding stopped), never what the record holds.
+/// store's, or where decoding stopped), never what the record holds. The two switches of a record
+/// with points are as its points stand for them. Its highest resolution is the stored one, since
+/// [`fill_points`] tells by it that an older build changed it; from then on the two agree.
 pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
     let stored = store
         .try_ui_setting(SETTINGS_KEY)
@@ -690,37 +735,77 @@ pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
     let Some(stored) = stored else {
         return Ok(None);
     };
-    serde_json::from_str(&stored).map(Some).map_err(|e| {
+    let stored: Settings = serde_json::from_str(&stored).map_err(|e| {
         unreadable(&format!(
             "it does not decode as settings at line {}, column {}",
             e.line(),
             e.column()
         ))
+    })?;
+    let Some(points) = stored.points.clone() else {
+        return Ok(Some(stored));
+    };
+    let max_resolution = stored.quality.max_resolution.clone();
+    let mut stored = stored.with_points(points);
+    stored.quality.max_resolution = max_resolution;
+    Ok(Some(stored))
+}
+
+/// The record's stored form ([`encode`]): the JSON text the store keeps as the `ui_settings` value
+/// under [`SETTINGS_KEY`], and that of its points, kept under [`POINTS_KEPT_KEY`].
+pub(crate) struct Encoded {
+    pub record: String,
+    pub points: String,
+}
+
+/// The stored form of `s`, with its points and, as they stand for them, its two switches and its
+/// highest resolution.
+/// [`save`], [`save_changed`], `Store::begin_account_move` and `Store::begin_server_move` all store
+/// what this gives. The error names no value.
+pub(crate) fn encode(s: &Settings) -> Result<Encoded, AppError> {
+    let points = s.points_in_force();
+    let text = |encoded: Result<String, serde_json::Error>| {
+        encoded.map_err(|_| AppError::Task("the settings record does not encode".to_string()))
+    };
+    Ok(Encoded {
+        points: text(serde_json::to_string(&points))?,
+        record: text(serde_json::to_string(&s.clone().with_points(points)))?,
     })
 }
 
-/// The record's stored form: its JSON text, which the store keeps as the `ui_settings` value under
-/// [`SETTINGS_KEY`]. [`save`], [`save_with_new_languages`], `Store::begin_account_move` and
-/// `Store::begin_server_move` all store what this gives. The error names no value.
-pub(crate) fn encode(s: &Settings) -> Result<String, AppError> {
-    serde_json::to_string(s)
-        .map_err(|_| AppError::Task("the settings record does not encode".to_string()))
-}
-
-/// Store `s` as the record.
+/// Store `s` as the record, noting no change.
 pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
-    store.set_ui_setting(SETTINGS_KEY, encode(s)?).await
+    save_changed(store, s, Changed::default(), crate::now_unix_secs()).await?;
+    Ok(())
 }
 
-/// [`save`] of a record that names another sound or subtitle language than the running
-/// configuration, which stores `at` with it as the time of the change
-/// (`Store::save_settings_with_new_languages`).
-pub(crate) async fn save_with_new_languages(
+/// Which settings a save changes that hold the library still for a day: the sound or the subtitle
+/// language (rule 14 of the unread-files design), and the points, a "Never" or the step (rule 27 of
+/// the points design).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Changed {
+    pub languages: bool,
+    pub points: bool,
+}
+
+/// [`save`], storing `at` with the record as the time of each change in `changed`
+/// (`Store::save_settings`, which says when it is left out). Returns whether a time was stored.
+pub(crate) async fn save_changed(
     store: &Store,
     s: &Settings,
+    changed: Changed,
     at: u64,
-) -> Result<(), AppError> {
-    store.save_settings_with_new_languages(encode(s)?, at).await
+) -> Result<bool, AppError> {
+    store.save_settings(encode(s)?, changed, at).await
+}
+
+/// The error for points the store could not write at start-up, saying what the operator can do.
+fn unfilled(cause: &str) -> AppError {
+    AppError::SettingsRecord(format!(
+        "The points of the kinds of release could not be stored, because the database could not \
+         be written ({cause}). The next start tries again; check that the database file can be \
+         written and that its disk has space."
+    ))
 }
 
 /// The error for a raise of the stall timeout the store could not write, saying what the operator
@@ -740,15 +825,19 @@ fn unraised(cause: &str) -> AppError {
 /// `AppError::SettingsRecord` that says nothing was stored; an environment the seed refuses is
 /// the seed's `AppError::Config`.
 ///
-/// A stored record goes through [`raise_stall_timeout_once`] first. A seed writes the
-/// [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded is never
-/// raised, and a start that stops between the two writes seeds again.
+/// A stored record goes through [`fill_points`] and [`raise_stall_timeout_once`] first. A seed
+/// writes the [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded
+/// is never raised, and a start that stops between the two writes seeds again. The start of a
+/// stored record also warns of a time of change that lies in the future
+/// ([`warn_of_times_in_the_future`]).
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, AppError> {
     if let Some(stored) = load(store).await? {
-        return raise_stall_timeout_once(store, stored).await;
+        let filled = fill_points(store, stored).await?;
+        warn_of_times_in_the_future(store).await;
+        return raise_stall_timeout_once(store, filled).await;
     }
     let seeded = Settings::seed(lookup)?;
     store
@@ -760,6 +849,111 @@ pub async fn load_or_seed(
         .map_err(|e| unwritable(&cause(&e)))?;
     info!("The database had no settings; stored the settings the environment gives");
     Ok(seeded)
+}
+
+/// `stored` with points, saved when it had none: those kept beside the record by an earlier start
+/// of this build ([`POINTS_KEPT_KEY`]), else those its two switches and its highest resolution stand
+/// for (rules 5 and 26 of the points design). A switch or a highest resolution that differs from
+/// what the kept points stand for was set in the build before, so they follow it
+/// ([`Points::turn_switches`], [`Points::turn_limit`]). The build that wrote the record compared
+/// copies by other rules, so this counts as a change of the points, noted in the same transaction
+/// once setup is finished (rule 27).
+///
+/// The points of a record that holds them beside a highest resolution they do not stand for follow
+/// that too, and are saved as the same change.
+///
+/// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
+/// the start as a record that cannot be read does, since an admin may have set what it holds, and
+/// a write that fails stops it with [`unfilled`].
+async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppError> {
+    let limit = stored.stored_limit();
+    if let Some(mut points) = stored.points.clone() {
+        if points.limit() == limit {
+            return Ok(stored);
+        }
+        points.turn_limit(limit);
+        let (filled, held) = save_filled(store, stored.with_points(points)).await?;
+        info!(
+            "The stored highest resolution is {}, which is not what the stored points stand for; \
+             the resolutions between the two follow it now{held}",
+            limit.word()
+        );
+        return Ok(filled);
+    }
+    let kept = store
+        .try_ui_setting_row(POINTS_KEPT_KEY)
+        .await
+        .map_err(|e| unreadable(&cause(&e)))?;
+    let kept = kept.and_then(|row| {
+        let points = serde_json::from_slice::<String>(&row)
+            .and_then(|text| serde_json::from_str::<Points>(&text));
+        if points.is_err() {
+            warn!("ui_settings row {POINTS_KEPT_KEY} does not decode; it is passed over");
+        }
+        let mut points = points.ok()?;
+        points.turn_switches(stored.quality.prefer_hevc, stored.quality.prefer_hdr);
+        points.turn_limit(limit);
+        Some(points)
+    });
+    let from = match &kept {
+        Some(_) => "the points kept from an earlier start of this version",
+        None => "the points its HEVC and HDR switches and its highest resolution stand for",
+    };
+    let points = kept.unwrap_or_else(|| stored.points_in_force());
+    let (filled, held) = save_filled(store, stored.with_points(points)).await?;
+    info!("The stored settings had no points for the kinds of release; stored {from}{held}");
+    Ok(filled)
+}
+
+/// Save `filled`, whose points [`fill_points`] changed, as a change of the points, and say what a
+/// log line of it adds: that nothing is replaced for a day, where the time was noted.
+async fn save_filled(
+    store: &Store,
+    filled: Settings,
+) -> Result<(Settings, &'static str), AppError> {
+    let changed = Changed {
+        points: true,
+        ..Changed::default()
+    };
+    let noted = save_changed(store, &filled, changed, crate::now_unix_secs())
+        .await
+        .map_err(|e| unfilled(&cause(&e)))?;
+    let held = if noted {
+        ". No copy in the library is replaced, or deleted as a duplicate, for a day"
+    } else {
+        ""
+    };
+    Ok((filled, held))
+}
+
+/// Warn of each time a language setting or the points last changed that lies in the future, as one
+/// noted while the clock ran ahead does: the library is held still until a day after it. Times that
+/// cannot be read hold it still too, and are said here. Neither stops the start.
+async fn warn_of_times_in_the_future(store: &Store) {
+    let changes = match store.setting_changes().await {
+        Ok(changes) => changes,
+        Err(e) => {
+            warn!(
+                "When a language setting or the points last changed could not be read ({e}). \
+                 No copy in the library is replaced, or deleted as a duplicate, until it can be."
+            );
+            return;
+        }
+    };
+    let now = crate::now_unix_secs();
+    for (what, at) in [
+        ("a language setting", changes.languages),
+        ("the points of the kinds of release", changes.points),
+    ] {
+        if let Some(ahead) = at.and_then(|at| at.checked_sub(now)).filter(|n| *n > 0) {
+            warn!(
+                "The time {what} last changed lies in the future, {ahead} seconds from now, so \
+                 the clock is wrong now or was wrong then. No copy in the library is replaced, or \
+                 deleted as a duplicate, until a day after that time. Once the clock is right, \
+                 saving another change of {what} ends the wait a day later."
+            );
+        }
+    }
 }
 
 /// `stored` after the one raise of the stall timeout (rule 4 of the fetch-states design). A record
@@ -821,9 +1015,10 @@ pub fn env_set(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
 /// `2160p` and a clamped number is the stored limit. A token counts as the stored one only for
 /// the stored provider, and a Jellyfin address is compared without its trailing `/`s. A variable
 /// that is unset or blank is never named, nor are `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`
-/// while the record holds no Jellyfin connection, since compose.yml always passes them. The
-/// parsers' warnings are not logged here: the environment's values are not the ones the service
-/// uses.
+/// while the record holds no Jellyfin connection, since compose.yml always passes them. Nor are
+/// `MAX_RESOLUTION`, `PREFER_HEVC` and `PREFER_HDR`, which say only what points a new database
+/// starts with. The parsers' warnings are not logged here: the environment's values are not the
+/// ones the service uses.
 pub fn env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
     let set = env_set(lookup);
     if set.is_empty() {
@@ -878,11 +1073,11 @@ fn holds_the_same(
             s.jellyfin.connection().is_none()
                 || s.jellyfin.rclone_mount_path == e.jellyfin.rclone_mount_path
         }
-        "MAX_RESOLUTION" => s.quality.max_resolution == e.quality.max_resolution,
         "AUDIO_LANGUAGE" => s.quality.audio_language == e.quality.audio_language,
         "SUBTITLE_LANGUAGE" => s.quality.subtitle_language == e.quality.subtitle_language,
-        "PREFER_HEVC" => s.quality.prefer_hevc == e.quality.prefer_hevc,
-        "PREFER_HDR" => s.quality.prefer_hdr == e.quality.prefer_hdr,
+        // They say only which points a new database starts with. The Settings page shows the points
+        // and no such setting, so an admin could not make the record agree with them.
+        "MAX_RESOLUTION" | "PREFER_HEVC" | "PREFER_HDR" => true,
         "REMOVAL_DELAY_SECS" => s.library.removal_delay_secs == e.library.removal_delay_secs,
         "FETCH_BUDGET_PER_RUN" => s.library.fetch_budget_per_run == e.library.fetch_budget_per_run,
         "EPISODE_FILE_NAMES" => s.library.episode_file_names == e.library.episode_file_names,
@@ -895,9 +1090,6 @@ fn holds_the_same(
         "UPGRADE_IDLE_SECS" => s.upgrades.upgrade_idle_secs == e.upgrades.upgrade_idle_secs,
         "DEDUP_REMOVE_DUPLICATES" => {
             s.upgrades.dedup_remove_duplicates == e.upgrades.dedup_remove_duplicates
-        }
-        "ALLOW_RESOLUTION_DOWNGRADE" => {
-            s.upgrades.allow_resolution_downgrade == e.upgrades.allow_resolution_downgrade
         }
         "SCAN_INTERVAL_SECS" => s.advanced.scan_interval_secs == e.advanced.scan_interval_secs,
         "WATCHLIST_SYNC_INTERVAL_SECS" => {
@@ -947,14 +1139,6 @@ pub fn warn_env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>)
 // stores, so `Settings::to_config` reads it as it is. A refusal's message gives the accepted range
 // or words and never repeats what was typed.
 
-/// The values `max_resolution` holds, as the record stores them: the first word of each ceiling
-/// in `config::MAX_RESOLUTION_WORDS`, for the page's choice.
-pub const RESOLUTION_CHOICES: [&str; 3] = [
-    MAX_RESOLUTION_WORDS[0].1[0],
-    MAX_RESOLUTION_WORDS[1].1[0],
-    MAX_RESOLUTION_WORDS[2].1[0],
-];
-
 /// The values `episode_file_names` holds (`config::EPISODE_FILE_NAMES_WORDS`), for the page's
 /// choice.
 pub const EPISODE_NAMES_CHOICES: [&str; 2] =
@@ -997,7 +1181,7 @@ fn range_text<T: std::fmt::Display>(min: T, max: Option<T>) -> String {
 }
 
 /// "a, b or c".
-fn either(words: &[&str]) -> String {
+pub(crate) fn either(words: &[&str]) -> String {
     match words.split_last() {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
@@ -1144,6 +1328,26 @@ impl<'a> FormFields<'a> {
         }
     }
 
+    /// A kind's points or the step: a whole number within `limits`, or `starting` when blank. The
+    /// limits are written with their thousands grouped, as the page shows them.
+    fn points<T>(&mut self, field: &'static str, limits: RangeInclusive<i64>, starting: T) -> T
+    where
+        T: TryFrom<i64>,
+    {
+        let Some(text) = self.text(field) else {
+            return starting;
+        };
+        let typed = text.parse().ok().filter(|n| limits.contains(n));
+        typed.and_then(|n| T::try_from(n).ok()).unwrap_or_else(|| {
+            let [min, max] = [limits.start(), limits.end()].map(|n| match n.abs() {
+                1_000.. => format!("{},{:03}", n / 1_000, n.abs() % 1_000),
+                _ => n.to_string(),
+            });
+            self.refuse(field, format!("Type a whole number from {min} to {max}."));
+            starting
+        })
+    }
+
     /// A checkbox: off when the form does not send it, else one of the boolean words.
     fn switch(&mut self, field: &'static str) -> bool {
         let Some(value) = (self.get)(field) else {
@@ -1164,31 +1368,31 @@ impl<'a> FormFields<'a> {
     }
 }
 
-/// The quality group a form holds: `max_resolution` (one of `config::MAX_RESOLUTION_WORDS`, stored
-/// as `720p`, `1080p` or `2160p`), `audio_language` (`original` or a language code),
-/// `subtitle_language` (`none`, `off` or a language code, `off` stored as `none`), and the
-/// checkboxes `prefer_hevc` and `prefer_hdr`. A language code is taken as `config::lang_code`
-/// takes it, lowercased; a subtitle code that means no language is refused, as `SubReq::parse`
-/// refuses it.
+/// What a form of the quality group holds ([`quality_from_form`]): the group's two languages. The
+/// rest of it follows the record's points ([`Points::switches`], [`Points::limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityForm {
+    pub audio_language: String,
+    pub subtitle_language: String,
+}
+
+impl QualityForm {
+    /// Put the form's values in `quality`, a record's group, whose other fields stay as they are.
+    pub fn put_in(self, quality: &mut QualitySettings) {
+        quality.audio_language = self.audio_language;
+        quality.subtitle_language = self.subtitle_language;
+    }
+}
+
+/// The languages a form of the quality group holds: `audio_language` (`original` or a language
+/// code) and `subtitle_language` (`none`, `off` or a language code, `off` stored as `none`). A
+/// language code is taken as `config::lang_code` takes it, lowercased; a subtitle code that means no
+/// language is refused, as `SubReq::parse` refuses it.
 pub fn quality_from_form(
     get: &dyn Fn(&str) -> Option<String>,
-) -> Result<QualitySettings, Vec<FieldError>> {
+) -> Result<QualityForm, Vec<FieldError>> {
     let mut f = FormFields::new(get);
     let default = QualitySettings::default();
-    let max_resolution = match f.text("max_resolution") {
-        None => default.max_resolution,
-        Some(typed) => match MaxResolution::try_parse(&typed) {
-            Some(resolution) => resolution.word().to_string(),
-            None => {
-                let words: Vec<&str> = MAX_RESOLUTION_WORDS
-                    .iter()
-                    .flat_map(|(_, words)| words.iter().copied())
-                    .collect();
-                f.refuse("max_resolution", format!("Choose {}.", either(&words)));
-                default.max_resolution
-            }
-        },
-    };
     let audio_language = match f.text("audio_language") {
         None => default.audio_language,
         Some(typed) if typed.eq_ignore_ascii_case(AUDIO_ORIGINAL) => AUDIO_ORIGINAL.to_string(),
@@ -1231,15 +1435,25 @@ pub fn quality_from_form(
             }
         },
     };
-    let prefer_hevc = f.switch("prefer_hevc");
-    let prefer_hdr = f.switch("prefer_hdr");
-    f.finish(QualitySettings {
-        max_resolution,
+    f.finish(QualityForm {
         audio_language,
         subtitle_language,
-        prefer_hevc,
-        prefer_hdr,
     })
+}
+
+/// The points a form holds: for each kind its number `points_<name>`, blank for the one DMM starts
+/// with, and its box `never_<name>`, and the step as `points_step` (rules 1 and 2 of the points
+/// design). `<name>` is the kind's name in the record.
+pub fn points_from_form(get: &dyn Fn(&str) -> Option<String>) -> Result<Points, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let mut points = Points::default();
+    for field in &KIND_FIELDS {
+        let kind = (field.of)(&mut points);
+        kind.points = f.points(field.points, KIND_LIMITS, kind.points);
+        kind.never = f.switch(field.never);
+    }
+    points.step = f.points("points_step", STEP_LIMITS, points.step);
+    f.finish(points)
 }
 
 /// The library group a form holds: `removal_delay_secs` and `fetch_budget_per_run`
@@ -1274,9 +1488,9 @@ pub fn library_from_form(
 /// The upgrades group a form holds: `upgrade_interval_secs` (0 or one of
 /// `config::UPGRADE_OFF_WORDS` for the engine off, else `config::UPGRADE_INTERVAL_SECS`),
 /// `upgrade_budget_per_tick` (blank for no cap, else within `config::UPGRADE_BUDGET_PER_TICK`),
-/// `upgrade_idle_secs` (`config::UPGRADE_IDLE_SECS`), and the checkboxes `dedup_remove_duplicates`
-/// and `allow_resolution_downgrade`. Whether a switch that deletes may be turned on is asked of the
-/// stored record ([`switches_turned_on`]), not here.
+/// `upgrade_idle_secs` (`config::UPGRADE_IDLE_SECS`), and the checkbox `dedup_remove_duplicates`.
+/// Whether a switch that deletes may be turned on is asked of the stored record
+/// ([`switches_turned_on`]), not here.
 pub fn upgrades_from_form(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<UpgradeSettings, Vec<FieldError>> {
@@ -1331,13 +1545,11 @@ pub fn upgrades_from_form(
     };
     let upgrade_idle_secs = f.number("upgrade_idle_secs", UPGRADE_IDLE_SECS, Unit::Seconds);
     let dedup_remove_duplicates = f.switch("dedup_remove_duplicates");
-    let allow_resolution_downgrade = f.switch("allow_resolution_downgrade");
     f.finish(UpgradeSettings {
         upgrade_interval_secs,
         upgrade_budget_per_tick,
         upgrade_idle_secs,
         dedup_remove_duplicates,
-        allow_resolution_downgrade,
     })
 }
 
@@ -1376,7 +1588,7 @@ pub fn advanced_from_form(
     f.finish(advanced)
 }
 
-/// The three switches that delete (rule 9). A save that turns one on needs the admin's tick that
+/// The two switches that delete (rule 9). A save that turns one on needs the admin's tick that
 /// they have read what it deletes; one that leaves it on, or turns it off, needs none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeletingSwitch {
@@ -1384,15 +1596,12 @@ pub enum DeletingSwitch {
     UpgradeEngine,
     /// `dedup_remove_duplicates`.
     RemoveDuplicates,
-    /// `allow_resolution_downgrade`.
-    ResolutionDowngrade,
 }
 
 impl DeletingSwitch {
-    pub const ALL: [DeletingSwitch; 3] = [
+    pub const ALL: [DeletingSwitch; 2] = [
         DeletingSwitch::UpgradeEngine,
         DeletingSwitch::RemoveDuplicates,
-        DeletingSwitch::ResolutionDowngrade,
     ];
 
     /// The upgrades field that turns the switch on: for the upgrade engine, its interval.
@@ -1400,7 +1609,6 @@ impl DeletingSwitch {
         match self {
             DeletingSwitch::UpgradeEngine => "upgrade_interval_secs",
             DeletingSwitch::RemoveDuplicates => "dedup_remove_duplicates",
-            DeletingSwitch::ResolutionDowngrade => "allow_resolution_downgrade",
         }
     }
 
@@ -1409,7 +1617,6 @@ impl DeletingSwitch {
         match self {
             DeletingSwitch::UpgradeEngine => upgrades.upgrade_interval_secs != 0,
             DeletingSwitch::RemoveDuplicates => upgrades.dedup_remove_duplicates,
-            DeletingSwitch::ResolutionDowngrade => upgrades.allow_resolution_downgrade,
         }
     }
 }
@@ -1884,7 +2091,6 @@ mod tests {
             u.dedup_remove_duplicates,
             "removing duplicates is on by default, the one default that changed"
         );
-        assert!(!u.allow_resolution_downgrade);
         let a = &s.advanced;
         assert_eq!(a.scan_interval_secs, 60);
         assert_eq!(a.watchlist_sync_interval_secs, 900);
@@ -1948,20 +2154,26 @@ mod tests {
         assert_eq!(env_differing(&stored, &lookup), ["DEDUP_REMOVE_DUPLICATES"]);
     }
 
-    /// Each removal switch seeds its own field, so a name swap can never turn on the deletion
-    /// the admin meant to leave off.
+    /// Rule 26 of the points design: a value still set for the switch that is gone seeds nothing and
+    /// differs from nothing, and a record that still holds it reads like one that does not. A record
+    /// this build writes reads in the build before, which takes a missing field for off.
     #[test]
-    fn each_removal_switch_seeds_its_own_field() {
-        let u = seeded(&[("ALLOW_RESOLUTION_DOWNGRADE", "true")]).upgrades;
-        assert!(u.allow_resolution_downgrade && u.dedup_remove_duplicates);
-        let u = seeded(&[("DEDUP_REMOVE_DUPLICATES", "false")]).upgrades;
-        assert!(!u.allow_resolution_downgrade && !u.dedup_remove_duplicates);
-        let u = seeded(&[
-            ("DEDUP_REMOVE_DUPLICATES", "no"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "yes"),
-        ])
-        .upgrades;
-        assert!(u.allow_resolution_downgrade && !u.dedup_remove_duplicates);
+    fn a_value_left_of_the_switch_for_copies_above_the_limit_is_ignored() {
+        let left = ("ALLOW_RESOLUTION_DOWNGRADE", "true");
+        assert_eq!(seeded(&[left]), seeded(&[]));
+        let u = seeded(&[("DEDUP_REMOVE_DUPLICATES", "no"), left]).upgrades;
+        assert!(!u.dedup_remove_duplicates);
+        assert!(env_differing(&Settings::default(), &env(&[left])).is_empty());
+        let mut stored = Settings::default();
+        stored.upgrades.dedup_remove_duplicates = false;
+        for was in [false, true] {
+            let mut json = serde_json::to_value(&stored).unwrap();
+            let upgrades = json["upgrades"].as_object_mut().unwrap();
+            assert!(!upgrades.contains_key("allow_resolution_downgrade"));
+            upgrades.insert("allow_resolution_downgrade".into(), was.into());
+            let read = serde_json::from_value::<Settings>(json).unwrap();
+            assert_eq!(read, stored, "{was}");
+        }
     }
 
     /// Every moved variable is read as the old `Config::from_env` read it: trimmed, blank as
@@ -2121,11 +2333,6 @@ mod tests {
             !seed("DEDUP_REMOVE_DUPLICATES", "no")
                 .upgrades
                 .dedup_remove_duplicates
-        );
-        assert!(
-            seed("ALLOW_RESOLUTION_DOWNGRADE", "on")
-                .upgrades
-                .allow_resolution_downgrade
         );
         assert_eq!(
             seed("SCAN_INTERVAL_SECS", "1").advanced.scan_interval_secs,
@@ -2297,6 +2504,7 @@ mod tests {
                     prefer_hdr: true,
                     ..QualitySettings::default()
                 },
+                points: None,
                 ..Settings::default()
             }
         );
@@ -2307,7 +2515,10 @@ mod tests {
         assert_eq!(s.advanced.cdn_first_read_mb, 8);
         assert_eq!(
             serde_json::from_str::<Settings>("{}").unwrap(),
-            Settings::default()
+            Settings {
+                points: None,
+                ..Settings::default()
+            }
         );
         let later: Settings = serde_json::from_str(
             r#"{"quality":{"prefer_hdr":true,"later":1},"later_group":{"x":true}}"#,
@@ -2334,11 +2545,9 @@ mod tests {
             port: 8080,
             acquisition: AcquisitionConfig {
                 prefs: QualityPrefs {
-                    max_resolution: MaxResolution::P1080,
                     audio: AudioReq::Original,
                     subtitle: SubReq::None,
-                    prefer_hevc: true,
-                    prefer_hdr: false,
+                    points: Points::default(),
                 },
                 stall_timeout_secs: 86_400,
                 max_acquire_attempts: 5,
@@ -2361,7 +2570,6 @@ mod tests {
                 idle_secs: 300,
             },
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             cdn_first_read_bytes: 8 * 1024 * 1024,
             episode_file_names: EpisodeNames::Canonical,
             jellyfin: None,
@@ -2382,7 +2590,6 @@ mod tests {
             watchlist,
             upgrade,
             dedup_remove_duplicates,
-            allow_resolution_downgrade,
             cdn_first_read_bytes,
             episode_file_names,
             jellyfin,
@@ -2424,10 +2631,6 @@ mod tests {
         assert_eq!(
             &got.dedup_remove_duplicates, dedup_remove_duplicates,
             "{label}: dedup"
-        );
-        assert_eq!(
-            &got.allow_resolution_downgrade, allow_resolution_downgrade,
-            "{label}: downgrade"
         );
         assert_eq!(
             &got.cdn_first_read_bytes, cdn_first_read_bytes,
@@ -2478,7 +2681,6 @@ mod tests {
             ("SCRAPER_PROXY_URL", "http://user:pw@proxy.example:3128"),
             ("SCRAPER_MIN_INTERVAL_MS", "2500"),
             ("DEDUP_REMOVE_DUPLICATES", "false"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "true"),
             ("WATCHLIST_SYNC_INTERVAL_SECS", "600"),
             ("EPISODE_CHECK_INTERVAL_SECS", "7200"),
             ("REMOVAL_DELAY_SECS", "0"),
@@ -2497,11 +2699,9 @@ mod tests {
         want2.port = 9000;
         want2.acquisition = AcquisitionConfig {
             prefs: QualityPrefs {
-                max_resolution: MaxResolution::P2160,
                 audio: AudioReq::Lang("eng".into()),
                 subtitle: SubReq::Lang("en".into()),
-                prefer_hevc: false,
-                prefer_hdr: true,
+                points: Points::seeded(false, true, MaxResolution::P2160),
             },
             stall_timeout_secs: 7200,
             max_acquire_attempts: 3,
@@ -2523,7 +2723,6 @@ mod tests {
             budget_per_tick: Some(40),
             idle_secs: 600,
         };
-        want2.allow_resolution_downgrade = true;
         want2.cdn_first_read_bytes = 12 * 1024 * 1024;
         want2.episode_file_names = EpisodeNames::Original;
         want2.jellyfin = Some(JellyfinConfig {
@@ -2551,7 +2750,6 @@ mod tests {
             ("SCRAPER_PROXY_URL", " "),
             ("SCRAPER_MIN_INTERVAL_MS", "0"),
             ("DEDUP_REMOVE_DUPLICATES", "yes"),
-            ("ALLOW_RESOLUTION_DOWNGRADE", "maybe"),
             ("WATCHLIST_SYNC_INTERVAL_SECS", "5"),
             ("EPISODE_CHECK_INTERVAL_SECS", "5"),
             ("REMOVAL_DELAY_SECS", "a week"),
@@ -2569,7 +2767,7 @@ mod tests {
         ];
         let mut want3 = defaults_from_env((TorBox, "tb-token"), "tmdb-key");
         want3.scan_interval_secs = 10;
-        want3.acquisition.prefs.prefer_hdr = true;
+        want3.acquisition.prefs.points = Points::seeded(true, true, MaxResolution::P1080);
         want3.acquisition.stall_timeout_secs = 3600;
         want3.acquisition.max_acquire_attempts = 1;
         want3.acquisition.scraper_min_interval_ms = 100;
@@ -2607,7 +2805,7 @@ mod tests {
         ];
         let mut want4 = defaults_from_env((RealDebrid, "rd-token"), "tmdb-key");
         want4.scan_interval_secs = 90;
-        want4.acquisition.prefs.max_resolution = MaxResolution::P2160;
+        want4.acquisition.prefs.points = Points::seeded(true, false, MaxResolution::P2160);
         want4.acquisition.prefs.audio = AudioReq::Lang("eng".into());
         want4.acquisition.prefs.subtitle = SubReq::Lang("nor".into());
         want4.acquisition.scraper_min_interval_ms = 60_000;
@@ -2664,6 +2862,7 @@ mod tests {
         let mut s = Settings::default();
         s.advanced.scan_interval_secs = 1;
         s.advanced.cdn_first_read_mb = 999;
+        s.points = None;
         s.quality.max_resolution = "banana".into();
         s.upgrades.upgrade_interval_secs = 60;
         s.upgrades.upgrade_budget_per_tick = Some(0);
@@ -2673,7 +2872,7 @@ mod tests {
         let c = s.to_config(&env_only(&[]));
         assert_eq!(c.scan_interval_secs, 10);
         assert_eq!(c.cdn_first_read_bytes, 16 * 1024 * 1024);
-        assert_eq!(c.acquisition.prefs.max_resolution, MaxResolution::P1080);
+        assert_eq!(c.acquisition.prefs.points.limit(), MaxResolution::P1080);
         assert_eq!(c.upgrade.interval_secs, 600);
         assert_eq!(c.upgrade.budget_per_tick, Some(1));
         assert_eq!(
@@ -2698,7 +2897,7 @@ mod tests {
     }
 
     /// Each moved variable, a value it can take and another value it can take.
-    const VALUES: [(&str, &str, &str); 30] = [
+    const VALUES: [(&str, &str, &str); 29] = [
         ("RD_API_TOKEN", "rd-SECRET-a", "rd-SECRET-b"),
         ("TORBOX_API_KEY", "tb-SECRET-a", "tb-SECRET-b"),
         (
@@ -2732,7 +2931,6 @@ mod tests {
         ("UPGRADE_BUDGET_PER_TICK", "40", "50"),
         ("UPGRADE_IDLE_SECS", "600", "60"),
         ("DEDUP_REMOVE_DUPLICATES", "false", "true"),
-        ("ALLOW_RESOLUTION_DOWNGRADE", "true", "false"),
         ("SCAN_INTERVAL_SECS", "120", "180"),
         ("WATCHLIST_SYNC_INTERVAL_SECS", "600", "1200"),
         ("EPISODE_CHECK_INTERVAL_SECS", "7200", "600"),
@@ -2766,7 +2964,11 @@ mod tests {
                 "{name} set to the stored value"
             );
             let differing = env_differing(&stored, &env(&[(name, other)]));
-            assert_eq!(differing, vec![name], "{name} set to another value");
+            // These say only what points a new database starts with, and the record holds points.
+            let seeds = ["MAX_RESOLUTION", "PREFER_HEVC", "PREFER_HDR"];
+            let named = !seeds.contains(&name);
+            let want = Vec::from_iter(named.then_some(name));
+            assert_eq!(differing, want, "{name} set to another value");
             assert!(!differing.join(" ").contains("SECRET"));
             assert!(
                 env_differing(&stored, &|_| None).is_empty(),
@@ -2776,13 +2978,13 @@ mod tests {
 
         // A value the parser reads as the stored one is the same value.
         let stored = seeded(&[
-            ("MAX_RESOLUTION", "4k"),
+            ("EPISODE_FILE_NAMES", "original"),
             ("SCAN_INTERVAL_SECS", "1"),
             ("RD_API_TOKEN", " rd-tok "),
             ("UPGRADE_INTERVAL_SECS", "off"),
         ]);
         let same = env(&[
-            ("MAX_RESOLUTION", "2160p"),
+            ("EPISODE_FILE_NAMES", " Original "),
             ("SCAN_INTERVAL_SECS", "10"),
             ("RD_API_TOKEN", "rd-tok"),
             ("UPGRADE_INTERVAL_SECS", "0"),
@@ -3662,32 +3864,8 @@ mod tests {
 
     #[test]
     fn the_quality_form_takes_what_its_variables_took_and_refuses_the_rest() {
-        let read = |get: &dyn Fn(&str) -> Option<String>| quality_from_form(get);
         let stores =
             |field: &'static str, typed: Option<&str>| quality_from_form(&one(field, typed));
-
-        let resolution = |typed| stores("max_resolution", typed).unwrap().max_resolution;
-        for (typed, kept) in [
-            (None, "1080p"),
-            (Some(""), "1080p"),
-            (Some("720"), "720p"),
-            (Some("720P"), "720p"),
-            (Some("1080"), "1080p"),
-            (Some(" 1080p "), "1080p"),
-            (Some("2160"), "2160p"),
-            (Some("2160p"), "2160p"),
-            (Some(" 4K "), "2160p"),
-            (Some("uhd"), "2160p"),
-        ] {
-            assert_eq!(resolution(typed), kept, "{typed:?}");
-        }
-        for typed in ["8k", "banana", "1440p", "4"] {
-            assert_eq!(
-                refusal(stores("max_resolution", Some(typed)), "max_resolution"),
-                "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.",
-                "{typed}"
-            );
-        }
 
         let audio = |typed| stores("audio_language", typed).unwrap().audio_language;
         for (typed, kept) in [
@@ -3766,8 +3944,36 @@ mod tests {
             );
         }
 
-        switch_field("prefer_hevc", &read, &|q: &QualitySettings| q.prefer_hevc);
-        switch_field("prefer_hdr", &read, &|q: &QualitySettings| q.prefer_hdr);
+        // The points took the place of the two switches and of the highest resolution (rules 5 and
+        // 26 of the points design), so a form left open from before says nothing with them, whatever
+        // it sends.
+        for gone in ["prefer_hevc", "prefer_hdr", "max_resolution"] {
+            assert_eq!(stores(gone, Some("maybe")), quality_from_form(&|_| None));
+        }
+    }
+
+    /// The group's two switches and its highest resolution are what the points stand for, so a form
+    /// of the group leaves them.
+    #[test]
+    fn a_quality_form_leaves_what_the_points_stand_for() {
+        let mut quality = QualitySettings {
+            max_resolution: "720p".into(),
+            prefer_hevc: false,
+            prefer_hdr: true,
+            ..QualitySettings::default()
+        };
+        let form = env(&[("max_resolution", "4k"), ("subtitle_language", "en")]);
+        quality_from_form(&form).unwrap().put_in(&mut quality);
+        assert_eq!(
+            quality,
+            QualitySettings {
+                max_resolution: "720p".into(),
+                audio_language: "original".into(),
+                subtitle_language: "en".into(),
+                prefer_hevc: false,
+                prefer_hdr: true,
+            }
+        );
     }
 
     #[test]
@@ -3901,11 +4107,6 @@ mod tests {
         switch_field("dedup_remove_duplicates", &read, &|u: &UpgradeSettings| {
             u.dedup_remove_duplicates
         });
-        switch_field(
-            "allow_resolution_downgrade",
-            &read,
-            &|u: &UpgradeSettings| u.allow_resolution_downgrade,
-        );
     }
 
     #[test]
@@ -4028,50 +4229,31 @@ mod tests {
             );
             config.unwrap()
         };
-        for typed in ["720", "4k", "1080P", "2160p"] {
-            let q = quality_from_form(&one("max_resolution", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
-            assert_eq!(c.acquisition.prefs.max_resolution.word(), q.max_resolution);
-        }
+        let with_quality = |q: &QualityForm| {
+            let mut s = Settings::default();
+            q.clone().put_in(&mut s.quality);
+            s
+        };
         for typed in ["ORIGINAL", "En", "eng", "zxx", "haw", "no"] {
             let q = quality_from_form(&one("audio_language", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let c = read_back(&with_quality(&q));
             assert_eq!(audio_text(&c.acquisition.prefs.audio), q.audio_language);
         }
         for typed in ["OFF", "None", "En", "fra"] {
             let q = quality_from_form(&one("subtitle_language", Some(typed))).unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
+            let c = read_back(&with_quality(&q));
             assert_eq!(
                 subtitle_text(&c.acquisition.prefs.subtitle),
                 q.subtitle_language
             );
         }
-        for (hevc, hdr) in [(None, Some("on")), (Some("yes"), None)] {
-            let q = quality_from_form(&env(&[
-                ("prefer_hevc", hevc.unwrap_or("off")),
-                ("prefer_hdr", hdr.unwrap_or("off")),
-            ]))
-            .unwrap();
-            let c = read_back(&Settings {
-                quality: q.clone(),
-                ..Settings::default()
-            });
-            assert_eq!(
-                (
-                    c.acquisition.prefs.prefer_hevc,
-                    c.acquisition.prefs.prefer_hdr
-                ),
-                (q.prefer_hevc, q.prefer_hdr)
-            );
+        for form in [
+            env(&[("points_hevc", "0"), ("points_hdr10", "4")]),
+            env(&[("points_web", "-10000"), ("never_av1", "yes")]),
+        ] {
+            let points = points_from_form(&form).unwrap();
+            let c = read_back(&Settings::default().with_points(points.clone()));
+            assert_eq!(c.acquisition.prefs.points, points);
         }
 
         for form in [
@@ -4109,7 +4291,6 @@ mod tests {
                 ("upgrade_interval_secs", "600"),
                 ("upgrade_budget_per_tick", "4294967295"),
                 ("upgrade_idle_secs", "18446744073709551615"),
-                ("allow_resolution_downgrade", "on"),
             ]),
             env(&[]),
         ] {
@@ -4122,7 +4303,6 @@ mod tests {
             assert_eq!(c.upgrade.budget_per_tick, u.upgrade_budget_per_tick);
             assert_eq!(c.upgrade.idle_secs, u.upgrade_idle_secs);
             assert_eq!(c.dedup_remove_duplicates, u.dedup_remove_duplicates);
-            assert_eq!(c.allow_resolution_downgrade, u.allow_resolution_downgrade);
         }
 
         for form in [
@@ -4179,22 +4359,20 @@ mod tests {
     /// on in the new values. The upgrade engine is on while its interval is not 0.
     #[test]
     fn a_switch_that_deletes_is_turned_on_only_from_off() {
-        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        use DeletingSwitch::{RemoveDuplicates, UpgradeEngine};
         let all_off = UpgradeSettings {
             upgrade_interval_secs: 0,
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             ..UpgradeSettings::default()
         };
         let all_on = UpgradeSettings {
             upgrade_interval_secs: 600,
             dedup_remove_duplicates: true,
-            allow_resolution_downgrade: true,
             ..UpgradeSettings::default()
         };
         assert_eq!(
             switches_turned_on(&all_off, &all_on),
-            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+            vec![UpgradeEngine, RemoveDuplicates]
         );
         assert!(switches_turned_on(&all_on, &all_on).is_empty(), "left on");
         assert!(
@@ -4214,7 +4392,6 @@ mod tests {
         for (switch, field) in [
             (UpgradeEngine, "upgrade_interval_secs"),
             (RemoveDuplicates, "dedup_remove_duplicates"),
-            (ResolutionDowngrade, "allow_resolution_downgrade"),
         ] {
             assert_eq!(switch.field(), field);
             let one_on = |on: &UpgradeSettings| {
@@ -4222,7 +4399,6 @@ mod tests {
                 match switch {
                     UpgradeEngine => u.upgrade_interval_secs = on.upgrade_interval_secs,
                     RemoveDuplicates => u.dedup_remove_duplicates = true,
-                    ResolutionDowngrade => u.allow_resolution_downgrade = true,
                 }
                 u
             };
@@ -4236,26 +4412,24 @@ mod tests {
     /// for nothing else.
     #[test]
     fn a_switch_turned_on_without_its_tick_is_unticked() {
-        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        use DeletingSwitch::{RemoveDuplicates, UpgradeEngine};
         let off = UpgradeSettings {
             upgrade_interval_secs: 0,
             dedup_remove_duplicates: false,
-            allow_resolution_downgrade: false,
             ..UpgradeSettings::default()
         };
         let on = UpgradeSettings {
             upgrade_interval_secs: 600,
             dedup_remove_duplicates: true,
-            allow_resolution_downgrade: true,
             ..UpgradeSettings::default()
         };
         assert_eq!(
             unticked(&off, &on, &|_| false),
-            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+            vec![UpgradeEngine, RemoveDuplicates]
         );
         assert_eq!(
             unticked(&off, &on, &|switch| switch == RemoveDuplicates),
-            vec![UpgradeEngine, ResolutionDowngrade]
+            vec![UpgradeEngine]
         );
         assert!(unticked(&off, &on, &|_| true).is_empty());
         assert!(unticked(&on, &on, &|_| false).is_empty(), "left on");
@@ -4866,5 +5040,764 @@ mod tests {
             assert!(!shown.contains(secret), "{shown}");
         }
         assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    // ── the points ───────────────────────────────────────────────────────────
+    // The rule numbers are those of `docs/superpowers/specs/2026-12-21-points-design.md`.
+
+    /// The quality group as the build before the points has it.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct QualityBefore {
+        max_resolution: String,
+        audio_language: String,
+        subtitle_language: String,
+        prefer_hevc: bool,
+        prefer_hdr: bool,
+    }
+
+    /// The record as the build before the points has it. Its other groups are the same in both.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct SettingsBefore {
+        debrid: DebridSettings,
+        tmdb: TmdbSettings,
+        jellyfin: JellyfinSettings,
+        quality: QualityBefore,
+        library: LibrarySettings,
+        upgrades: UpgradeSettings,
+        advanced: AdvancedSettings,
+        identity: Identity,
+    }
+
+    /// `s` as the build before the points holds it.
+    fn before_the_points(s: &Settings) -> SettingsBefore {
+        let s = s.clone();
+        SettingsBefore {
+            debrid: s.debrid,
+            tmdb: s.tmdb,
+            jellyfin: s.jellyfin,
+            quality: QualityBefore {
+                max_resolution: s.quality.max_resolution,
+                audio_language: s.quality.audio_language,
+                subtitle_language: s.quality.subtitle_language,
+                prefer_hevc: s.quality.prefer_hevc,
+                prefer_hdr: s.quality.prefer_hdr,
+            },
+            library: s.library,
+            upgrades: s.upgrades,
+            advanced: s.advanced,
+            identity: s.identity,
+        }
+    }
+
+    /// Store `record` as the build before the points stores it: the record alone.
+    async fn saved_by_the_build_before(store: &Store, record: &SettingsBefore) {
+        let text = serde_json::to_string(record).unwrap();
+        store.set_ui_setting(SETTINGS_KEY, text).await.unwrap();
+    }
+
+    /// A database the build before the points left, with its two switches as given.
+    async fn left_by_the_build_before(prefer_hevc: bool, prefer_hdr: bool) -> Store {
+        let store = Store::in_memory();
+        let mut record = before_the_points(&seeded(WITH_A_TOKEN));
+        record.quality.prefer_hevc = prefer_hevc;
+        record.quality.prefer_hdr = prefer_hdr;
+        saved_by_the_build_before(&store, &record).await;
+        store
+            .set_ui_setting(RAISED_ROW, "kept".into())
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The points an admin set: other numbers, a "Never" and another step.
+    fn set_by_an_admin() -> Points {
+        let mut points = Points::default();
+        points.p2160.points = -300;
+        points.hevc.points = 35;
+        points.hdr10_plus.points = 7;
+        points.dolby_vision_only.never = true;
+        points.step = 45;
+        points
+    }
+
+    /// Rule 5.
+    #[tokio::test]
+    async fn a_record_from_the_build_before_gets_its_points_from_its_switches() {
+        for (hevc, hdr) in [(true, false), (false, false), (true, true), (false, true)] {
+            let store = left_by_the_build_before(hevc, hdr).await;
+            assert_eq!(load(&store).await.unwrap().unwrap().points, None);
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            let points = s.points.clone().expect("points");
+            let label = format!("HEVC {hevc}, HDR {hdr}");
+            assert_eq!(points.hevc.points, if hevc { 15 } else { 0 }, "{label}");
+            for kind in [
+                points.hdr10,
+                points.hdr10_plus,
+                points.hlg,
+                points.dolby_vision_with_hdr10,
+                points.dolby_vision_only,
+            ] {
+                assert_eq!(kind.points, if hdr { 4 } else { 0 }, "{label}");
+            }
+            assert_eq!(points.sdr.points, 0, "{label}");
+            let limit = MaxResolution::P1080;
+            assert_eq!(points, Points::seeded(hevc, hdr, limit), "{label}");
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!(prefs.points, points, "{label}");
+            assert_eq!(prefs.points.switches(), (hevc, hdr));
+            // The other settings stay, and the filled record is the stored one.
+            assert_eq!(s.advanced.scan_interval_secs, 120);
+            assert_eq!(load(&store).await.unwrap(), Some(s), "{label}");
+        }
+    }
+
+    /// The words of the resolutions that are "Never" in `s`, and that no other kind is.
+    fn never_fetched(s: &Settings) -> Vec<&'static str> {
+        use crate::points::{kind_words, AKind, Resolution};
+        let mut points = s.points.clone().expect("points");
+        let all = KIND_FIELDS
+            .iter()
+            .filter(|field| (field.of)(&mut points).never);
+        let all = all.count();
+        let resolutions: Vec<&str> = (Resolution::ALL.into_iter().map(AKind::Resolution))
+            .filter(|kind| points.is_never(*kind))
+            .map(kind_words)
+            .collect();
+        assert_eq!(all, resolutions.len(), "only resolutions are Never");
+        resolutions
+    }
+
+    /// Rule 26: DMM fetches what it fetched before. A word nobody knows is what the build before
+    /// reads it as, 1080p, and the record then holds that.
+    #[tokio::test]
+    async fn a_stored_limit_becomes_never_on_the_resolutions_above_it() {
+        let above_1080p = vec!["2160p", "1440p"];
+        for (word, never, kept) in [
+            ("720p", vec!["2160p", "1440p", "1080p"], "720p"),
+            ("1080p", above_1080p.clone(), "1080p"),
+            ("2160p", vec![], "2160p"),
+            ("4k", vec![], "2160p"),
+            ("banana", above_1080p.clone(), "1080p"),
+            ("", above_1080p, "1080p"),
+        ] {
+            for setup_finished in [false, true] {
+                let label = format!("{word:?}, setup finished: {setup_finished}");
+                let store = left_by_the_build_before(true, false).await;
+                if setup_finished {
+                    store.mark_setup_finished(1).await.unwrap();
+                }
+                let mut left = before_the_points(&load(&store).await.unwrap().unwrap());
+                left.quality.max_resolution = word.into();
+                saved_by_the_build_before(&store, &left).await;
+
+                let s = load_or_seed(&store, &env(&[])).await.unwrap();
+                assert_eq!(never_fetched(&s), never, "{label}");
+                assert_eq!(s.quality.max_resolution, kept, "{label}");
+                assert_eq!(load(&store).await.unwrap(), Some(s.clone()), "{label}");
+                let changed = store.points_changed_at().await.unwrap();
+                assert_eq!(changed.is_some(), setup_finished, "{label}");
+
+                // A second start changes nothing.
+                store
+                    .set_ui_setting("points_changed_at", "7".into())
+                    .await
+                    .unwrap();
+                let row = store.raw_ui_setting_row(SETTINGS_KEY);
+                assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), s, "{label}");
+                assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), row, "{label}");
+                let changed = store.points_changed_at().await.unwrap();
+                assert_eq!(changed, Some(7), "{label}");
+            }
+        }
+    }
+
+    /// Rule 26: a limit an admin set in the build before is applied to the kept points when this
+    /// build starts again, and a "Never" the admin set on a lower resolution stays. A second trip
+    /// there and back does the same.
+    #[tokio::test]
+    async fn a_limit_turned_in_the_build_before_is_applied_to_the_kept_points() {
+        for (word, never) in [
+            ("1080p", vec!["2160p", "1440p", "480p and lower"]),
+            ("2160p", vec!["480p and lower"]),
+            ("720p", vec!["2160p", "1440p", "1080p", "480p and lower"]),
+        ] {
+            let store = left_by_the_build_before(true, false).await;
+            store.mark_setup_finished(1).await.unwrap();
+            let mut s = load_or_seed(&store, &env(&[])).await.unwrap();
+            let mut points = s.points.clone().unwrap();
+            points.p480.never = true;
+            points.remux.points = 90;
+            s = s.with_points(points);
+            save(&store, &s).await.unwrap();
+
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let mut back: SettingsBefore = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.quality.max_resolution, "1080p");
+            back.quality.max_resolution = word.into();
+            saved_by_the_build_before(&store, &back).await;
+
+            let forward = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(never_fetched(&forward), never, "{word}");
+            assert_eq!(forward.points.as_ref().unwrap().remux.points, 90);
+            assert_eq!(forward.quality.max_resolution, word);
+            assert_eq!(load(&store).await.unwrap(), Some(forward));
+
+            // The build before reads the limit it was left with, and a second trip turns it back.
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let mut back: SettingsBefore = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.quality.max_resolution, word);
+            back.quality.max_resolution = "1080p".into();
+            saved_by_the_build_before(&store, &back).await;
+            let again = load_or_seed(&store, &env(&[])).await.unwrap();
+            let never = ["2160p", "1440p", "480p and lower"];
+            assert_eq!(never_fetched(&again), never, "{word} and back");
+            assert_eq!(again.points.as_ref().unwrap().remux.points, 90);
+            assert_eq!(again.quality.max_resolution, "1080p");
+        }
+    }
+
+    /// Rule 26: a record that holds points beside a limit they do not stand for, as a build between
+    /// the two wrote it. The points are brought into line, which counts as a change of them and is
+    /// done once.
+    #[tokio::test]
+    async fn points_that_do_not_stand_for_the_stored_limit_follow_it() {
+        for (word, never, turned) in [
+            ("1080p", vec!["2160p", "1440p"], true),
+            ("720p", vec!["2160p", "1440p", "1080p"], true),
+            ("2160p", vec![], false),
+        ] {
+            let store = left_by_the_build_before(true, false).await;
+            store.mark_setup_finished(1).await.unwrap();
+            let mut points = Points::default();
+            points.turn_limit(MaxResolution::P2160);
+            points.step = 45;
+            let s = load(&store).await.unwrap().unwrap().with_points(points);
+            let mut record = serde_json::to_value(&s).unwrap();
+            record["quality"]["max_resolution"] = word.into();
+            let record = record.to_string();
+            store.set_ui_setting(SETTINGS_KEY, record).await.unwrap();
+
+            let (s, logs) = crate::test_log::capture_async(
+                tracing::Level::INFO,
+                load_or_seed(&store, &env(&[])),
+            )
+            .await;
+            let s = s.unwrap();
+            assert_eq!(never_fetched(&s), never, "{word}");
+            assert_eq!(s.points.as_ref().unwrap().step, 45);
+            assert_eq!(s.quality.max_resolution, word);
+            assert_eq!(load(&store).await.unwrap(), Some(s.clone()));
+            let changed = store.points_changed_at().await.unwrap();
+            assert_eq!(changed.is_some(), turned, "{word}");
+            assert_eq!(
+                logs.contains(
+                    "No copy in the library is replaced, or deleted as a duplicate, for a day"
+                ),
+                turned,
+                "{logs}"
+            );
+            let row = store.raw_ui_setting_row(SETTINGS_KEY);
+            assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), s);
+            assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), row, "{word}");
+        }
+    }
+
+    /// Rule 27: the build before compared copies by other rules.
+    #[tokio::test]
+    async fn its_first_start_counts_as_a_change_once_setup_is_finished() {
+        let started = crate::now_unix_secs();
+        for setup_finished in [false, true] {
+            let store = left_by_the_build_before(true, false).await;
+            if setup_finished {
+                store.mark_setup_finished(1).await.unwrap();
+            }
+            load_or_seed(&store, &env(&[])).await.unwrap();
+            let changed = store.points_changed_at().await.unwrap();
+            assert_eq!(changed.is_some(), setup_finished);
+            assert!(changed.is_none_or(|at| at >= started));
+            assert_eq!(store.languages_changed_at().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_start_does_not() {
+        let store = left_by_the_build_before(true, false).await;
+        store.mark_setup_finished(1).await.unwrap();
+        let first = load_or_seed(&store, &env(&[])).await.unwrap();
+        store
+            .set_ui_setting("points_changed_at", "7".into())
+            .await
+            .unwrap();
+        let row = store.raw_ui_setting_row(SETTINGS_KEY);
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), first);
+        assert_eq!(store.points_changed_at().await.unwrap(), Some(7));
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), row);
+    }
+
+    #[tokio::test]
+    async fn a_new_database_is_seeded_and_has_no_change() {
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        let seeds = env(&[
+            ("PREFER_HEVC", "no"),
+            ("PREFER_HDR", "yes"),
+            ("MAX_RESOLUTION", "720p"),
+        ]);
+        let s = load_or_seed(&store, &seeds).await.unwrap();
+        let points = Points::seeded(false, true, MaxResolution::P720);
+        assert_eq!(s.points, Some(points));
+        assert_eq!(never_fetched(&s), ["2160p", "1440p", "1080p"]);
+        assert_eq!(s.points.unwrap().hdr10.points, 4);
+        assert_eq!(s.quality.max_resolution, "720p");
+        assert_eq!(store.points_changed_at().await.unwrap(), None);
+    }
+
+    /// Review focus 5 of the points plan: a build that goes back reads the record this one wrote,
+    /// with its switches and its highest resolution as the points stand for them.
+    #[tokio::test]
+    async fn the_build_before_reads_a_record_with_points() {
+        let kind = |points, never| crate::points::Kind { points, never };
+        for (points, switches, limit) in [
+            (Points::default(), (true, false), "1080p"),
+            (
+                Points::seeded(false, true, MaxResolution::P2160),
+                (false, true),
+                "2160p",
+            ),
+            (set_by_an_admin(), (true, true), "1080p"),
+            (
+                Points {
+                    hevc: kind(-5, false),
+                    sdr: kind(90, false),
+                    dolby_vision_only: kind(1, true),
+                    p1080: kind(1_080, true),
+                    ..Points::default()
+                },
+                (false, true),
+                "720p",
+            ),
+        ] {
+            let store = Store::in_memory();
+            let mut s = seeded(WITH_A_TOKEN);
+            s.points = Some(points);
+            save(&store, &s).await.unwrap();
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let read: SettingsBefore = serde_json::from_str(&text).unwrap();
+            let mut want = before_the_points(&s);
+            (want.quality.prefer_hevc, want.quality.prefer_hdr) = switches;
+            want.quality.max_resolution = limit.into();
+            assert_eq!(read, want);
+            // This build runs on the switches the points stand for too.
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!(prefs.points.switches(), switches);
+        }
+    }
+
+    /// Review focus 5: the build before drops the points when it saves, and the next start of this
+    /// one finds them kept, whatever the switches then say. Without the kept row the switches give
+    /// the nearest points.
+    #[tokio::test]
+    async fn going_back_and_forward_keeps_the_points() {
+        for kept in [true, false] {
+            let store = Store::in_memory();
+            store.mark_setup_finished(1).await.unwrap();
+            let mut s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+            s.points = Some(set_by_an_admin());
+            save(&store, &s).await.unwrap();
+            // The build before reads the record, changes a value of its own, and saves it.
+            let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let mut back: SettingsBefore = serde_json::from_str(&text).unwrap();
+            back.library.removal_delay_secs = 99;
+            saved_by_the_build_before(&store, &back).await;
+            if !kept {
+                store.put_raw_ui_setting_row(POINTS_KEPT_KEY, b"not points");
+            }
+            let forward = load_or_seed(&store, &env(&[])).await.unwrap();
+            let want = if kept {
+                set_by_an_admin()
+            } else {
+                Points::seeded(true, true, MaxResolution::P1080)
+            };
+            assert_eq!(forward.points, Some(want), "{kept}");
+            assert_eq!(forward.library.removal_delay_secs, 99);
+            assert!(store.points_changed_at().await.unwrap().is_some());
+            assert_eq!(load(&store).await.unwrap(), Some(forward), "{kept}");
+        }
+    }
+
+    /// The kept points come back as they were, but for a switch turned in the build before, which
+    /// changes the kinds it stands for (rulings 19 and 22 of the points plan).
+    #[tokio::test]
+    async fn the_kept_points_win_over_the_switches() {
+        let mut kept = set_by_an_admin();
+        kept.dolby_vision_with_hdr10.points = -500;
+        assert_eq!(kept.switches(), (true, true));
+        let hevc_off = |points: &mut Points| points.hevc.points = 0;
+        let hdr_off = |points: &mut Points| points.hdr10_plus.points = 0;
+        for (hevc, hdr) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut want = kept.clone();
+            if !hevc {
+                hevc_off(&mut want);
+            }
+            if !hdr {
+                hdr_off(&mut want);
+            }
+            let store = left_by_the_build_before(hevc, hdr).await;
+            let row = serde_json::to_string(&kept).unwrap();
+            store.set_ui_setting(POINTS_KEPT_KEY, row).await.unwrap();
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(s.points, Some(want), "HEVC {hevc}, HDR {hdr}");
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
+            assert_eq!(load(&store).await.unwrap(), Some(s));
+        }
+    }
+
+    /// The first start of this build holds the library for a day, and says so only when it does.
+    #[tokio::test]
+    async fn a_fill_that_notes_a_time_says_that_nothing_is_replaced_for_a_day() {
+        for setup_finished in [true, false] {
+            let store = left_by_the_build_before(true, false).await;
+            if setup_finished {
+                store.mark_setup_finished(1).await.unwrap();
+            }
+            let (s, logs) = crate::test_log::capture_async(
+                tracing::Level::INFO,
+                load_or_seed(&store, &env(&[])),
+            )
+            .await;
+            s.unwrap();
+            assert!(logs.contains("had no points"), "{logs}");
+            assert_eq!(
+                logs.contains(
+                    "No copy in the library is replaced, or deleted as a duplicate, for a day"
+                ),
+                setup_finished,
+                "{logs}"
+            );
+        }
+    }
+
+    /// A time noted while the clock ran ahead holds the library until a day after it, so each start
+    /// says so once, for the languages and for the points.
+    #[tokio::test]
+    async fn a_time_in_the_future_is_warned_about_at_start_up() {
+        let now = crate::now_unix_secs();
+        for (key, names) in [
+            ("languages_changed_at", "language setting"),
+            ("points_changed_at", "points"),
+        ] {
+            for (at, warned) in [(now + 3 * 86_400, 1), (now - 60, 0)] {
+                let store = Store::in_memory();
+                load_or_seed(&store, &env(&[])).await.unwrap();
+                store.set_ui_setting(key, at.to_string()).await.unwrap();
+                let (s, logs) = crate::test_log::capture_async(
+                    tracing::Level::WARN,
+                    load_or_seed(&store, &env(&[])),
+                )
+                .await;
+                assert!(s.is_ok());
+                assert_eq!(logs.matches("lies in the future").count(), warned, "{logs}");
+                assert_eq!(logs.contains(names), warned == 1, "{logs}");
+            }
+        }
+        // A time that does not read is said too, and stops no start.
+        let store = Store::in_memory();
+        load_or_seed(&store, &env(&[])).await.unwrap();
+        store
+            .set_ui_setting("points_changed_at", "yesterday".into())
+            .await
+            .unwrap();
+        let (s, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, load_or_seed(&store, &env(&[])))
+                .await;
+        assert!(s.is_ok());
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+    }
+
+    /// With every HDR and Dolby Vision kind below 0 a switch turned in an older build has no number
+    /// to raise, so the points go on standing for it turned off.
+    #[test]
+    fn a_switch_with_no_number_to_raise_stays_off() {
+        let mut points = Points::default();
+        for kind in [
+            &mut points.hdr10,
+            &mut points.hdr10_plus,
+            &mut points.hlg,
+            &mut points.dolby_vision_with_hdr10,
+            &mut points.dolby_vision_only,
+        ] {
+            kind.points = -5;
+        }
+        let mut turned = points.clone();
+        turned.turn_switches(true, true);
+        assert_eq!(turned, points);
+        assert!(!seeded(&[]).with_points(turned).quality.prefer_hdr);
+    }
+
+    /// Kept points that cannot be read may be ones an admin set, so the start stops as it does for
+    /// a record that cannot be read, and writes nothing.
+    #[tokio::test]
+    async fn kept_points_that_cannot_be_read_stop_the_start() {
+        let store = left_by_the_build_before(true, false).await;
+        let before = store.raw_ui_setting_row(SETTINGS_KEY);
+        store.fail_ui_setting_row_reads(Some(POINTS_KEPT_KEY));
+        let e = load_or_seed(&store, &env(&[])).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert!(e.to_string().starts_with(UNREADABLE), "{e}");
+        assert_eq!(store.raw_ui_setting_row(SETTINGS_KEY), before);
+        store.fail_ui_setting_row_reads(None);
+        assert!(load_or_seed(&store, &env(&[])).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn points_that_cannot_be_written_stop_the_start_and_are_tried_again() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut record = before_the_points(&seeded(WITH_A_TOKEN));
+        record.quality.prefer_hdr = true;
+        saved_by_the_build_before(&store, &record).await;
+        store.mark_setup_finished(1).await.unwrap();
+        switch.arm_after(0, 1);
+        let e = load_or_seed(&store, &env(&[])).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "The points of the kinds of release could not be stored, because the database could \
+             not be written (I/O error: write blocked (armed)). The next start tries again; check \
+             that the database file can be written and that its disk has space."
+        );
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(load(&reopened).await.unwrap().unwrap().points, None);
+        assert_eq!(reopened.points_changed_at().await.unwrap(), None);
+        assert_eq!(reopened.raw_ui_setting_row(POINTS_KEPT_KEY), None);
+        let s = load_or_seed(&reopened, &env(&[])).await.unwrap();
+        let points = Points::seeded(true, true, MaxResolution::P1080);
+        assert_eq!(s.points, Some(points));
+        assert!(reopened.points_changed_at().await.unwrap().is_some());
+    }
+
+    /// A record edited by hand or written by another build starts, and gives no step of 0 and no
+    /// number beyond the limits.
+    #[tokio::test]
+    async fn a_record_with_odd_points_starts() {
+        let mut whole = serde_json::to_value(seeded(WITH_A_TOKEN)).unwrap();
+        for (odd, points) in [
+            // No points at all: the switches and the highest resolution give them.
+            (serde_json::json!(null), Points::default()),
+            (serde_json::json!("many"), Points::default()),
+            (serde_json::json!([1, 2]), Points::default()),
+            // Each value alone. The record's highest resolution, 1080p, puts 2160p on "Never".
+            (
+                serde_json::json!({
+                    "p2160": {"points": 99_999_999_999_i64, "never": false},
+                    "p480": {"points": -10_001, "never": true},
+                    "hevc": {"points": "lots"},
+                    "sdr": 5,
+                    "another_day": {"points": 3, "never": true},
+                    "step": 0
+                }),
+                {
+                    let mut points = Points::default();
+                    points.p2160.points = 10_000;
+                    points.p480 = crate::points::Kind {
+                        points: -10_000,
+                        never: true,
+                    };
+                    points.step = 1;
+                    points
+                },
+            ),
+        ] {
+            let store = Store::in_memory();
+            whole["points"] = odd.clone();
+            store
+                .set_ui_setting(SETTINGS_KEY, whole.to_string())
+                .await
+                .unwrap();
+            let s = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(s.points, Some(points), "{odd}");
+            assert_eq!(s.advanced.scan_interval_secs, 120, "{odd}");
+        }
+    }
+
+    /// Each path that writes the record writes the kept points in the same transaction.
+    #[tokio::test]
+    async fn every_save_of_the_record_keeps_its_points() {
+        let mut s = seeded(WITH_A_TOKEN);
+        s.points = Some(set_by_an_admin());
+        s.quality.prefer_hdr = true;
+        for path in 0..6 {
+            let store = Store::in_memory();
+            match path {
+                0 => save(&store, &s).await.unwrap(),
+                1 => {
+                    let noted = save_changed(&store, &s, Changed::default(), 5).await;
+                    assert!(!noted.unwrap());
+                }
+                2 => store
+                    .begin_account_move(crate::account_move::MoveState::default(), &s)
+                    .await
+                    .unwrap(),
+                3 => store
+                    .begin_server_move(&s, Vec::new(), "srv".into())
+                    .await
+                    .unwrap(),
+                // The first start of a new database, and the start that fills a record.
+                4 => s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap(),
+                _ => {
+                    saved_by_the_build_before(&store, &before_the_points(&s)).await;
+                    s = load_or_seed(&store, &env(&[])).await.unwrap();
+                }
+            }
+            let kept = store.ui_setting(POINTS_KEPT_KEY).await;
+            let kept: Points = serde_json::from_str(&kept.expect("a kept row")).unwrap();
+            assert_eq!(Some(&kept), s.points.as_ref(), "path {path}");
+            assert_eq!(load(&store).await.unwrap().as_ref(), Some(&s), "{path}");
+        }
+    }
+
+    /// A switch turned in an older build, which has no points, sets the points it stands for and
+    /// leaves the rest as they are.
+    #[test]
+    fn a_switch_turned_in_an_older_build_sets_its_points() {
+        let mut s = seeded(&[]);
+        s.points = Some(set_by_an_admin());
+        let set = |s: &mut Settings, hevc, hdr| {
+            let mut points = s.points.clone().unwrap();
+            points.turn_switches(hevc, hdr);
+            *s = s.clone().with_points(points);
+            assert_eq!((s.quality.prefer_hevc, s.quality.prefer_hdr), (hevc, hdr));
+            let prefs = s.to_config(&env_only(&[])).acquisition.prefs;
+            assert_eq!(prefs.points.switches(), (hevc, hdr));
+            s.points.clone().unwrap()
+        };
+        assert_eq!(set(&mut s, true, true), set_by_an_admin(), "none is turned");
+        let mut want = set_by_an_admin();
+        want.hevc.points = 0;
+        assert_eq!(set(&mut s, false, true), want);
+        want.hdr10_plus.points = 0;
+        assert_eq!(set(&mut s, false, false), want, "Never stays");
+        for kind in [
+            &mut want.hdr10,
+            &mut want.hdr10_plus,
+            &mut want.hlg,
+            &mut want.dolby_vision_with_hdr10,
+            &mut want.dolby_vision_only,
+        ] {
+            kind.points = 4;
+        }
+        want.hevc.points = 15;
+        assert_eq!(set(&mut s, true, true), want);
+    }
+
+    /// The Settings page's form of `points`, as a browser sends it.
+    fn points_form(points: &Points) -> std::collections::HashMap<String, String> {
+        let mut points = points.clone();
+        let mut form = std::collections::HashMap::new();
+        for field in &KIND_FIELDS {
+            let kind = *(field.of)(&mut points);
+            form.insert(format!("points_{}", field.name), kind.points.to_string());
+            if kind.never {
+                form.insert(format!("never_{}", field.name), "on".to_string());
+            }
+        }
+        form.insert("points_step".into(), points.step.to_string());
+        form
+    }
+
+    #[test]
+    fn the_form_takes_what_the_record_holds() {
+        let mut all_never = Points::default();
+        for (i, field) in KIND_FIELDS.iter().enumerate() {
+            *(field.of)(&mut all_never) = crate::points::Kind {
+                points: 10_000 - 1_000 * i as i32,
+                never: true,
+            };
+        }
+        all_never.step = 10_000;
+        for points in [
+            Points::default(),
+            Points::seeded(false, true, MaxResolution::P2160),
+            set_by_an_admin(),
+            all_never,
+        ] {
+            let form = points_form(&points);
+            assert_eq!(
+                points_from_form(&|name| form.get(name).cloned()),
+                Ok(points)
+            );
+        }
+        // The names in the record are the names in the form.
+        let record = serde_json::to_value(Points::default()).unwrap();
+        for field in &KIND_FIELDS {
+            assert!(record[field.name].is_object(), "{}", field.name);
+        }
+        assert_eq!(record.as_object().unwrap().len(), KIND_FIELDS.len() + 1);
+        // A blank number is the one DMM starts with, and a box that is not sent is not ticked, those
+        // of the resolutions that start on "Never" too.
+        let starting = Points::seeded(true, false, MaxResolution::P2160);
+        assert_eq!(points_from_form(&|_| None), Ok(starting.clone()));
+        assert_eq!(
+            points_from_form(&|name| name.starts_with("points_").then(|| "  ".to_string())),
+            Ok(starting)
+        );
+        let minus = one("points_sdr", Some(" -10000 "));
+        assert_eq!(points_from_form(&minus).unwrap().sdr.points, -10_000);
+    }
+
+    #[test]
+    fn the_form_refuses_a_fraction_a_word_and_a_number_out_of_range() {
+        for field in &KIND_FIELDS {
+            for typed in ["1.5", "many", "10001", "-10001", "99999999999999999999"] {
+                assert_eq!(
+                    refusal(
+                        points_from_form(&one(field.points, Some(typed))),
+                        &format!("points_{}", field.name)
+                    ),
+                    "Type a whole number from -10,000 to 10,000.",
+                    "{typed}"
+                );
+            }
+            assert_eq!(
+                refusal(
+                    points_from_form(&one(field.never, Some("perhaps"))),
+                    &format!("never_{}", field.name)
+                ),
+                "This box takes on or off."
+            );
+        }
+        let several = |name: &str| match name {
+            "points_web" => Some("0.5".to_string()),
+            "points_hlg" => Some("x".to_string()),
+            "points_step" => Some("0".to_string()),
+            _ => None,
+        };
+        let refused: Vec<_> = points_from_form(&several)
+            .unwrap_err()
+            .iter()
+            .map(|e| e.field)
+            .collect();
+        assert_eq!(refused, ["points_web", "points_hlg", "points_step"]);
+    }
+
+    #[test]
+    fn the_step_is_at_least_1() {
+        for typed in ["0", "-5", "10001", "2.5", "x"] {
+            assert_eq!(
+                refusal(
+                    points_from_form(&one("points_step", Some(typed))),
+                    "points_step"
+                ),
+                "Type a whole number from 1 to 10,000.",
+                "{typed}"
+            );
+        }
+        for (typed, step) in [("1", 1), ("10000", 10_000), (" ", 20)] {
+            let read = points_from_form(&one("points_step", Some(typed)));
+            assert_eq!(read.unwrap().step, step, "{typed}");
+        }
     }
 }

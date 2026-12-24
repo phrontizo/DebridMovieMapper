@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::languages::{Keep, Keeps, Reading, Readings};
 use crate::numbering::{NumberingRow, Numberings};
-use crate::probe::Track;
+use crate::probe::{Probed, Video};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -182,8 +182,8 @@ const PICK_REQUESTS_TABLE: BytesTable = TableDefinition::new("pick_requests");
 /// The mark of a pick on each slot it filled: the slot key (`movie_slot` / `episode_slot`) ->
 /// serde_json(`SlotPick`). A mark is live while the slot's `selection` row names its hash; every
 /// write that puts another hash in the slot, or removes the slot, removes its mark in the same
-/// transaction ([`keep_mark_only_for`]). Kept by a move to another debrid account. Added without a
-/// schema bump, as `turned_away` is.
+/// transaction ([`keep_mark_only_for`]). A move to another debrid account keeps those of the releases
+/// it waits for ([`Store::begin_account_move`]). Added without a schema bump, as `turned_away` is.
 const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
 /// Each show's translation between the search's episode numbers and TMDB's ([`crate::numbering`]):
 /// the show's TMDB id in decimal -> serde_json(`NumberingRow`). Rebuildable: the reconcile job reads
@@ -204,6 +204,9 @@ const KEPT_FILES_TABLE: BytesTable = TableDefinition::new("kept_files");
 /// `ui_settings` key: unix secs, in decimal, when a save last changed the language settings
 /// ([`Store::languages_changed_at`]).
 const LANGUAGES_CHANGED_KEY: &str = "languages_changed_at";
+/// `ui_settings` key: unix secs, in decimal, when the points last changed
+/// ([`Store::points_changed_at`]).
+const POINTS_CHANGED_KEY: &str = "points_changed_at";
 
 /// The key of a `turned_away` row.
 fn turned_away_key(hash: &str, scope: crate::turned_away::Scope) -> String {
@@ -461,6 +464,26 @@ enum OverPick {
     Refused { unless: Option<String> },
 }
 
+/// One slot of a [`Store::repoint_selections_unless_picked`].
+#[derive(Debug, Clone)]
+pub struct SlotMove {
+    pub slot: String,
+    /// The entry it moves from. It moves only while it holds it.
+    pub expected: SelectionEntry,
+    pub new: SelectionEntry,
+    /// The pick the plan saw on the slot and found it may replace.
+    pub unless: Option<String>,
+}
+
+/// One write of [`Store::write_selections_guarded`].
+struct SlotWrite {
+    slot: String,
+    /// Its entry must be this one: `None`, whatever it is, and `Some(None)`, no entry.
+    expected: Option<Option<SelectionEntry>>,
+    new: SelectionEntry,
+    over: OverPick,
+}
+
 /// Whether `slot`, whose entry is `current`, holds a live pick of a release other than `new_hash`
 /// and `unless`, read in `txn`: its entry names that release and its mark, which decodes, names it
 /// too.
@@ -489,6 +512,34 @@ fn held_by_another_pick(
     }))
 }
 
+/// The release the stored mark `raw` names, if it decodes.
+fn marked_release(raw: &[u8]) -> Option<String> {
+    let mark = serde_json::from_slice::<crate::picking::SlotPick>(raw);
+    mark.ok().map(|mark| mark.hash)
+}
+
+/// Whether the record of the release `hash` is stored in `txn`.
+fn is_recorded(txn: &redb::WriteTransaction, hash: &str) -> Result<bool, redb::Error> {
+    let hash = hash.to_ascii_lowercase();
+    let records = txn.open_table(TORRENTS_TABLE)?;
+    let record = records.get(hash.as_str())?;
+    Ok(record.is_some())
+}
+
+/// Whether the move to another debrid account stored in `txn` still waits for the release `hash`. A
+/// stored move that does not decode waits for none, as in `account_move::load_state`.
+fn a_move_waits_for(txn: &redb::WriteTransaction, hash: &str) -> Result<bool, redb::Error> {
+    let ui = txn.open_table(UI_SETTINGS_TABLE)?;
+    let state = ui
+        .get(crate::account_move::MOVE_KEY)?
+        .and_then(|row| serde_json::from_slice::<String>(row.value()).ok())
+        .and_then(|text| serde_json::from_str::<crate::account_move::MoveState>(&text).ok());
+    Ok(state.is_some_and(|state| {
+        let mut waiting = state.waiting.iter();
+        waiting.any(|item| item.hash.eq_ignore_ascii_case(hash))
+    }))
+}
+
 /// Remove the mark of `slot` in `txn` unless it decodes and names `hash`: the slot is written with
 /// `hash`, or removed (`None`). So a pick ends when its slot is given another release or goes
 /// (rule 20 of the releases design), and the mark does not come back with its hash.
@@ -498,17 +549,30 @@ fn keep_mark_only_for(
     hash: Option<&str>,
 ) -> Result<(), redb::Error> {
     let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
-    let keep = match hash {
-        None => false,
-        Some(hash) => marks.get(slot)?.is_some_and(|raw| {
-            serde_json::from_slice::<crate::picking::SlotPick>(raw.value())
-                .is_ok_and(|mark| mark.hash.eq_ignore_ascii_case(hash))
-        }),
+    let named = marks.get(slot)?.and_then(|raw| marked_release(raw.value()));
+    let keep = match (named, hash) {
+        (Some(named), Some(hash)) => named.eq_ignore_ascii_case(hash),
+        _ => false,
     };
     if !keep {
         marks.remove(slot)?;
     }
     Ok(())
+}
+
+/// The slots in `marks` whose mark names the release `hash`, whatever they hold.
+fn slots_marked_for(
+    marks: &impl ReadableTable<&'static str, &'static [u8]>,
+    hash: &str,
+) -> Result<Vec<String>, redb::Error> {
+    let mut slots = Vec::new();
+    for row in marks.iter()? {
+        let (slot, raw) = row?;
+        if marked_release(raw.value()).is_some_and(|named| named.eq_ignore_ascii_case(hash)) {
+            slots.push(slot.value().to_string());
+        }
+    }
+    Ok(slots)
 }
 
 /// The three list tables, read together by [`Store::list_snapshot`].
@@ -920,6 +984,50 @@ fn json_err(e: serde_json::Error) -> AppError {
 /// `Store::set_ui_setting` stores it. The error names no value.
 fn ui_setting_row(text: &str) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(text).map_err(|_| AppError::Task("a ui setting does not encode".into()))
+}
+
+/// When a language setting and the points last changed ([`Store::setting_changes`]); `None` for no
+/// change since setup finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingChanges {
+    pub(crate) languages: Option<u64>,
+    pub(crate) points: Option<u64>,
+}
+
+impl SettingChanges {
+    /// Whether the day after the last change of a language setting or of the points is still
+    /// running at `now`, in which no copy in the library is replaced, deleted or moved out of its
+    /// slot (rule 14 of the unread-files design, rule 27 of the points design).
+    pub(crate) fn settling(&self, now: u64) -> bool {
+        crate::languages::settling(self.languages, now)
+            || crate::languages::settling(self.points, now)
+    }
+}
+
+/// The two `ui_settings` rows a save of the settings record writes: the record, and its points
+/// beside it. Every transaction that writes the record writes it through [`SettingsRows::put`].
+struct SettingsRows {
+    record: Vec<u8>,
+    points: Vec<u8>,
+}
+
+impl SettingsRows {
+    fn of(settings: crate::settings::Encoded) -> Result<Self, AppError> {
+        Ok(SettingsRows {
+            record: ui_setting_row(&settings.record)?,
+            points: ui_setting_row(&settings.points)?,
+        })
+    }
+
+    /// Write both rows. Returns whether there was a record before.
+    fn put(
+        &self,
+        ui: &mut redb::Table<&'static str, &'static [u8]>,
+    ) -> Result<bool, redb::StorageError> {
+        ui.insert(crate::settings::POINTS_KEPT_KEY, self.points.as_slice())?;
+        let before = ui.insert(crate::settings::SETTINGS_KEY, self.record.as_slice())?;
+        Ok(before.is_some())
+    }
 }
 
 /// Every watch state row of `user_id` in `table`, by key, with its state, or `None` for a row this
@@ -2066,6 +2174,10 @@ pub struct Store {
     /// ([`Store::fail_watch_reads`]). Shared by every clone.
     #[cfg(test)]
     watch_reads_to_fail: Arc<std::sync::atomic::AtomicUsize>,
+    /// The release whose readings no write stores, if any ([`Store::fail_readings_of`]). Shared by
+    /// every clone.
+    #[cfg(test)]
+    release_with_no_readings: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -2183,6 +2295,8 @@ impl Store {
             torrent_reads_left: Arc::new(usize::MAX.into()),
             #[cfg(test)]
             watch_reads_to_fail: Arc::default(),
+            #[cfg(test)]
+            release_with_no_readings: Arc::default(),
         })
     }
 
@@ -2215,6 +2329,8 @@ impl Store {
             failing_ui_setting_row: Arc::default(),
             torrent_reads_left: Arc::new(usize::MAX.into()),
             watch_reads_to_fail: Arc::default(),
+            #[cfg(test)]
+            release_with_no_readings: Arc::default(),
         })
     }
 
@@ -4043,41 +4159,53 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Write `new` as the quality of the file `path` of the torrent `hash`, whose files are read,
-    /// ONLY while that file still holds `expected` (`None`: no quality), in one read-modify-write
-    /// transaction that touches no other file or field. A compare-and-set, so the quality backfill's
-    /// reading of a copy's file name never overwrites a quality `observe`, an upgrade or another
-    /// backfill wrote meanwhile. Returns `true` if it wrote; `false` when there is no record (none
-    /// is made), its files are unread, it holds no file at `path`, or the file holds another
-    /// quality.
-    pub async fn set_copy_quality_if(
+    /// Write the quality of files of the torrent `hash`, whose files are read, in one
+    /// read-modify-write transaction that touches no other file or field. Each of `writes` is a
+    /// path, the quality the file must still hold (`None`: no quality) and the new one. A
+    /// compare-and-set, so the quality backfill's reading of a copy's file name never overwrites a
+    /// quality `observe`, an upgrade or another backfill wrote meanwhile. Returns how many files it
+    /// wrote: none when there is no record (none is made) or its files are unread, and none for a
+    /// path it holds no file at or whose file holds another quality.
+    pub async fn set_copy_qualities_if(
         &self,
         hash: String,
-        path: String,
-        expected: Option<crate::release::QualitySummary>,
-        new: crate::release::QualitySummary,
-    ) -> Result<bool, AppError> {
-        self.update_torrent(hash, move |rec| {
-            let Files::Read(files) = &mut rec.files else {
-                return false;
-            };
-            match files.iter_mut().find(|f| f.path == path) {
-                Some(file) if file.quality == expected => {
-                    file.quality = Some(new);
-                    true
+        writes: Vec<(
+            String,
+            Option<crate::release::QualitySummary>,
+            crate::release::QualitySummary,
+        )>,
+    ) -> Result<usize, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut written = 0;
+            let ctx = "set_copy_qualities_if";
+            Self::update_json::<TorrentRecord>(&db, TORRENTS_TABLE, &hash, ctx, |rec| {
+                let Files::Read(files) = &mut rec.files else {
+                    return false;
+                };
+                for (path, expected, new) in writes {
+                    let file = files.iter_mut().find(|f| f.path == path);
+                    if let Some(file) = file.filter(|f| f.quality == expected) {
+                        file.quality = Some(new);
+                        written += 1;
+                    }
                 }
-                _ => false,
-            }
+                written > 0
+            })?;
+            Ok(written)
         })
-        .await
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Write `new` as the quality the record of the torrent `hash`, whose files are unread, holds
     /// for its one title (`Files::Unread`), ONLY while it still holds `expected` (`None`: no
     /// quality), in one read-modify-write transaction that touches no other field: the
-    /// compare-and-set [`Store::set_copy_quality_if`] is for one file. The quality backfill reads
-    /// such a record from its torrent's largest video file, and [`Store::place_unread`] gives the
-    /// quality to the title's copy once the scan places the files. Returns `true` if it wrote;
+    /// compare-and-set [`Store::set_copy_qualities_if`] is for files that are read. The quality
+    /// backfill reads such a record from its torrent's largest video file, and
+    /// [`Store::place_unread`] gives the quality to the title's copy once the scan places the
+    /// files. Returns `true` if it wrote;
     /// `false` when there is no record (none is made), its files are read, or it holds another
     /// quality.
     pub async fn set_unread_quality_if(
@@ -4243,7 +4371,13 @@ impl Store {
         txn: &redb::WriteTransaction,
         hash: &str,
     ) -> Result<Vec<String>, redb::Error> {
-        txn.open_table(TORRENTS_TABLE)?.remove(hash)?;
+        // While a move waits for the release, a record that was not settled is an add that was taken
+        // back and is made again, so its picks wait on (ruling 159 of the points plan).
+        let settled = (txn.open_table(TORRENTS_TABLE)?.remove(hash)?)
+            .and_then(|raw| serde_json::from_slice::<TorrentRecord>(raw.value()).ok())
+            .is_some_and(|rec| rec.status == OwnedStatus::Verified);
+        let picks_end = settled || !a_move_waits_for(txn, hash)?;
+        let marked = slots_marked_for(&txn.open_table(SLOT_PICKS_TABLE)?, hash)?;
         let mut selection = txn.open_table(SELECTION_TABLE)?;
         let mut slots = Vec::new();
         for row in selection.iter()? {
@@ -4256,22 +4390,17 @@ impl Store {
         }
         for slot in &slots {
             selection.remove(slot.as_str())?;
-            keep_mark_only_for(txn, slot, None)?;
+            if !marked.contains(slot) {
+                keep_mark_only_for(txn, slot, None)?;
+            }
         }
         // Every pick of the release ends with it (rule 20 of the releases design), the marks of
         // slots that name another release too, so none comes alive if the hash fills one again.
-        let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
-        let mut picked = Vec::new();
-        for row in marks.iter()? {
-            let (slot, raw) = row?;
-            let names_hash = serde_json::from_slice::<crate::picking::SlotPick>(raw.value())
-                .is_ok_and(|mark| mark.hash.eq_ignore_ascii_case(hash));
-            if names_hash {
-                picked.push(slot.value().to_string());
+        if picks_end {
+            let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+            for slot in &marked {
+                marks.remove(slot.as_str())?;
             }
-        }
-        for slot in &picked {
-            marks.remove(slot.as_str())?;
         }
         Ok(slots)
     }
@@ -7194,9 +7323,8 @@ impl Store {
     /// Single-slot `selection` point lookup. Used by `acquire::record_verified` to gate a
     /// season-pack's episode-slot overwrite on quality (don't clobber a better single), by the
     /// upgrade engine to look up the copy a slot serves before a swap or prune (the read-gate's
-    /// `copies_serving`, an episode's served baseline, consolidation's repoint set, the over-ceiling
-    /// retention check), and by the tests. The VFS build path reads the whole map at once via
-    /// `all_selection`.
+    /// `copies_serving`, an episode's served baseline, consolidation's repoint set), and by the
+    /// tests. The VFS build path reads the whole map at once via `all_selection`.
     pub async fn get_selection(&self, slot: String) -> Option<SelectionEntry> {
         self.get_json(SELECTION_TABLE, slot, "get_selection").await
     }
@@ -7239,28 +7367,30 @@ impl Store {
         entry: SelectionEntry,
         unless: Option<String>,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(slot, None, entry, OverPick::Refused { unless })
-            .await
+        self.write_selections_guarded(vec![SlotWrite {
+            slot,
+            expected: None,
+            new: entry,
+            over: OverPick::Refused { unless },
+        }])
+        .await
     }
 
-    /// [`Store::repoint_selection_if`] that also gives way to a live pick of another release, as
-    /// [`Store::put_selection_unless_picked`] does: the selection repoint plans from a read of the
-    /// marks, and a pick swapped in on the very entry it planned from since then holds the slot.
-    /// `unless` names the pick the plan saw and found it may replace.
-    pub async fn repoint_selection_unless_picked(
+    /// [`Store::repoint_selection_if`] of each of `moves` in one transaction, which also gives way
+    /// to a live pick of another release, as [`Store::put_selection_unless_picked`] does: the
+    /// selection repoint plans from a read of the marks, and a pick swapped in on the very entry it
+    /// planned from since then holds the slot. Nothing is written unless every one of them can be.
+    pub async fn repoint_selections_unless_picked(
         &self,
-        slot: String,
-        expected: SelectionEntry,
-        new: SelectionEntry,
-        unless: Option<String>,
+        moves: Vec<SlotMove>,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(
-            slot,
-            Some(Some(expected)),
-            new,
-            OverPick::Refused { unless },
-        )
-        .await
+        let writes = moves.into_iter().map(|m| SlotWrite {
+            slot: m.slot,
+            expected: Some(Some(m.expected)),
+            new: m.new,
+            over: OverPick::Refused { unless: m.unless },
+        });
+        self.write_selections_guarded(writes.collect()).await
     }
 
     /// The compare-and-set behind [`Store::repoint_selection_if`] and
@@ -7273,55 +7403,66 @@ impl Store {
         expected: Option<SelectionEntry>,
         new: SelectionEntry,
     ) -> Result<bool, AppError> {
-        self.write_selection_guarded(slot, Some(expected), new, OverPick::Allowed)
-            .await
+        self.write_selections_guarded(vec![SlotWrite {
+            slot,
+            expected: Some(expected),
+            new,
+            over: OverPick::Allowed,
+        }])
+        .await
     }
 
-    /// Write `new` to `slot` in one write transaction, only while its current entry is `expected`
-    /// (`None`: whatever it is; `Some(None)`: no entry) and `over` lets the write past a live pick
-    /// the slot holds. Returns whether it wrote.
-    async fn write_selection_guarded(
-        &self,
-        slot: String,
-        expected: Option<Option<SelectionEntry>>,
-        new: SelectionEntry,
-        over: OverPick,
-    ) -> Result<bool, AppError> {
-        let bytes = serde_json::to_vec(&new)
-            .map_err(|e| AppError::Task(format!("serialise SelectionEntry for {slot}: {e}")))?;
+    /// Make every one of `writes` in one write transaction, or none when one of them may not be
+    /// made ([`SlotWrite`]). Returns whether it wrote.
+    async fn write_selections_guarded(&self, writes: Vec<SlotWrite>) -> Result<bool, AppError> {
+        let mut rows = Vec::new();
+        for write in writes {
+            let bytes = serde_json::to_vec(&write.new).map_err(|e| {
+                AppError::Task(format!("serialise SelectionEntry for {}: {e}", write.slot))
+            })?;
+            rows.push((write, bytes));
+        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
             let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
-            let wrote = {
+            {
                 let mut table = txn
                     .open_table(SELECTION_TABLE)
                     .map_err(|e| AppError::Db(e.into()))?;
-                let current: Option<SelectionEntry> = table
-                    .get(slot.as_str())
-                    .map_err(|e| AppError::Db(e.into()))?
-                    .and_then(|v| serde_json::from_slice(v.value()).ok());
-                let as_expected = expected.as_ref().is_none_or(|e| current == *e);
-                let held = match &over {
-                    OverPick::Allowed => false,
-                    OverPick::Refused { unless } => {
-                        held_by_another_pick(&txn, &slot, current.as_ref(), &new.hash, unless)
-                            .map_err(AppError::Db)?
+                for (write, bytes) in &rows {
+                    let SlotWrite {
+                        slot,
+                        expected,
+                        new,
+                        over,
+                    } = write;
+                    let current: Option<SelectionEntry> = table
+                        .get(slot.as_str())
+                        .map_err(|e| AppError::Db(e.into()))?
+                        .and_then(|v| serde_json::from_slice(v.value()).ok());
+                    let as_expected = expected.as_ref().is_none_or(|e| current == *e);
+                    let held = match over {
+                        OverPick::Allowed => false,
+                        OverPick::Refused { unless } => {
+                            held_by_another_pick(&txn, slot, current.as_ref(), &new.hash, unless)
+                                .map_err(AppError::Db)?
+                        }
+                    };
+                    if !as_expected || held {
+                        // The transaction is dropped uncommitted, with what was written before.
+                        return Ok(false);
                     }
-                };
-                if as_expected && !held {
                     table
                         .insert(slot.as_str(), bytes.as_slice())
                         .map_err(|e| AppError::Db(e.into()))?;
-                    true
-                } else {
-                    false
                 }
-            };
-            if wrote {
-                keep_mark_only_for(&txn, &slot, Some(&new.hash)).map_err(AppError::Db)?;
+            }
+            for (write, _) in &rows {
+                keep_mark_only_for(&txn, &write.slot, Some(&write.new.hash))
+                    .map_err(AppError::Db)?;
             }
             txn.commit().map_err(|e| AppError::Db(e.into()))?;
-            Ok(wrote)
+            Ok(true)
         })
         .await;
         Self::flatten_join_app(result)
@@ -7561,18 +7702,6 @@ impl Store {
             req.state = to;
         })
         .await
-    }
-
-    /// Note on the request `expected`, made above the resolution cap, that the search no longer
-    /// drops its release for the cap, so it is taken as a plain pick and its copy is no stopgap
-    /// (rule 19 of the numbering design), under the same compare-and-set as
-    /// [`Self::set_pick_state`]. Answers whether it wrote.
-    pub async fn take_pick_as_plain(
-        &self,
-        expected: &crate::picking::PickRequest,
-    ) -> Result<bool, AppError> {
-        self.change_pick(expected, |req| req.over_the_cap = false)
-            .await
     }
 
     /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
@@ -7862,22 +7991,52 @@ impl Store {
 
     // ── what each file holds, and the files an admin keeps ───────────────────
 
-    /// Store the tracks read at `at` from the file `path`, of `bytes`, of the release `hash`, in
-    /// place of an earlier reading, whose `searched_at` it keeps.
+    /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
+    /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
+    /// video and the same tracks, its `at` stays too: the file's languages have been known since,
+    /// and the waits counted from it ([`crate::languages`]) must not start again.
     pub async fn put_reading(
         &self,
         hash: String,
         path: String,
         bytes: u64,
-        tracks: Vec<Track>,
+        probed: Probed,
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
+            let seen_first = |r: &&Reading| r.video.is_none() && r.tracks == probed.tracks;
             Some(Reading {
+                at: stored.as_ref().filter(seen_first).map_or(at, |r| r.at),
+                bytes,
+                searched_at: stored.and_then(|r| r.searched_at),
+                tracks: probed.tracks,
+                video: Some(probed.video),
+            })
+        })
+        .await
+    }
+
+    /// Store that the file `path`, of `bytes`, of the release `hash` was read at `at` and cannot be
+    /// parsed: a reading with no tracks that says nothing of the picture. An earlier reading keeps
+    /// its tracks and all else it holds, since a read for the picture must not cost the languages.
+    pub async fn put_unparsed_reading(
+        &self,
+        hash: String,
+        path: String,
+        bytes: u64,
+        at: u64,
+    ) -> Result<(), AppError> {
+        self.write_reading(hash, path, move |stored| {
+            let known = stored.unwrap_or(Reading {
                 at,
                 bytes,
-                tracks,
-                searched_at: stored.and_then(|r| r.searched_at),
+                tracks: Vec::new(),
+                searched_at: None,
+                video: None,
+            });
+            Some(Reading {
+                video: known.video.or(Some(Video::default())),
+                ..known
             })
         })
         .await
@@ -7905,6 +8064,10 @@ impl Store {
         path: String,
         next: impl FnOnce(Option<Reading>) -> Option<Reading> + Send + 'static,
     ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self.release_with_no_readings.lock().unwrap().as_deref() == Some(hash.as_str()) {
+            return Err(AppError::Task("the reading could not be written".into()));
+        }
         let key = file_key(&hash, &path);
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
@@ -7928,6 +8091,13 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Test helper: from now on no write stores a reading of the release `hash`, or with `None` every
+    /// write works again.
+    #[cfg(test)]
+    pub(crate) fn fail_readings_of(&self, hash: Option<&str>) {
+        *self.release_with_no_readings.lock().unwrap() = hash.map(str::to_string);
+    }
+
     /// Every stored reading. A row that does not decode is logged and given as `None`: its file is
     /// read again. A read that fails as a whole fails the call, and nothing may then be replaced or
     /// deleted for its languages, since a file whose reading is missing can count as one that passed
@@ -7936,6 +8106,33 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || {
             file_rows::<Reading>(&db, FILE_LANGUAGES_TABLE, "its file is read again")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The readings of the releases `hashes`, in lower case, alone, read in one transaction. A
+    /// release with none has no entry, and a row that does not decode is `None` and is not logged
+    /// here: the jobs that read every row log it. A read that fails as a whole fails the call.
+    pub async fn try_readings_of(
+        &self,
+        hashes: std::collections::HashSet<String>,
+    ) -> Result<Readings, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Readings, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+            let mut out = Readings::new();
+            for hash in hashes {
+                let rows = rows_of_release(&table, &hash)?.into_iter();
+                let files: HashMap<_, _> = rows
+                    .map(|(path, raw)| (path, serde_json::from_slice(&raw).ok()))
+                    .collect();
+                if !files.is_empty() {
+                    out.insert(hash, files);
+                }
+            }
+            Ok(out)
         })
         .await;
         Self::flatten_join_app(result)
@@ -8077,35 +8274,42 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Store `settings`, the text of the settings record, with `at` as the time the language
-    /// settings changed, in one transaction. The time is left out for a database's first record,
-    /// and while first-start setup is unfinished: nothing is deleted or replaced before then, and
-    /// the time would hold the library still for a day after it.
-    pub(crate) async fn save_settings_with_new_languages(
+    /// Store `settings`, the settings record with its kept points, and `at` as the time of each
+    /// change `changed` names, in one transaction. The time is left out for a database's first
+    /// record, and while first-start setup is unfinished: nothing is deleted or replaced before
+    /// then, and the time would hold the library still for a day after it. Returns whether a time was
+    /// stored.
+    pub(crate) async fn save_settings(
         &self,
-        settings: String,
+        settings: crate::settings::Encoded,
+        changed: crate::settings::Changed,
         at: u64,
-    ) -> Result<(), AppError> {
-        let settings_row = ui_setting_row(&settings)?;
+    ) -> Result<bool, AppError> {
+        let rows = SettingsRows::of(settings)?;
         let at_row = ui_setting_row(&at.to_string())?;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
             let txn = db.begin_write()?;
+            let mut noted = false;
             {
                 let setup_finished = txn
                     .open_table(META_TABLE)?
                     .get(SETUP_FINISHED_KEY)?
                     .is_some_and(|v| v.value() != 0);
                 let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
-                let had_record = ui
-                    .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?
-                    .is_some();
-                if setup_finished && had_record {
-                    ui.insert(LANGUAGES_CHANGED_KEY, at_row.as_slice())?;
+                let had_record = rows.put(&mut ui)?;
+                for (key, changed) in [
+                    (LANGUAGES_CHANGED_KEY, changed.languages),
+                    (POINTS_CHANGED_KEY, changed.points),
+                ] {
+                    if changed && setup_finished && had_record {
+                        ui.insert(key, at_row.as_slice())?;
+                        noted = true;
+                    }
                 }
             }
             txn.commit()?;
-            Ok(())
+            Ok(noted)
         })
         .await;
         Self::flatten_join(result)
@@ -8116,16 +8320,46 @@ impl Store {
     /// would end the day in which nothing is replaced or deleted for its languages (rule 14 of the
     /// unread-files design).
     pub async fn languages_changed_at(&self) -> Result<Option<u64>, AppError> {
-        self.try_ui_setting(LANGUAGES_CHANGED_KEY)
-            .await?
-            .map(|at| {
-                at.parse().map_err(|_| {
-                    AppError::Task(format!(
-                        "ui_settings row {LANGUAGES_CHANGED_KEY} does not decode"
-                    ))
-                })
+        Ok(self.setting_changes().await?.languages)
+    }
+
+    /// When a save, or the first start of the build that brought the points, last changed the
+    /// points, a "Never" or the step (rule 27 of the points design), read as
+    /// [`Self::languages_changed_at`] is.
+    pub async fn points_changed_at(&self) -> Result<Option<u64>, AppError> {
+        Ok(self.setting_changes().await?.points)
+    }
+
+    /// Whether [`SettingChanges::settling`] at `now`. A time that cannot be read is an error, since
+    /// the day may be running.
+    pub(crate) async fn settling(&self, now: u64) -> Result<bool, AppError> {
+        Ok(self.setting_changes().await?.settling(now))
+    }
+
+    /// When a language setting and the points last changed, both read in one transaction, so that a
+    /// save made meanwhile is in both or in neither. Either time that cannot be read fails the call.
+    pub(crate) async fn setting_changes(&self) -> Result<SettingChanges, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
+            let at = |key: &str| {
+                let Some(row) = table.get(key).map_err(db_err)? else {
+                    return Ok(None);
+                };
+                serde_json::from_slice::<String>(row.value())
+                    .ok()
+                    .and_then(|at| at.parse().ok())
+                    .map(Some)
+                    .ok_or_else(|| AppError::Task(format!("ui_settings row {key} does not decode")))
+            };
+            Ok(SettingChanges {
+                languages: at(LANGUAGES_CHANGED_KEY)?,
+                points: at(POINTS_CHANGED_KEY)?,
             })
-            .transpose()
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Test-only: production removes a slot only with the record its entry names
@@ -8297,8 +8531,7 @@ impl Store {
 
     /// Prune `upgrade_checks` cursor rows whose `(media_type, tmdb_id)` is no longer owned. The table
     /// is otherwise append-only — `set_upgrade_checked` only ever upserts, and nothing removes a row
-    /// when a title leaves the library (the removal of a title nobody lists, dedup deletion,
-    /// downgrade prune) — so
+    /// when a title leaves the library (the removal of a title nobody lists, dedup deletion) — so
     /// like the append-only `blacklist` it needs a bound over a deployment's lifetime. Called ~daily
     /// from the scan loop. The keep-set is every title a counting record holds
     /// ([`owned_title_keys`]), keyed exactly as the upgrade job stamps the cursor
@@ -8560,15 +8793,17 @@ impl Store {
 
     /// Begin a move to another debrid account (rules 31 and 36 of the settings design), in ONE
     /// write transaction: store `state` as the move's state (`account_move::MOVE_KEY`) and
-    /// `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and
-    /// forget what the store keeps for the old account alone. That is every torrent's record with
-    /// the selection slots, the open staging intents (and this process's notes of them, dropped once
-    /// the transaction commits), the removal marks, the cached listings (`torrent_infos`, keyed by
-    /// the old account's ids), the searches that found nothing and the stuck times its listings
-    /// counted (`stuck_since`). The users and their sessions,
-    /// lists and watch state, the leaving times, the title records, the blacklist, the upgrade
-    /// cursor, the corrections, the turned-away releases, the pick requests, the picks' slot marks,
-    /// the episode numberings, the readings and the kept files are kept. On `Err` nothing changed.
+    /// `settings` as the settings record (`SettingsRows`), each encoded as `set_ui_setting` encodes
+    /// a value, and forget what the store keeps for the old account alone. That is every torrent's
+    /// record with the selection slots, the open staging intents (and this process's notes of them,
+    /// dropped once the transaction commits), the removal marks, the cached listings
+    /// (`torrent_infos`, keyed by the old account's ids), the searches that found nothing and the
+    /// stuck times its listings counted (`stuck_since`). The users and their sessions, lists and
+    /// watch state, the leaving times, the title records, the blacklist, the upgrade
+    /// cursor, the corrections, the turned-away releases, the pick requests, the marks of picks, the
+    /// episode numberings, the readings and the kept files are kept, but for the mark of a release
+    /// that a move before this one waited for and `state` does not (rule 20 of the releases design).
+    /// On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -8577,7 +8812,10 @@ impl Store {
         let state_text = serde_json::to_string(&state)
             .map_err(|_| AppError::Task("the state of the account move does not encode".into()))?;
         let state_row = ui_setting_row(&state_text)?;
-        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
+        let waiting: std::collections::HashSet<String> = (state.waiting.iter())
+            .map(|item| item.hash.to_ascii_lowercase())
+            .collect();
+        let settings_rows = SettingsRows::of(crate::settings::encode(settings)?)?;
         let db = self.db.clone();
         let local = self.local_staging.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
@@ -8585,7 +8823,27 @@ impl Store {
             {
                 let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
                 ui.insert(crate::account_move::MOVE_KEY, state_row.as_slice())?;
-                ui.insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?;
+                settings_rows.put(&mut ui)?;
+            }
+            {
+                let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+                let mut ended = Vec::new();
+                for row in marks.iter()? {
+                    let (slot, raw) = row?;
+                    let stays = match marked_release(raw.value()) {
+                        Some(named) => {
+                            waiting.contains(&named.to_ascii_lowercase())
+                                || is_recorded(&txn, &named)?
+                        }
+                        None => false,
+                    };
+                    if !stays {
+                        ended.push(slot.value().to_string());
+                    }
+                }
+                for slot in &ended {
+                    marks.remove(slot.as_str())?;
+                }
             }
             for table in [
                 TORRENTS_TABLE,
@@ -8606,23 +8864,53 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    /// Store `state` as the move's state and end every pick of the releases `given_up`, which the
+    /// move waited for until now, in one write transaction (ruling 159 of the points plan).
+    pub async fn put_move_state(
+        &self,
+        state: &crate::account_move::MoveState,
+        given_up: Vec<String>,
+    ) -> Result<(), AppError> {
+        let text = serde_json::to_string(state)
+            .map_err(|_| AppError::Task("the state of the account move does not encode".into()))?;
+        let row = ui_setting_row(&text)?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(UI_SETTINGS_TABLE)?
+                .insert(crate::account_move::MOVE_KEY, row.as_slice())?;
+            {
+                let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
+                for hash in &given_up {
+                    for slot in slots_marked_for(&marks, hash)? {
+                        marks.remove(slot.as_str())?;
+                    }
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
     // ── a move to another Jellyfin server ─────────────────────────────────────
 
     /// Move to another Jellyfin server (rules 37 and 39 of the settings design), in ONE write
-    /// transaction: store `settings` as the settings record, encoded as `set_ui_setting` encodes
-    /// a value; write `users`, the user records with their links made again by name
-    /// (`users::relink_by_name`); and note every stored mark of every user as still to be written
-    /// to the server `server` (`TitleWatch::note_unwritten`), so the new server's first readings
-    /// clear none of them and a user left unlinked has theirs written once linked there. A watch
-    /// state row that does not decode is logged by its key and left as it is. On `Err` nothing
-    /// changed.
+    /// transaction: store `settings` as the settings record (`SettingsRows`), encoded as
+    /// `set_ui_setting` encodes a value; write `users`, the user records with their links made
+    /// again by name (`users::relink_by_name`); and note every stored mark of every user as still
+    /// to be written to the server `server` (`TitleWatch::note_unwritten`), so the new server's
+    /// first readings clear none of them and a user left unlinked has theirs written once linked
+    /// there. A watch state row that does not decode is logged by its key and left as it is. On
+    /// `Err` nothing changed.
     pub async fn begin_server_move(
         &self,
         settings: &crate::settings::Settings,
         users: Vec<UserRecord>,
         server: String,
     ) -> Result<(), AppError> {
-        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
+        let settings_rows = SettingsRows::of(crate::settings::encode(settings)?)?;
         let user_rows = users
             .iter()
             .map(|u| Ok((u.id.clone(), serde_json::to_vec(u).map_err(json_err)?)))
@@ -8630,9 +8918,8 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            txn.open_table(UI_SETTINGS_TABLE)
-                .map_err(db_err)?
-                .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())
+            settings_rows
+                .put(&mut txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?)
                 .map_err(db_err)?;
             {
                 let mut table = txn.open_table(USERS_TABLE).map_err(db_err)?;
@@ -10135,11 +10422,12 @@ mod tests {
         }
     }
 
-    /// `set_copy_quality_if` writes the quality of one file while it still holds the expected one,
+    /// `set_copy_qualities_if` writes the quality of a file while it still holds the expected one,
     /// none or a quality, and touches no other file. A stale expectation, a path the record does
-    /// not hold, files that are unread and a missing record write nothing.
+    /// not hold, files that are unread and a missing record write nothing, and a write that is
+    /// refused holds back none beside it.
     #[tokio::test]
-    async fn set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality() {
+    async fn set_copy_qualities_if_writes_each_file_while_it_holds_the_expected_quality() {
         use crate::torrents::fixtures::{added_directly, film, film_file};
         let store = Store::in_memory();
         let (old, new) = (quality_at(0, 6000), quality_at(2160, 6000));
@@ -10164,9 +10452,10 @@ mod tests {
             let new = new.clone();
             async move {
                 store
-                    .set_copy_quality_if(hash, path, expected, new)
+                    .set_copy_qualities_if(hash, vec![(path, expected, new)])
                     .await
                     .unwrap()
+                    == 1
             }
         };
 
@@ -10184,6 +10473,16 @@ mod tests {
         assert_eq!(
             file_qualities(&store.get_torrent("h".into()).await.unwrap()),
             vec![Some(new.clone()), Some(new.clone())]
+        );
+        let writes = vec![
+            (skyfall.to_string(), None, old.clone()),
+            (quantum.to_string(), Some(new.clone()), old.clone()),
+        ];
+        let written = store.set_copy_qualities_if("h".into(), writes).await;
+        assert_eq!(written.unwrap(), 1);
+        assert_eq!(
+            file_qualities(&store.get_torrent("h".into()).await.unwrap()),
+            vec![Some(new.clone()), Some(old.clone())]
         );
 
         let unread = TorrentRecord {
@@ -11795,8 +12094,8 @@ mod tests {
                 cached: true,
                 source_tier: 3_000,
                 resolution: 1080,
-                score: 1_111_000,
                 unverified: false,
+                ..Default::default()
             })
         };
         {
@@ -11883,7 +12182,7 @@ mod tests {
         let a = store.get_owned("a".into()).await.unwrap();
         assert_eq!(a.status, OwnedStatus::Verified);
         assert_eq!(a.origin, Origin::Fetched);
-        assert_eq!(a.quality.unwrap().score, 1_111_000);
+        assert_eq!(a.quality.unwrap().source_tier, 3_000);
         assert_eq!(
             store.get_selection("e|5150|1|4".into()).await.unwrap().hash,
             "a"
@@ -11988,8 +12287,8 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 10,
             unverified: false,
+            ..Default::default()
         }
     }
 
@@ -12548,6 +12847,69 @@ mod tests {
         .into_iter()
         .map(|t| raw_rows(path, t))
         .collect()
+    }
+
+    /// Review focus 5 of the points plan: a record this build writes is read by the build before
+    /// it, whose qualities hold a score and give no other field but `unverified`, `codec` and
+    /// `picture` a default. The score is the one that build works out (ruling 32). This build reads
+    /// what that one wrote, and drops its score.
+    #[tokio::test]
+    async fn a_quality_the_build_before_can_read_is_written() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Before {
+            cached: bool,
+            source_tier: i64,
+            resolution: u16,
+            score: i64,
+            #[serde(default)]
+            unverified: bool,
+        }
+        let tmp = TempDb::new("quality_before");
+        let quality = crate::release::QualitySummary {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            codec: Some(crate::points::Codec::Hevc),
+            kinds_due: true,
+            image_resolution: Some(crate::points::Resolution::P720),
+            unverified: true,
+            ..Default::default()
+        };
+        let film = crate::torrents::fixtures::film(37724, "Skyfall", "2012");
+        let file = crate::torrents::FileRecord {
+            quality: Some(quality.clone()),
+            ..crate::torrents::fixtures::film_file("Skyfall.mkv", GB, 37724)
+        };
+        let record = crate::torrents::fixtures::added_directly(vec![film], vec![file]);
+        let store = Store::open(&tmp.path).unwrap();
+        store.put_torrent("film".into(), record).await.unwrap();
+        drop(store);
+
+        let (_, row) = raw_rows(&tmp.path, "torrents").pop().unwrap();
+        let mut row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+        let stored = &mut row["files"]["Read"][0]["quality"];
+        let before: Before = serde_json::from_value(stored.clone()).unwrap();
+        let want = Before {
+            cached: true,
+            source_tier: 3_000,
+            resolution: 1080,
+            score: 1_000_000 + 3_000 + 108_000 + 5_000,
+            unverified: true,
+        };
+        assert_eq!(before, want);
+
+        stored["score"] = serde_json::json!(1_118_328);
+        let store = Store::open(&tmp.path).unwrap();
+        let bytes = serde_json::to_vec(&row).unwrap();
+        store.put_raw_row("torrents", "film", &bytes);
+        let rec = store.get_torrent("film".into()).await.expect("it reads");
+        let read = rec.read_files()[0].quality.clone().unwrap();
+        let what_a_record_holds = crate::release::QualitySummary {
+            kinds_due: false,
+            image_resolution: None,
+            ..quality
+        };
+        assert_eq!(read, what_a_record_holds);
     }
 
     /// `Store::open` of `path` with the step cut short at `at` by `error`, and what it logged.
@@ -15580,7 +15942,7 @@ mod tests {
             ("aaaa", "/Other.mkv"),
             ("bbbb", "/Skyfall.mkv"),
         ] {
-            st.put_reading(hash.into(), path.into(), 9_000, vec![], 1)
+            st.put_reading(hash.into(), path.into(), 9_000, Probed::default(), 1)
                 .await
                 .unwrap();
             st.note_searched(hash.into(), path.into(), 2).await.unwrap();
@@ -15927,6 +16289,46 @@ mod tests {
         assert!(st.get_session("new".into()).await.is_some());
         st.remove_session("new".into()).await.unwrap();
         assert!(st.get_session("new".into()).await.is_none());
+    }
+
+    /// Both times come from one read, and one that does not read fails it, whichever it is.
+    #[tokio::test]
+    async fn the_times_of_the_settings_changes_are_read_together() {
+        let store = Store::in_memory();
+        let none = SettingChanges {
+            languages: None,
+            points: None,
+        };
+        assert_eq!(store.setting_changes().await.unwrap(), none);
+        assert!(!store.settling(1_000).await.unwrap());
+        for (key, other, changes) in [
+            (
+                "languages_changed_at",
+                "points_changed_at",
+                SettingChanges {
+                    languages: Some(1_000),
+                    points: Some(5),
+                },
+            ),
+            (
+                "points_changed_at",
+                "languages_changed_at",
+                SettingChanges {
+                    languages: Some(5),
+                    points: Some(1_000),
+                },
+            ),
+        ] {
+            store.set_ui_setting(key, "1000".into()).await.unwrap();
+            store.set_ui_setting(other, "5".into()).await.unwrap();
+            assert_eq!(store.setting_changes().await.unwrap(), changes);
+            assert!(store.settling(5 + 86_400).await.unwrap(), "{key}");
+            assert!(!store.settling(1_000 + 86_400).await.unwrap(), "{key}");
+            store.set_ui_setting(key, "soon".into()).await.unwrap();
+            let e = store.setting_changes().await.unwrap_err().to_string();
+            assert!(e.contains(key), "{e}");
+            assert!(store.settling(5 + 86_400).await.is_err(), "{key}");
+        }
     }
 
     #[tokio::test]
@@ -16532,8 +16934,8 @@ mod tests {
             cached: true,
             source_tier,
             resolution,
-            score: 1,
             unverified: false,
+            ..Default::default()
         };
         let rec = TitleCopy {
             request: show_req("tt1", 27205),
@@ -16765,8 +17167,8 @@ mod tests {
                 cached: false,
                 source_tier: 6_000,
                 resolution: 1080,
-                score: 42,
                 unverified: false,
+                ..Default::default()
             }),
         };
         store.put_owned("H1".into(), rec.clone()).await.unwrap();
@@ -17521,8 +17923,15 @@ mod tests {
             passed_over: vec!["pppp".into()],
             by: "a1".into(),
             at: 10,
-            over_the_cap: false,
         }
+    }
+
+    /// [`mark`] of `hash`, in lower case, as the build of commit a9f0de3 stored it for a pick above
+    /// the highest resolution it had.
+    fn older_mark(hash: &str) -> String {
+        format!(
+            r#"{{"hash":"{hash}","passed_over":["pppp"],"by":"a1","at":10,"over_the_cap":true}}"#
+        )
     }
 
     fn serving(hash: &str) -> SelectionEntry {
@@ -17554,7 +17963,6 @@ mod tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         }
     }
 
@@ -18056,6 +18464,103 @@ mod tests {
         assert!(st.try_live_slot_picks().await.is_err());
     }
 
+    /// The build of commit a9f0de3 stored these rows for a pick above the highest resolution it had.
+    /// They read as a mark and a request like any other, and a request written again loses the field.
+    #[tokio::test]
+    async fn a_mark_and_a_request_of_a_build_with_a_limit_read_like_any_other() {
+        let st = Store::in_memory();
+        st.put_raw_row("slot_picks", "m|7", older_mark("aaaa").as_bytes());
+        st.put_selection(movie_slot(7), serving("aaaa"))
+            .await
+            .unwrap();
+        let request = r#"{"scope":{"title":{"kind":"Movie","tmdb_id":7},"episode":null},"hash":"aaaa","holds":"Film","passed_over":["pppp"],"by":"a1","by_name":"Admin","at":10,"state":"Waiting","fetch_retakes":0,"check_put_off_at":null,"over_the_cap":true}"#;
+        st.put_raw_row("pick_requests", "m|7", request.as_bytes());
+
+        let live = st.try_live_slot_picks().await.unwrap();
+        assert_eq!(live, HashMap::from([(movie_slot(7), mark("aaaa"))]));
+        let waiting = pick_of(film_scope(7), "aaaa", PickState::Waiting);
+        assert_eq!(st.try_pick_requests().await.unwrap(), vec![waiting.clone()]);
+        assert!(st
+            .set_pick_state(&waiting, PickState::Checking)
+            .await
+            .unwrap());
+        let checking = pick_of(film_scope(7), "aaaa", PickState::Checking);
+        assert_eq!(
+            st.try_pick_requests().await.unwrap(),
+            vec![checking.clone()]
+        );
+        let written = serde_json::to_string(&checking).unwrap();
+        assert!(!written.contains("over_the_cap"), "{written}");
+    }
+
+    /// Rule 20 of the releases design: a pick is over once its slot is given another release, by
+    /// whichever write, though the picked release stays in the library. The mark does not come back
+    /// when the slot does. A mark a build with a limit made for a pick above it ends the same way.
+    #[tokio::test]
+    async fn a_mark_ends_when_its_slot_is_given_another_release() {
+        let slot = || movie_slot(7);
+        let to = |from: &str, hash: &str, unless: Option<&str>| SlotMove {
+            slot: movie_slot(7),
+            expected: serving(from),
+            new: serving(hash),
+            unless: unless.map(str::to_string),
+        };
+        for (write, older) in (0..4).flat_map(|write| [(write, false), (write, true)]) {
+            let st = Store::in_memory();
+            seed_forget_fixture(&st, "pick", &[("m|7", "pick")]).await;
+            seed_forget_fixture(&st, "found", &[]).await;
+            if older {
+                st.put_raw_row("slot_picks", "m|7", older_mark("pick").as_bytes());
+            } else {
+                st.put_slot_picks(vec![(slot(), mark("PICK"))])
+                    .await
+                    .unwrap();
+            }
+            let live = async || !st.try_live_slot_picks().await.unwrap().is_empty();
+            assert!(live().await, "write {write}");
+            match write {
+                0 => st.put_selection(slot(), serving("found")).await.unwrap(),
+                1 => assert!(st
+                    .repoint_selection_if(slot(), serving("pick"), serving("found"))
+                    .await
+                    .unwrap()),
+                2 => assert!(st
+                    .put_selection_unless_picked(slot(), serving("found"), Some("pick".into()))
+                    .await
+                    .unwrap()),
+                _ => assert!(st
+                    .repoint_selections_unless_picked(vec![to("pick", "found", Some("pick"))])
+                    .await
+                    .unwrap()),
+            }
+            let case = format!("write {write}, older {older}");
+            assert!(stored_marks(&st).await.is_empty(), "{case}");
+            if write % 2 == 0 {
+                st.forget_torrent("found".into()).await.unwrap();
+            } else {
+                st.mark_removed_and_forget("found".into(), 5).await.unwrap();
+            }
+            assert!(st
+                .create_selection_if_absent(slot(), serving("pick"))
+                .await
+                .unwrap());
+            assert!(!live().await, "{case}: the slot comes back without it");
+        }
+    }
+
+    /// Rule 20: a slot that goes with the release it names takes whatever mark it has with it.
+    #[tokio::test]
+    async fn a_mark_goes_with_the_slot_of_another_release() {
+        for older in [older_mark("pick"), older_mark("found")] {
+            let st = Store::in_memory();
+            seed_forget_fixture(&st, "pick", &[]).await;
+            seed_forget_fixture(&st, "found", &[("m|8", "found")]).await;
+            st.put_raw_row("slot_picks", "m|8", older.as_bytes());
+            st.forget_torrent("found".into()).await.unwrap();
+            assert!(stored_marks(&st).await.is_empty(), "{older}");
+        }
+    }
+
     /// Decision 2: every write that puts another hash in a slot, or removes the slot, drops the
     /// slot's mark in the same transaction, so a pick ends when it is replaced or its copy goes
     /// and cannot come back with the hash (rule 20). A write of the mark's own hash keeps it, and
@@ -18153,8 +18658,7 @@ mod tests {
     }
 
     /// Rule 20: forgetting a release ends every pick of it, so a mark whose slot names another
-    /// release, written by a swap that never repointed the slot, cannot come alive when the
-    /// release reaches that slot again some other way.
+    /// release cannot come alive when the release reaches that slot again some other way.
     #[tokio::test]
     async fn forgetting_a_release_drops_every_mark_that_names_it() {
         for removed in [false, true] {
@@ -18219,6 +18723,7 @@ mod tests {
     // ── what each file holds, and the files an admin keeps ───────────────────
 
     use crate::languages::fixtures::mkv;
+    use crate::points::{Codec, Picture};
 
     /// A decision of "Alex" to keep a file of `bytes`.
     fn keep(bytes: u64) -> Keep {
@@ -18261,25 +18766,39 @@ mod tests {
         // A path may hold the character that ends the hash in the key.
         let path = "Show|2/E01 | Pilot.mkv";
         let tracks = mkv(&["rus", "eng*"], &["eng"]);
-        st.put_reading("AAAA".into(), path.into(), 100, tracks.clone(), 5)
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            width: 3840,
+            height: 1600,
+        };
+        let probed = Probed {
+            tracks: tracks.clone(),
+            video,
+        };
+        st.put_reading("AAAA".into(), path.into(), 100, probed, 5)
             .await
             .unwrap();
-        st.put_reading("aaaa".into(), "E02.mkv".into(), 7, vec![], 6)
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 7, Probed::default(), 6)
             .await
             .unwrap();
-        let reading = |at, bytes, tracks| Reading {
+        let reading = |at, bytes, tracks, video| Reading {
             at,
             bytes,
             tracks,
             searched_at: None,
+            video: Some(video),
         };
         assert_eq!(
             st.all_readings().await,
             HashMap::from([(
                 "aaaa".to_string(),
                 HashMap::from([
-                    (path.to_string(), reading(5, 100, tracks)),
-                    ("E02.mkv".to_string(), reading(6, 7, vec![])),
+                    (path.to_string(), reading(5, 100, tracks, video)),
+                    (
+                        "E02.mkv".to_string(),
+                        reading(6, 7, vec![], Video::default()),
+                    ),
                 ])
             )])
         );
@@ -18290,7 +18809,7 @@ mod tests {
     #[tokio::test]
     async fn a_reading_that_does_not_decode_is_no_reading_and_is_written_over() {
         let st = Store::in_memory();
-        st.put_reading("aaaa".into(), "E01.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaa".into(), "E01.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
@@ -18305,7 +18824,7 @@ mod tests {
             .unwrap();
         assert_eq!(paths(&st.all_readings().await["aaaa"]), ["E01.mkv"]);
 
-        st.put_reading("aaaa".into(), "E02.mkv".into(), 2, vec![], 7)
+        st.put_reading("aaaa".into(), "E02.mkv".into(), 2, Probed::default(), 7)
             .await
             .unwrap();
         assert_eq!(
@@ -18324,11 +18843,12 @@ mod tests {
     #[tokio::test]
     async fn the_languages_of_one_release_are_read_alone() {
         let st = Store::in_memory();
-        st.put_reading("AAAA".into(), "E01.mkv".into(), 1, mkv(&["eng"], &[]), 5)
+        let read = mkv(&["eng"], &[]).into();
+        st.put_reading("AAAA".into(), "E01.mkv".into(), 1, read, 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "aaaa|E02.mkv", b"not a reading");
-        st.put_reading("aaaab".into(), "E03.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaab".into(), "E03.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.put_raw_row("file_languages", "bbbb|E04.mkv", b"not a reading");
@@ -18365,6 +18885,33 @@ mod tests {
         }
     }
 
+    /// A search reads the readings of the releases it found alone: the same as they are in the
+    /// whole table, with nothing for a release that has none.
+    #[tokio::test]
+    async fn the_readings_of_the_releases_a_search_found_are_read_alone() {
+        let st = Store::in_memory();
+        for (hash, path) in [("aaaa", "E01.mkv"), ("aaaab", "E02.mkv"), ("cccc", "F.mkv")] {
+            st.put_reading(hash.into(), path.into(), 1, Probed::default(), 5)
+                .await
+                .unwrap();
+        }
+        st.put_raw_row("file_languages", "aaaa|E03.mkv", b"not a reading");
+        let all = st.try_all_readings().await.unwrap();
+        let of =
+            |hashes: &[&str]| st.try_readings_of(hashes.iter().map(|h| h.to_string()).collect());
+
+        let found = of(&["aaaa", "cccc", "none"]).await.unwrap();
+        assert_eq!(found.len(), 2);
+        for hash in ["aaaa", "cccc"] {
+            assert_eq!(found[hash], all[hash], "{hash}");
+        }
+        assert_eq!(found["aaaa"]["E03.mkv"], None);
+        assert!(of(&[]).await.unwrap().is_empty());
+
+        st.make_json_table_unreadable("file_languages");
+        assert!(of(&["aaaa"]).await.is_err());
+    }
+
     #[tokio::test]
     async fn reading_a_file_again_keeps_when_it_was_searched_for() {
         let st = Store::in_memory();
@@ -18374,14 +18921,15 @@ mod tests {
             .unwrap();
         assert!(st.all_readings().await.is_empty());
 
-        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         st.note_searched("AAAA".into(), "Film.mkv".into(), 6)
             .await
             .unwrap();
         let tracks = mkv(&["rus"], &[]);
-        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, tracks.clone(), 7)
+        let read = tracks.clone().into();
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 1, read, 7)
             .await
             .unwrap();
         assert_eq!(
@@ -18391,8 +18939,113 @@ mod tests {
                 bytes: 1,
                 tracks,
                 searched_at: Some(6),
+                video: Some(Video::default()),
             }
         );
+    }
+
+    /// Rule 16 of the points design: a reading of the build before this one lacks the video and is
+    /// read as it was, not as a row that does not decode.
+    #[tokio::test]
+    async fn a_reading_written_before_the_picture_decodes() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let rows = &st.try_all_readings().await.unwrap()["aaaa"];
+        assert_eq!(rows["Film.mkv"], Some(reading_from_before()));
+    }
+
+    /// The reading [`put_reading_from_before`] stores.
+    fn reading_from_before() -> Reading {
+        Reading {
+            at: 5,
+            bytes: 9,
+            tracks: mkv(&["rus"], &[]),
+            searched_at: Some(6),
+            video: None,
+        }
+    }
+
+    /// Store what the build before the picture was read wrote for the file `Film.mkv` of `aaaa`.
+    fn put_reading_from_before(st: &Store) {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus","assumed":false}],"searched_at":6}"#;
+        st.put_raw_row("file_languages", "aaaa|Film.mkv", row.as_bytes());
+    }
+
+    /// The read for the picture adds the video. The file's languages have been known since the read
+    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound.
+    #[tokio::test]
+    async fn a_second_reading_keeps_when_it_was_searched_for() {
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            width: 3840,
+            height: 2160,
+        };
+        let read = |tracks| Probed { tracks, video };
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(same), 50)
+            .await
+            .unwrap();
+        let with_its_video = Reading {
+            video: Some(video),
+            ..reading_from_before()
+        };
+        assert_eq!(
+            st.all_readings().await["aaaa"]["Film.mkv"],
+            with_its_video.clone()
+        );
+
+        // A later read of a file that has its video is a new one.
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(same), 60)
+            .await
+            .unwrap();
+        let again = Reading {
+            at: 60,
+            ..with_its_video.clone()
+        };
+        assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], again);
+
+        // So is one that finds other tracks.
+        put_reading_from_before(&st);
+        let other = mkv(&["eng"], &[]);
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read(other.clone()), 70)
+            .await
+            .unwrap();
+        let changed = Reading {
+            at: 70,
+            tracks: other,
+            ..with_its_video
+        };
+        assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], changed);
+    }
+
+    /// A file whose languages were read before keeps them when the read for its picture finds
+    /// nothing to parse. One with no reading is stored with no tracks.
+    #[tokio::test]
+    async fn an_unparsed_file_keeps_the_languages_it_had() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        for path in ["Film.mkv", "Other.mkv"] {
+            st.put_unparsed_reading("AAAA".into(), path.into(), 9, 50)
+                .await
+                .unwrap();
+        }
+        let readings = &st.all_readings().await["aaaa"];
+        let known = Reading {
+            video: Some(Video::default()),
+            ..reading_from_before()
+        };
+        assert_eq!(readings["Film.mkv"], known);
+        let unknown = Reading {
+            at: 50,
+            tracks: vec![],
+            searched_at: None,
+            ..known
+        };
+        assert_eq!(readings["Other.mkv"], unknown);
     }
 
     /// A row that does not decode is read as `None` (ruling AG of the unread-files plan: it holds
@@ -18461,7 +19114,8 @@ mod tests {
     async fn a_move_renames_readings_and_kept_files_by_name_and_size() {
         let st = Store::in_memory();
         for (path, bytes) in [("Show/E01.mkv", 100), ("Show/E02.mkv", 200)] {
-            st.put_reading("aaaa".into(), path.into(), bytes, mkv(&["rus"], &[]), bytes)
+            let read = mkv(&["rus"], &[]).into();
+            st.put_reading("aaaa".into(), path.into(), bytes, read, bytes)
                 .await
                 .unwrap();
             st.keep_files("aaaa".into(), vec![(path.into(), keep(bytes))])
@@ -18471,7 +19125,8 @@ mod tests {
         st.note_searched("aaaa".into(), "Show/E01.mkv".into(), 6)
             .await
             .unwrap();
-        st.put_reading("bbbb".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+        let read = Probed::default();
+        st.put_reading("bbbb".into(), "Show/E01.mkv".into(), 100, read, 1)
             .await
             .unwrap();
         st.put_raw_row("kept_files", "aaaa|Show/E03.mkv", b"not a decision");
@@ -18579,7 +19234,7 @@ mod tests {
         for (case, before, listed, after) in cases {
             let st = Store::in_memory();
             for &(path, bytes, at) in before {
-                st.put_reading("aaaa".into(), path.into(), bytes, vec![], at)
+                st.put_reading("aaaa".into(), path.into(), bytes, Probed::default(), at)
                     .await
                     .unwrap();
                 let kept = Keep { at, ..keep(bytes) };
@@ -18622,7 +19277,8 @@ mod tests {
         let listed = listed_as(&[("Show.S01/E01.mkv", 100)]);
         let with_rows = |st: Store, reading: bool, kept: bool| async move {
             if reading {
-                st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+                let read = Probed::default();
+                st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, read, 1)
                     .await
                     .unwrap();
             }
@@ -18671,7 +19327,8 @@ mod tests {
     #[tokio::test]
     async fn a_renaming_that_fails_leaves_both_tables_as_they_were() {
         let (st, switch) = fail_writes::fail_after_arm_store();
-        st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, vec![], 1)
+        let read = Probed::default();
+        st.put_reading("aaaa".into(), "Show/E01.mkv".into(), 100, read, 1)
             .await
             .unwrap();
         st.keep_files("aaaa".into(), vec![("Show/E01.mkv".into(), keep(100))])
@@ -18882,22 +19539,33 @@ mod tests {
             .put_selection_unless_picked(movie_slot(7), serving("other"), None)
             .await
             .unwrap());
+        let to = |film, from, to, unless: Option<&str>| SlotMove {
+            slot: movie_slot(film),
+            expected: serving(from),
+            new: serving(to),
+            unless: unless.map(str::to_string),
+        };
         assert!(!st
-            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("other"), None)
+            .repoint_selections_unless_picked(vec![to(7, "pick", "other", None)])
             .await
             .unwrap());
+        // One of several that may not be written leaves all of them.
+        st.put_selection(movie_slot(8), serving("pick"))
+            .await
+            .unwrap();
+        let both = vec![to(8, "pick", "other", None), to(7, "pick", "other", None)];
+        assert!(!st.repoint_selections_unless_picked(both).await.unwrap());
+        for film in [7, 8] {
+            let entry = st.get_selection(movie_slot(film)).await;
+            assert_eq!(entry, Some(serving("pick")), "{film}");
+        }
         assert_eq!(stored_marks(&st).await.len(), 1, "the pick holds");
         assert!(st
             .put_selection_unless_picked(movie_slot(7), serving("pick"), None)
             .await
             .unwrap());
         assert!(st
-            .repoint_selection_unless_picked(
-                movie_slot(7),
-                serving("pick"),
-                serving("other"),
-                Some("PICK".into())
-            )
+            .repoint_selections_unless_picked(vec![to(7, "pick", "other", Some("PICK"))])
             .await
             .unwrap());
         assert!(
@@ -18906,7 +19574,7 @@ mod tests {
         );
         // A slot with no live mark takes the write; the compare-and-set still holds.
         assert!(!st
-            .repoint_selection_unless_picked(movie_slot(7), serving("pick"), serving("third"), None)
+            .repoint_selections_unless_picked(vec![to(7, "pick", "third", None)])
             .await
             .unwrap());
         assert!(st
@@ -19569,7 +20237,7 @@ mod account_move_tests {
         let store = Store::in_memory();
         library(&store).await;
         store
-            .put_reading("aaaa".into(), "Film.mkv".into(), 1, vec![], 5)
+            .put_reading("aaaa".into(), "Film.mkv".into(), 1, Probed::default(), 5)
             .await
             .unwrap();
         let kept = Keep {
@@ -19616,7 +20284,119 @@ mod account_move_tests {
         assert!(store.numberings().of(71446).is_some());
     }
 
-    /// Decision 1: the move keeps the turned-away releases, the pick requests and the marks. A
+    fn entry(hash: &str) -> SelectionEntry {
+        SelectionEntry {
+            hash: hash.into(),
+            file_path: "f.mkv".into(),
+        }
+    }
+
+    /// The slots with a stored mark, in order.
+    async fn marked(store: &Store) -> Vec<String> {
+        let mut slots: Vec<String> = store.stored_slot_picks().await.into_keys().collect();
+        slots.sort();
+        slots
+    }
+
+    /// A move that waits for `hashes`.
+    fn waiting_for(hashes: &[&str]) -> MoveState {
+        let item = |hash: &&str| MoveItem {
+            hash: hash.to_string(),
+            ..MoveItem::default()
+        };
+        MoveState {
+            waiting: hashes.iter().map(item).collect(),
+            ..MoveState::default()
+        }
+    }
+
+    /// Begin a move that waits for `hashes`.
+    async fn moves(store: &Store, hashes: &[&str]) {
+        store
+            .begin_account_move(waiting_for(hashes), &new_account())
+            .await
+            .unwrap();
+    }
+
+    /// Rulings 153 and 159 of the points plan: the mark of a release that has not arrived in the
+    /// new account yet is kept through a second move that goes on waiting for it. It goes when that
+    /// move does not.
+    #[tokio::test]
+    async fn a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for() {
+        let store = Store::in_memory();
+        library(&store).await;
+        store
+            .put_selection(movie_slot(2), entry("bbbb"))
+            .await
+            .unwrap();
+        let mark = crate::selection::fixtures::mark("bbbb");
+        store
+            .put_slot_picks(vec![(movie_slot(2), mark)])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            moves(&store, &["aaaa", "BBBB"]).await;
+            assert_eq!(marked(&store).await, [movie_slot(2)]);
+            assert!(store.try_live_slot_picks().await.unwrap().is_empty());
+        }
+        moves(&store, &["aaaa"]).await;
+        assert!(marked(&store).await.is_empty());
+    }
+
+    /// Ruling 159: while a move waits for a picked release, its mark stays through an add that is
+    /// taken back and through a second move, and is live once the release has the slot. When
+    /// another copy of the film reaches the new account first and takes the slot, the pick is over
+    /// (rule 20 of the releases design).
+    #[tokio::test]
+    async fn a_mark_waits_for_its_release_until_another_copy_takes_the_slot() {
+        for another_first in [false, true] {
+            let store = Store::in_memory();
+            library(&store).await;
+            let slot = movie_slot(2);
+            store
+                .put_selection(slot.clone(), entry("bbbb"))
+                .await
+                .unwrap();
+            // As the build of commit a9f0de3 marked a pick above the highest resolution it had.
+            let mark = crate::selection::fixtures::mark("bbbb");
+            let older = crate::picking::fixtures::above_the_limit(&mark);
+            store.put_raw_row("slot_picks", &slot, &older);
+            moves(&store, &["bbbb"]).await;
+            if another_first {
+                store.put_owned("first".into(), film(2)).await.unwrap();
+                let taken = store.create_selection_if_absent(slot.clone(), entry("first"));
+                assert!(taken.await.unwrap());
+                assert!(marked(&store).await.is_empty(), "another copy has the slot");
+                continue;
+            }
+            let kept = [slot.clone()];
+            // Its add was recorded and taken back, as when its record could not stand.
+            let pending = TitleCopy {
+                status: OwnedStatus::Pending,
+                ..film(2)
+            };
+            store.put_owned("bbbb".into(), pending).await.unwrap();
+            store
+                .mark_removed_and_forget("bbbb".into(), 7)
+                .await
+                .unwrap();
+            assert_eq!(marked(&store).await, kept, "taken back");
+            moves(&store, &["bbbb"]).await;
+            assert_eq!(marked(&store).await, kept, "a second move");
+            store.put_owned("bbbb".into(), film(2)).await.unwrap();
+            store
+                .put_selection(slot.clone(), entry("bbbb"))
+                .await
+                .unwrap();
+            let live = store.try_live_slot_picks().await.unwrap();
+            assert!(live.contains_key(&slot));
+            // Once it has arrived it is forgotten with its picks, though the move has not noted it.
+            store.forget_torrent("bbbb".into()).await.unwrap();
+            assert!(marked(&store).await.is_empty());
+        }
+    }
+
+    /// Decision 1: the move keeps the turned-away releases, the pick requests and the live marks. A
     /// mark is not live while the move has emptied its slot, and is again once the slot names its
     /// release in the new account.
     #[tokio::test]
@@ -19646,7 +20426,6 @@ mod account_move_tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         store.put_pick_request(request.clone()).await.unwrap();
         let mark = SlotPick {
@@ -19654,8 +20433,12 @@ mod account_move_tests {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
-            over_the_cap: false,
         };
+        let picked = SelectionEntry {
+            hash: "bbbb".into(),
+            file_path: "Film.mkv".into(),
+        };
+        store.put_selection(movie_slot(1), picked).await.unwrap();
         store
             .put_slot_picks(vec![(movie_slot(1), mark.clone())])
             .await

@@ -81,7 +81,16 @@ DMM chose those releases by its score, and nothing on a page shows what else the
 17. The upgrade engine still upgrades a pick, judged against the pick's own score, but never to a release that was passed over for that slot. A release that is new, or that was ranked below the pick and is better now, can replace it.
 18. Dedup and the selection repoint never move a slot away from a picked release while it holds the slot.
 19. A pick above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, and takes part in upgrades again when the limit is raised to cover it or downgrades are allowed (watchlists design, "Stages").
+    Superseded on 23 December 2026 by rules 12 and 26 of the points design (`2026-12-21-points-design.md`).
 20. A pick ends when it is replaced, by an upgrade or another pick, or when its copy is removed. A pick does not put the title on a list and does not keep it.
+    Changed on 23 December 2026 for a pick made above the resolution limit: when DMM gives the slot to another release and the picked copy stays in the account, the pick only sleeps, and it holds the slot again once DMM gives the slot back.
+    Until then its mark holds nothing.
+    A mark used to be removed for good at that moment, and such a copy then played on as an ordinary one that rule 12 of the points design no longer replaced.
+    A pick within the limit still ends when another release takes its slot, since rule 12 asks nothing more of it, and one that came back would cost better copies their place.
+    A sleeping pick ends with its release, with another pick for the slot, or with a correction that takes the release's own file off the film or episode.
+    After "Stop keeping it" or "Allow again" a release picked above the limit can be a pick again.
+    Withdrawn on 24 December 2026: no pick sleeps. The resolution limit is gone (rule 26 of the points design), and a copy of a resolution on "Never" ranks last once its pick has ended, so it does not come back by its points.
+    A move to another debrid account keeps a pick for as long as it waits for its release.
 21. The title's page shows a pick on a line of "What the library holds", in the words a fetch already uses (the owner agreed on 15 December 2026): "Picked: waiting to be fetched" until the job adds the release, then "Picked: being fetched (42%)", with the percentage the debrid service gives at each scan and the title's card ribboned "Fetching" as for any fetch, then "Picked: being checked" while the title check and the probe run. Once it passes, the line is the copy's own, marked "Picked"; when it fails, the line says that the pick failed and why.
 
 ### Marking a copy bad, and turning a release away
