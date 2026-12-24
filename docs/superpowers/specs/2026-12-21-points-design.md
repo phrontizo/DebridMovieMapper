@@ -28,7 +28,7 @@ Episode files carry a name DMM gives them, so theirs cannot be counted this way.
 ## Non-goals
 
 - Points per user, per title or per show.
-- Points for sound formats, file size, seeders or release groups.
+- Points for file size, seeders or release groups.
 - Converting a picture. DMM serves the file as it is.
 - Finding out what a player or a television supports.
 - Points in the environment. `PREFER_HEVC` and `PREFER_HDR` go on seeding a new database, and no variable is added.
