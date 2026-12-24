@@ -126,6 +126,8 @@ For the pick above the cap the owner chose between keeping the copy until an adm
 
 ### Picking above the cap
 
+Superseded on 24 December 2026 by rules 26 and 32 of the points design (`2026-12-21-points-design.md`): there is no cap, and a release of a resolution on "Never" is picked as one of any other ruled-out kind.
+
 17. A release the hard filters drop only for being above the resolution cap gets "Pick anyway" in the release list, for admins.
     A camera recording, a release with no seeders and a release holding several seasons stay unpickable.
 18. The dropped line names both resolutions: "2160p, above the 1080p limit set in Settings", replacing "Above the highest resolution (2160p)", which named the release's resolution as if it were the limit.

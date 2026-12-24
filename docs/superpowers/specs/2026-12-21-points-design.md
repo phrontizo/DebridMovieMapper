@@ -65,6 +65,8 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
    | Codec | HEVC 15; AV1 0; H.264 0; another 0 |
    | Picture | SDR 0; HDR10 0; HDR10+ 0; HLG 0; Dolby Vision with an HDR10 picture 0; Dolby Vision only 0 |
 
+   2160p and 1440p start on "Never" (rule 26).
+
 2. The group also holds "Replace a copy when another scores at least this much more", a whole number from 1 to 10,000 that starts at 20.
    The rules below call it the step.
 3. The points of a release or a copy are the sum of its four kinds.
@@ -77,6 +79,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
    An admin who wants HEVC first gives it 35, and DMM then also replaces H.264 copies with HEVC ones of the same source.
 5. The switches "HEVC" and "HDR" leave the page.
    A database where HEVC was off starts with 0 for it, and one where HDR was on starts with 4 for each HDR and Dolby Vision kind, so that HEVC and HDR together still stay under the step.
+   The setting for the highest resolution leaves the page as well (rule 26).
 
 ### Kinds that are not known
 
@@ -89,16 +92,15 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 
 ### What comes before the points
 
-9. These stay as they are and are asked first: the highest resolution, for a release, camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
+9. These stay as they are and are asked first: camera recordings, releases an admin turned away, the language checks of part 4, files an admin keeps, and whether a release is ready at the debrid service.
    A ready release is still taken before one that is not, whatever their points.
 10. Among releases that are equally ready, one whose name gives only other languages comes after every one that does not, where today it loses 50,000 points (my call).
     So does a release whose file is under 50 MB, which also never replaces a copy; it is not dropped, since a short film can be that small (ruling 33).
 11. Between releases of equal points, a known source comes first, and then today's sum decides: 2,000 for a file DMM can check, up to 3,000 for size and up to 2,000 for seeders.
     That sum never decides a replacement.
 12. A pick is replaced as today: only by a release that was not passed over when it was picked, and then under rule 18.
-    A pick above the highest resolution, or of a kind ruled out, is replaced by any such release that is within the limit and not ruled out, whatever the points.
-    A release whose resolution is not known does not replace a pick above the highest resolution, since nothing says that it is within the limit (ruling 102).
-    The owner chose that for picks above the highest resolution, and I have applied it to ruled-out kinds (my call).
+    A pick of a kind ruled out is replaced by any such release that is not ruled out, whatever the points.
+    The owner chose that for picks above the highest resolution, and I have applied it to every ruled-out kind (my call).
 
 ### Finding out the kind
 
@@ -151,7 +153,6 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 22. A copy of a ruled-out kind serves only when no other copy can, except one with the wrong sound or one an admin turned away, which rank below it.
     It sets no bar for the release that replaces it: any checked release that is not ruled out will do, and the copy stays until there is one.
     It still counts as owned, so its title is not fetched as missing.
-    That holds above the highest resolution too (rule 26, which ends ruling 47).
 23. Single episodes are gathered into a pack when no episode loses as much as the step, episodes of a ruled-out kind left aside.
     Splitting an episode off again needs the whole step, so a pack is not gathered and split in turn.
     An episode whose other copy ranks above the pack keeps its slot (ruling 38), and no episode goes to a worse source (ruling 41).
@@ -164,15 +165,16 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 25. In a pack that was added by hand and whose episodes have no slot, only episodes of a ruled-out kind are replaced, as part 4 does for the wrong sound.
     More points alone do not open such a pack, as today (my call).
     In a pack DMM fetched, an episode with no slot and no other copy counts as served by the pack, and is upgraded like the others (ruling 77).
-26. A copy above the highest resolution is compared by its points, like any other copy (the owner, 23 December 2026).
-    The switch "Replace copies above the highest resolution" goes, with `ALLOW_RESOLUTION_DOWNGRADE`; a value still set or stored is ignored.
-    The highest resolution limits only what DMM fetches: no release above it is taken, except by a pick.
-    So such a copy is replaced by a release within the limit that scores the step more, or by any allowed one when "Never" rules the copy out.
-    Which copy plays and which one goes as a duplicate follow rule 20 whatever the limit is.
-    With the points DMM starts with, a 2160p copy therefore stays beside a limit of 1080p, and a 1080p copy of the same film can go as its duplicate.
-    An admin who wants the 1080p one sets 2160p to "Never", or gives it fewer points than 1080p.
-    A pick above the limit is still replaced as rule 12 says (the owner confirmed it the same day).
-    This ends the fault of rulings 89 and 96, where the switch made the slot, the upgrade engine and dedup rank such a copy in different ways.
+26. There is no highest resolution any more: a resolution DMM should not fetch is on "Never" (the owner, 24 December 2026).
+    The day before, the owner ended the switch "Replace copies above the highest resolution" (`ALLOW_RESOLUTION_DOWNGRADE`), so that such copies count by their points; a value still set or stored is ignored.
+    The first start of this build sets every resolution above the stored limit to "Never", so DMM fetches what it fetched before.
+    A new database takes the limit from `MAX_RESOLUTION`, which is read for nothing else, and without it starts with 2160p and 1440p on "Never".
+    A copy of such a resolution is of a ruled-out kind, so rule 22 holds for it: any checked release that is allowed replaces it, a lower resolution too, and beside an allowed copy it goes as the duplicate.
+    DMM can no longer keep the 2160p copies it has and fetch no new ones; the owner was told so and agreed.
+    An admin who takes 2160p off "Never" and gives it fewer points than 1080p gets 1080p where it is ready, and 2160p where nothing else is.
+    A resolution is ruled out by its kind, so a release named 1200p counts as 1080p, and one named 4320p as 2160p (my call).
+    The record goes on holding a highest resolution for a build that goes back: the greatest of 720p, 1080p and 2160p that is not above the highest resolution without "Never", or 720p where there is none.
+    A limit that differs from it when this build starts was set in the build before, and the resolutions between the two follow it: "Never" above the new limit, and none up to it.
 
 ### Changing the points
 
@@ -206,7 +208,7 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 31. "How it scored" on a title's releases lists the four kinds with their points and the total, and says which kind rules a release out.
     A release with a stored reading says that its kinds come from the file.
     A ruled-out release keeps its points, with "(never)" at the kind (ruling 74), and its line of facts names the same kinds as the points (rulings 75 and 86).
-32. A release of a ruled-out kind can still be picked, with "Pick anyway" and the sentence that DMM replaces it later, as one above the highest resolution.
+32. A release of a ruled-out kind can still be picked, with "Pick anyway" and the sentence that DMM replaces it later.
     While the upgrade engine is off, the page says that DMM does not replace it (ruling 79).
 33. A copy's page shows each file's kinds and points, and says when a kind came from the name only.
     Where the file gave only one of the codec and the picture, the page says which of the two came from the name (ruling 79).
