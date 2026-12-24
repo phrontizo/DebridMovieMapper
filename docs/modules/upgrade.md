@@ -325,6 +325,7 @@ A file of a pack added by hand whose episode has no slot counts as served by the
 In a pack DMM fetched, every file whose episode has no slot and no other copy counts as served (ruling 77 of the points plan).
 The slot can have named a single that dedup deleted because the pack's file was better, and the slot went with it (`an_episode_of_a_fetched_pack_whose_slot_went_with_a_single_is_upgraded`).
 At its end a pass says once how many ruled-out copies it found nothing for, among the titles it visited (`log_never`, `a_pass_says_how_many_ruled_out_copies_have_nothing_to_replace_them`).
+A copy is not counted while a release its search found could not be judged, or a release or pack that may replace it waits for its turn (`a_copy_whose_release_waits_for_its_turn_is_not_one_with_nothing_to_replace_it`; the turns are described below).
 
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
 A check that gives no answer ends a film's visit, and an episode's search, so the releases below it would never be tried and the release would be added and deleted on every pass.
@@ -447,6 +448,8 @@ A release that is tried leaves the queue, and if it fails again it joins at the 
 One that had a place and did not ask for it leaves the queue too, provided the pass visited its title to the end.
 If the pass ended before that title or put it off, the release keeps its turn (`one_whose_title_was_not_looked_at_keeps_its_place`).
 A show is not visited to the end when one of its searches failed, or when an episode was given up with releases left to try, as after a check that gave no answer (`UpgradePass::cut_short`, ruling 146 of the points plan, `an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one`, `a_show_whose_search_fails_keeps_the_turns_of_its_releases`).
+A place that was not asked for is kept once for such a visit, and given up at the second (`Turns::were_cut_short`).
+Its release may no longer be offered, and the show would be searched whole on every pass until the entry lapsed (`a_show_whose_search_always_fails_is_searched_whole_on_two_passes_only`).
 Its cursor is stamped all the same.
 In a pack, the sample does not stand for the other files while a release of the show has a place it was not asked for yet: each of them is searched for, as if the sample had found something (ruling 150 of the points plan, `a_pack_is_searched_past_its_sample_only_when_its_show_has_a_place`).
 Otherwise the good release of a later episode would lose its turn each time the sample's own release was out for the week, and wait for its 30 days to end (`a_good_release_for_a_late_episode_of_a_pack_gets_its_turn`).
@@ -481,6 +484,7 @@ When a table dedup judges by cannot be read, dedup deletes nothing, and any cand
 The question deletes nothing, so it takes no lock: the swap asks again under `AppState::redundant_removal`.
 A visit knows the languages of a release only once it is staged, so `apply_upgrade` asks again between the check and the swap, for a film, a single episode and a pack replaced whole, and consolidation asks the same once its pack is recorded (`judge_the_swap`, ruling V of the unread-files plan).
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
+A film's other videos are among them, beside the film, since dedup judges no torrent that lists a video its record does not know (`an_extra_beside_a_staged_film_does_not_hide_that_dedup_would_delete_it`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `a_release_dropped_before_its_swap_is_followed_by_the_next_in_the_same_pass`, `the_release_after_a_dropped_one_is_tried`).
 That happens when a better copy arrives in the account while the release is checked, or when the file read is worse than the release's name says and a copy that stays is better than it.
 The engine remembers the dropped release for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.

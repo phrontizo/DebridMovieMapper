@@ -144,6 +144,9 @@ struct UpgradePass<'a> {
     /// The files of a ruled-out kind, by lowercased hash and path, whose last search found nothing
     /// that could take their place, in this pass or, while they wait, before it ([`log_never`]).
     nothing_replaces: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// The torrents, by lowercased hash, that a pack may replace once it has its turn ([`Turns`]).
+    /// [`log_never`] leaves their files out.
+    waiting_for_a_pack: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The releases whose check gave no answer in this pass, as [`UNANSWERED`] counts them: once a
     /// pass ([`note_unanswered`]).
     unanswered: std::sync::Mutex<std::collections::HashSet<UnansweredKey>>,
@@ -192,6 +195,7 @@ impl<'a> UpgradePass<'a> {
             not_passed: std::sync::Mutex::new(std::collections::HashMap::new()),
             forbidden: std::sync::Mutex::new(std::collections::HashSet::new()),
             nothing_replaces: std::sync::Mutex::new(std::collections::HashSet::new()),
+            waiting_for_a_pack: std::sync::Mutex::new(std::collections::HashSet::new()),
             unanswered: std::sync::Mutex::new(std::collections::HashSet::new()),
             counts_unanswered: false,
             faulted: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -288,6 +292,19 @@ impl<'a> UpgradePass<'a> {
     /// `hash`, which is of a ruled-out kind ([`log_never`]).
     fn note_nothing_replaces(&self, hash: &str, path: &str) {
         lock(&self.nothing_replaces).insert((hash.to_ascii_lowercase(), path.to_string()));
+    }
+
+    /// Whether one of the releases `found` by a search could not be judged in the visit of this
+    /// title ([`UpgradePass::faulted`]), as one that waits for its turn. It may be the one that
+    /// would have done, so such a search does not show that nothing replaces the file.
+    fn left_unjudged(&self, found: &[release::RawCandidate]) -> bool {
+        found.iter().any(|cand| self.faulted_here(&cand.info_hash))
+    }
+
+    /// Note that a pack which may take the place of the torrents `hashes` waits for its turn.
+    fn waits_for_a_pack(&self, hashes: &[String]) {
+        let hashes = hashes.iter().map(|hash| hash.to_ascii_lowercase());
+        lock(&self.waiting_for_a_pack).extend(hashes);
     }
 
     /// The translations in force that the visit of the show `show` searches and reads by: read
@@ -872,6 +889,8 @@ where
     // The titles visited to the end: a release of one of them that has a place and was not asked
     // for gives it up.
     let mut looked_at = std::collections::HashSet::new();
+    // Those visited but for a search that failed or an episode given up.
+    let mut cut_short = std::collections::HashSet::new();
     info!(
         "upgrade: visiting {} of {} title(s); {} of the {} holding a copy with the wrong sound ({}), of a ruled-out kind ({}), or of unknown or unchecked quality, go first",
         visiting,
@@ -940,9 +959,13 @@ where
                 }
             },
         };
-        let to_the_end = !app.cut_short.load(relaxed);
-        if to_the_end && matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
-            looked_at.insert((media_type == MediaType::Movie, tmdb_id));
+        if matches!(outcome, Ok(()) | Err(UpgradeSkip::NoChange(_))) {
+            let visits = if app.cut_short.load(relaxed) {
+                &mut cut_short
+            } else {
+                &mut looked_at
+            };
+            visits.insert((media_type == MediaType::Movie, tmdb_id));
         }
         match outcome {
             // Evaluated to completion (success or a genuine no-upgrade): advance the cursor.
@@ -997,6 +1020,7 @@ where
         }
     }
     with_memo(&TURNS, app, |turns| {
+        turns.were_cut_short(|key| cut_short.contains(&(key.0, key.1)));
         turns.end(|key| looked_at.contains(&(key.0, key.1)));
     });
     note_what_failed(app);
@@ -1005,13 +1029,16 @@ where
 
 /// Say once a pass how many copies of a ruled-out kind have nothing to replace them, among the
 /// titles it visited: the last search for each found nothing that could take its place, and it stays
-/// until one does (rule 22 of the points design).
+/// until one does (rule 22 of the points design). A copy that a release may replace once it has its
+/// turn ([`Turns`]) is not among them.
 fn log_never(app: &UpgradePass<'_>) {
+    let waiting = lock(&app.waiting_for_a_pack);
     let nothing_replaces = lock(&app.nothing_replaces);
-    if !nothing_replaces.is_empty() {
+    let copies = nothing_replaces.iter();
+    let copies = copies.filter(|(hash, _)| !waiting.contains(hash)).count();
+    if copies > 0 {
         info!(
-            "upgrade: {} copies of a kind an admin ruled out have nothing to replace them; they stay until a release turns up",
-            nothing_replaces.len()
+            "upgrade: {copies} copies of a kind an admin ruled out have nothing to replace them; they stay until a release turns up"
         );
     }
 }
@@ -5119,7 +5146,9 @@ async fn try_upgrade_movie(
         for (hash, path) in &searched_for {
             note_searched(app, hash, path).await;
         }
-        nothing_replaces_them();
+        if !app.left_unjudged(&raws) {
+            nothing_replaces_them();
+        }
     };
     if ranked.is_empty() {
         found_nothing().await;
@@ -5381,19 +5410,29 @@ async fn stage_and_verify(
     .await
     .map_err(UpgradeSkip::Deferred)?;
     let bytes = fresh.files.iter().find(|f| f.path == selected_path);
-    let film = FileRecord {
-        path: selected_path.clone(),
-        bytes: bytes.map_or(0, |f| f.bytes),
-        placement: Placement::Film { tmdb_id },
-        quality: Some(quality),
+    let bytes = bytes.map_or(0, |f| f.bytes);
+    let kind = MediaKind::Movie;
+    let beside = Some(crate::torrents::TitleRef { kind, tmdb_id });
+    let file = |path: &str, bytes, placement, quality| FileRecord {
+        path: path.to_string(),
+        bytes,
+        placement,
+        quality,
         numbering: crate::numbering::FileNumbering::AsNamed,
     };
+    let film = Placement::Film { tmdb_id };
+    let mut files = vec![file(&selected_path, bytes, film, Some(quality))];
+    // Its other videos sit beside the film. Dedup judges no torrent that lists one its record does
+    // not know.
+    let others = crate::vfs::emittable_video_files(&fresh).into_iter();
+    let others = others.filter(|f| f.path != selected_path);
+    files.extend(others.map(|f| file(&f.path, f.bytes, Placement::Nothing { beside }, None)));
     Ok(StagedUpgrade {
         hash,
         torrent_id,
         slot_files: vec![(movie_slot(tmdb_id), selected_path)],
         info: fresh,
-        files: vec![film],
+        files,
     })
 }
 
@@ -6109,6 +6148,9 @@ struct Turns<K> {
     queue: std::collections::VecDeque<K>,
     /// Those of the queue that have a place in this pass and have not asked for it yet.
     reserved: std::collections::HashSet<K>,
+    /// Those of the queue whose place was kept once already though they did not ask for it, because
+    /// the visit of their title was cut short ([`Self::were_cut_short`]).
+    kept: std::collections::HashSet<K>,
     /// How many places of this pass are left for the others.
     free: usize,
 }
@@ -6118,6 +6160,7 @@ impl<K> Default for Turns<K> {
         Turns {
             queue: Default::default(),
             reserved: Default::default(),
+            kept: Default::default(),
             free: 0,
         }
     }
@@ -6128,6 +6171,7 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
     /// first of those whose title the pass `visits` have a place each, and the others wait where
     /// they are.
     fn start(&mut self, places: usize, counts: impl Fn(&K) -> bool, visits: impl Fn(&K) -> bool) {
+        self.kept.retain(&counts);
         self.queue.retain(counts);
         let visited = self.queue.iter().filter(|key| visits(key));
         self.reserved = visited.take(places).cloned().collect();
@@ -6152,10 +6196,28 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
         false
     }
 
+    /// Before the pass ends: `cut_short` says whose title was visited, but with a search that failed
+    /// or an episode given up. One of those that had a place and did not ask for it keeps it once,
+    /// and the second time it leaves the queue. Its release may no longer be offered at all, and a
+    /// show is searched whole while it has a place, so it would be so on every pass on which one of
+    /// its searches failed.
+    fn were_cut_short(&mut self, cut_short: impl Fn(&K) -> bool) {
+        let unasked: Vec<K> = (self.reserved.iter())
+            .filter(|key| cut_short(key))
+            .cloned()
+            .collect();
+        for key in unasked {
+            if !self.kept.insert(key.clone()) {
+                self.reserved.remove(&key);
+                self.leave(&key);
+            }
+        }
+    }
+
     /// End the pass. One that had a place and did not ask for it leaves the queue when the pass
     /// `looked_at` its title to the end, since no search offers it any more, or it is passed over
     /// for another reason. One whose title the pass did not get to, or not to the end of, keeps its
-    /// turn.
+    /// turn, unless [`Self::were_cut_short`] took it.
     fn end(&mut self, looked_at: impl Fn(&K) -> bool) {
         for key in std::mem::take(&mut self.reserved) {
             if looked_at(&key) {
@@ -6171,6 +6233,7 @@ impl<K: Clone + Eq + std::hash::Hash> Turns<K> {
 
     fn leave(&mut self, key: &K) {
         self.queue.retain(|waits| waits != key);
+        self.kept.remove(key);
     }
 }
 
@@ -8067,7 +8130,10 @@ async fn replace_pack(
         }
         match app.may_add(MediaKind::Series, tmdb_id, &cand.info_hash) {
             MayAdd::Yes => {}
-            MayAdd::NotThisOne => continue,
+            MayAdd::NotThisOne => {
+                app.waits_for_a_pack(&replaced);
+                continue;
+            }
             MayAdd::NoMore => {
                 debug!(
                     "upgrade: tmdb {tmdb_id} pack {}: {ENOUGH_REPLACED}",
@@ -8702,7 +8768,7 @@ async fn upgrade_show_episodes_and_packs(
                 }
                 if let Some((copy, path)) = &waits_for {
                     note_searched(app, copy, path).await;
-                    if ruled_out {
+                    if ruled_out && !app.left_unjudged(&raws) {
                         app.note_nothing_replaces(copy, path);
                     }
                 }
@@ -9091,7 +9157,8 @@ async fn upgrade_show_episodes_and_packs(
                     break;
                 }
                 if answered {
-                    searches.had(app, (season, episode), true).await;
+                    let nothing = !app.left_unjudged(&raws);
+                    searches.had(app, (season, episode), nothing).await;
                 }
                 // Nor does the sample stand for the rest while the show has a place it has not used:
                 // each time the sample's own release was out for the week, that of a later episode
@@ -9161,7 +9228,8 @@ async fn upgrade_show_episodes_and_packs(
                 upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await;
             let found_nothing = matches!(upgraded, EpisodeUpgrade::Unchanged);
             if found_nothing || matches!(upgraded, EpisodeUpgrade::Swapped) {
-                (searches.had(app, (season, episode), found_nothing)).await;
+                let nothing = found_nothing && !app.left_unjudged(&raws);
+                (searches.had(app, (season, episode), nothing)).await;
             }
             match upgraded {
                 EpisodeUpgrade::Deferred => {
@@ -9867,7 +9935,10 @@ async fn consolidate_show_seasons(
             may_stage(app).await?;
             match app.may_add(MediaKind::Series, tmdb_id, &r.info_hash) {
                 MayAdd::Yes => {}
-                MayAdd::NotThisOne => continue,
+                MayAdd::NotThisOne => {
+                    app.waits_for_a_pack(replaced);
+                    continue;
+                }
                 MayAdd::NoMore => {
                     debug!("consolidate: tmdb {tmdb_id} s{season}: {ENOUGH_REPLACED}");
                     return Err(UpgradeSkip::Deferred(ENOUGH_REPLACED.into()));
@@ -11895,7 +11966,11 @@ mod tests {
         };
         store.put_read("hold".into(), rec(3_000)).await.unwrap();
         if staged_owned {
-            store.put_read("hnew".into(), rec(8_000)).await.unwrap();
+            // Its files are unread until the scan places them, and its check has read them.
+            store.put_owned("hnew".into(), rec(8_000)).await.unwrap();
+            let read = english().tracks.into();
+            let read = store.put_reading("hnew".into(), "new.mkv".into(), 1, read, 1);
+            read.await.unwrap();
         }
         store
             .put_selection(
@@ -12682,6 +12757,70 @@ mod tests {
             let worse = release::parse(&web_1080_candidate());
             let lasts = foreseen.lasts(&worse, &["hold".to_string()]);
             assert_eq!(!lasts, holds, "{read:?}");
+        }
+    }
+
+    /// Ruling V for a staged film that lists an extra beside it. The library the swap is judged in
+    /// knows both files, so it still tells that dedup would delete the new copy for one that stays.
+    #[tokio::test]
+    async fn an_extra_beside_a_staged_film_does_not_hide_that_dedup_would_delete_it() {
+        use crate::torrents::fixtures::{added_directly, film, unplaced};
+        const EXTRA: &str = "Making.Of.mkv";
+        for with_an_extra in [false, true] {
+            let store = mem_store().await;
+            let title = in_english(film(27205, "Inception", "2010"));
+            // A file DMM could not place keeps the torrent whatever replaces its film.
+            let files = vec![film_file_at("old.mkv", 2160), unplaced("Other.mkv", 1)];
+            let hold = added_directly(vec![title], files);
+            store.put_torrent("hold".into(), hold).await.unwrap();
+            let listed = listed_files("told", "hold", &["old.mkv", "Other.mkv"]);
+            let infos = vec![("told".to_string(), listed)];
+            store.put_infos(infos).await.unwrap();
+            store
+                .put_reading(
+                    "hold".into(),
+                    "old.mkv".into(),
+                    1,
+                    english().tracks.into(),
+                    1,
+                )
+                .await
+                .unwrap();
+            let mut info = remux_info();
+            if with_an_extra {
+                info.links.push("https://cdn/extra".into());
+                info.files.push(TorrentFile {
+                    id: 1,
+                    path: EXTRA.into(),
+                    bytes: 300_000_000,
+                    selected: 1,
+                });
+            }
+            let provider = Arc::new(staging_mock(vec![hold_torrent()], info));
+            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+            let mut config = (*app.config.get()).clone();
+            let limit = crate::config::MaxResolution::P2160;
+            config.acquisition.prefs.points.turn_limit(limit);
+            app.config.set(config);
+            let cand = release::parse(&remux_candidate());
+            let pass = UpgradePass::new(&app);
+            let req = movie_req();
+            let staged = stage_and_verify(&pass, 27205, &req, &cand, &|_| true);
+            let staged = staged.await.unwrap();
+            let replaced = ["hold".to_string()];
+            let asked = Asked::AtTheSwap {
+                staged: "hnew",
+                adopted: &[],
+            };
+            let listing = listing_of(&["hold", "hnew"]);
+            let config = app.config.get();
+            let judged =
+                judge_the_swap(&app, &config, &FILM, &replaced, asked, &listing, &staged).await;
+            assert!(
+                matches!(judged, Ok(None)),
+                "with an extra: {with_an_extra}, {:?}",
+                judged.map(|pruned| pruned.map(|p| p.len()))
+            );
         }
     }
 
@@ -16266,12 +16405,13 @@ mod tests {
         format!("https://cdn/{hash}/{index}")
     }
 
-    /// A search that finds the offers of what it is asked for, unless it is down, and records what
-    /// it was asked.
+    /// A search that finds the offers of what it is asked for, unless it is down or fails for that,
+    /// and records what it was asked.
     struct Offers {
         found: Vec<(Wanted, RawCandidate)>,
         asked: std::sync::Mutex<Vec<Wanted>>,
         down: std::sync::atomic::AtomicBool,
+        fails_for: std::sync::Mutex<Option<Wanted>>,
     }
     #[async_trait]
     impl Scraper for Offers {
@@ -16285,7 +16425,8 @@ mod tests {
             let tmdb_id = imdb_id.trim_start_matches("tt").parse().unwrap();
             let wanted = (tmdb_id, season.zip(episode));
             self.asked.lock().unwrap().push(wanted);
-            if self.down.load(Ordering::SeqCst) {
+            let fails = *self.fails_for.lock().unwrap() == Some(wanted);
+            if fails || self.down.load(Ordering::SeqCst) {
                 return Err(crate::error::AppError::Config("the search is down".into()));
             }
             let found = self.found.iter().filter(|(w, _)| *w == wanted);
@@ -16439,7 +16580,9 @@ mod tests {
                         ),
                     ),
                 };
-                infos.insert(hash.clone(), listed(&hash, std::slice::from_ref(&file)));
+                // One the library holds is listed as its record has it.
+                (infos.entry(hash.clone()))
+                    .or_insert_with(|| listed(&hash, std::slice::from_ref(&file)));
                 let titles = vec![title];
                 let files = vec![file];
                 placed.insert(hash.clone(), crate::torrents::Placed { titles, files });
@@ -16519,6 +16662,7 @@ mod tests {
                 found,
                 asked: std::sync::Mutex::new(Vec::new()),
                 down: std::sync::atomic::AtomicBool::new(false),
+                fails_for: std::sync::Mutex::new(None),
             });
             let prober = Arc::new(SoundAt {
                 sounds,
@@ -20444,7 +20588,7 @@ mod tests {
             every_offer_failed_before(&shelf);
             let mut passes = 0;
             while shelf.serves(slot.clone()).await != hash {
-                assert!(passes < 8, "{films} films, {episodes} episodes");
+                assert!(passes < 2, "{films} films, {episodes} episodes");
                 let before = shelf.added().len();
                 shelf.pass().await;
                 passes += 1;
@@ -20547,6 +20691,78 @@ mod tests {
                 assert!(!shelf.asked().is_empty(), "{case}");
                 let waits = waiting_for_their_turn(&shelf);
                 assert_eq!(waits.len(), usize::from(down), "{case}, down: {down}");
+            }
+        }
+    }
+
+    /// A show keeps the place of a release that is no longer offered for one pass on which one of its
+    /// searches fails, and then gives it up. Until then its packs are searched whole, and afterwards
+    /// a pack costs one search, though the same search goes on failing.
+    #[tokio::test(start_paused = true)]
+    async fn a_show_whose_search_always_fails_is_searched_whole_on_two_passes_only() {
+        const PACKS: [&str; 3] = ["hold1", "hold2", "hold3"];
+        let packs = PACKS.iter().zip(1..).map(|(hash, season)| {
+            let held = [1, 2, 3, 4].map(|n| ((season, n), q720_web(), english()));
+            let (_, record, reads) = Shelf::episodes(&held);
+            (hash.to_string(), record, reads)
+        });
+        let packs: Vec<_> = packs.collect();
+        let shelf = Shelf::with_slots(by_name(&packs), vec![]).await;
+        *shelf.offers.fails_for.lock().unwrap() = Some(episode_wanted(E2));
+        wait_for_their_turn(&shelf, ["hgone".to_string()]);
+        let mut searches = Vec::new();
+        for _ in 1..=4 {
+            shelf.pass().await;
+            searches.push(shelf.asked().len());
+            days_pass_in_memory(&shelf.app, 1);
+        }
+        assert_eq!(searches, [12, 12, 3, 3]);
+        assert!(waiting_for_their_turn(&shelf).is_empty());
+    }
+
+    /// The log line about copies with nothing to replace them leaves out those a release may replace
+    /// once it has its turn: one for a film, for an episode held alone or in a pack, a pack in place
+    /// of a pack, and a pack a season is gathered into.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_whose_release_waits_for_its_turn_is_not_one_with_nothing_to_replace_it() {
+        let bluray = |episode| (episode, q1080_bluray(), english());
+        let film = |hash, id| film_copy_at(hash, id, q1080_bluray(), english());
+        let single = |hash, episode| single(hash, episode, q1080_bluray(), english());
+        let pack = || vec![Shelf::episodes(&[E1, E2].map(bluray))];
+        let singles = || vec![single("h1", E1), single("h2", E2)];
+        let for_the_first = || offer(episode_wanted(E1), "hnew", "720p.WEB-DL", english());
+        let a_pack = || pack_offer("hnew", "720p.WEB-DL", &in_english_pack(&[E1, E2]));
+        let films = [film("h1", 1), film("h2", 2)];
+        let for_a_film = offer((1, None), "hnew", "720p.WEB-DL", english());
+        for (case, copies, new, said) in [
+            ("a film", by_name(&films), for_a_film, Some("1 copies")),
+            ("singles", singles(), for_the_first(), Some("1 copies")),
+            ("in a pack", pack(), for_the_first(), Some("1 copies")),
+            ("a whole pack", pack(), a_pack(), None),
+            ("a season gathered", singles(), a_pack(), None),
+        ] {
+            let of_a_film = case == "a film";
+            let shelf = Shelf::with_slots(copies, vec![new]).await;
+            shelf.airs(&[E1, E2]);
+            rule_out(&shelf, |p| p.bluray.never = true).await;
+            // Twenty others have the places of the pass.
+            let others = (1..=RETRIES_PER_PASS).map(|n| format!("hgone{n}"));
+            for hash in others.chain(["hnew".to_string()]) {
+                let key = match of_a_film {
+                    true => unanswered_key(MediaKind::Movie, 1, &hash),
+                    false => unanswered_key(MediaKind::Series, SHOW_TMDB, &hash),
+                };
+                with_memo(&FAILED, &shelf.app, |m| m.insert(key.clone(), now_secs()));
+                with_memo(&TURNS, &shelf.app, |turns| turns.queue.push_back(key));
+            }
+            let ((), logs) =
+                crate::test_log::capture_async(tracing::Level::INFO, shelf.pass()).await;
+            assert!(shelf.added().is_empty(), "{case}");
+            assert_eq!(waiting_for_their_turn(&shelf), ["hnew"], "{case}");
+            let line = logs.lines().find(|l| l.contains("nothing to replace them"));
+            assert_eq!(line.is_some(), said.is_some(), "{case}: {logs}");
+            if let (Some(line), Some(said)) = (line, said) {
+                assert!(line.contains(said), "{case}: {line}");
             }
         }
     }
@@ -20758,6 +20974,31 @@ mod tests {
             turns.end(|key| *key != 3);
             turns.start(2, all, all);
             assert_eq!(ask(&mut turns, 1..=4), [1, 3]);
+        }
+
+        /// A place nobody asked for is given up at the second visit that is cut short. A pass that
+        /// does not get to the title is none.
+        #[test]
+        fn one_whose_title_was_cut_short_keeps_its_place_once() {
+            let mut turns = Turns::default();
+            turns.start(1, all, all);
+            ask(&mut turns, 1..=3);
+            turns.end(all);
+            for cut_short in [false, true, false, true] {
+                turns.start(1, all, all);
+                assert!(turns.has_a_place(|key| *key == 2));
+                turns.were_cut_short(|_| cut_short);
+                turns.end(|_| false);
+            }
+            // 2 joins at the back when it is offered after all, and may be kept once again.
+            for expected in [3, 2] {
+                turns.start(1, all, all);
+                turns.were_cut_short(|_| true);
+                turns.end(|_| false);
+                turns.start(1, all, all);
+                assert_eq!(ask(&mut turns, [2, 3]), [expected]);
+                turns.end(all);
+            }
         }
 
         #[test]

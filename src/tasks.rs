@@ -810,7 +810,7 @@ const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 /// `current_data`, torrent id), whose cached listing shows no emittable video file or one with no
 /// size yet that a correction of the release waits for ([`crate::placing::waits_for_sizes`]), or
 /// that the last tick put on the refresh to be read again (a repair replacement whose placing a
-/// change of episode numbers refused, due at once), once
+/// change of episode numbers refused, due at once, or TMDB did, due after [`TMDB_RETRY_AFTER`]), once
 /// each is due ([`FIRST_INFO_REFRESH_AFTER`] after it is first noticed, then [`INFO_REFRESH_AFTER`]
 /// after every fetch that fails or still finds none; at most [`MAX_INFO_REFRESHES_PER_TICK`] per
 /// tick).
@@ -1414,9 +1414,9 @@ async fn scan_tick(
     // Listings that show no emittable video file, with their index in `current_data`, and those
     // whose files the last tick put on the refresh to be read again.
     let mut fileless: Vec<(usize, String)> = Vec::new();
-    // Repair replacements whose placing a change of episode numbers refused, to be read again by
-    // the next tick's refresh.
-    let mut read_again: Vec<String> = Vec::new();
+    // Repair replacements whose placing a change of episode numbers or TMDB refused, each with when
+    // the refresh is to read it again.
+    let mut read_again: Vec<(String, tokio::time::Instant)> = Vec::new();
     for torrent in &deduped_torrents {
         if torrent.status != "downloaded" {
             continue;
@@ -1489,7 +1489,7 @@ async fn scan_tick(
                 // A show's episode numbers came into force meanwhile: it is shown as it was, and
                 // the next tick reads its files again, so a file new to it is placed by those.
                 Err(Unplaced::NumberingChanged) => {
-                    read_again.push(torrent.id.clone());
+                    read_again.push((torrent.id.clone(), tokio::time::Instant::now()));
                     record
                         .and_then(TorrentRecord::placed)
                         .unwrap_or_else(|| old_placed.clone())
@@ -1518,8 +1518,13 @@ async fn scan_tick(
                         });
                         continue;
                     }
-                    Some(rec) => rec.placed().unwrap_or(old_placed),
-                    None => old_placed,
+                    // Its files are read again once TMDB may answer. Until they are placed the record
+                    // does not know what the torrent holds, and dedup does not judge it.
+                    _ => {
+                        let at = tokio::time::Instant::now() + TMDB_RETRY_AFTER;
+                        read_again.push((torrent.id.clone(), at));
+                        record.and_then(TorrentRecord::placed).unwrap_or(old_placed)
+                    }
                 },
             };
             if crate::vfs::emittable_video_files(&new_info).is_empty() {
@@ -1620,11 +1625,8 @@ async fn scan_tick(
         )
         .await;
     }
-    // Due at once: the next tick fetches their files again and places them.
-    let now = tokio::time::Instant::now();
-    for id in read_again {
-        state.info_refresh.insert(id, now);
-    }
+    // After the refresh, which keeps only what it was given.
+    state.info_refresh.extend(read_again);
 
     if !to_place.is_empty() {
         let new_total = to_place.len();
@@ -3584,7 +3586,9 @@ pub(crate) fn plan_dedup(
 /// torrent in `without` is still judged, so a caller that removes several torrents passes them all
 /// and asks of each whether it is needed. A counting record whose files are unread holds copies
 /// nothing can be compared with (rule 25): it serves nothing, and it is needed while it holds a
-/// kept title. So is a torrent that holds a kept title it has no copy of, such as a show whose files
+/// kept title. One that lists a video file its record does not know counts as such a record. A copy
+/// one of whose files is no longer listed serves nothing either, and is judged by all its files. Also
+/// needed is a torrent that holds a kept title it has no copy of, such as a show whose files
 /// all sit beside it with no episode read (rule 42). The hashes are lowercased.
 ///
 /// Copies are compared as [`plan_dedup`] compares them under `decided`: a copy turned away for what
@@ -3655,7 +3659,8 @@ pub(crate) struct AfterTheSwap<'a> {
 /// names then answers for the film or the episode, at the quality of its release with the kinds
 /// read from that file ([`crate::languages::Judged::as_the_file`]). Where no slot of it names the
 /// torrent, every file the staged or a replaced torrent may hold must do, a replaced one at the
-/// quality of its release, and another copy left serves nothing, as in dedup.
+/// quality of its release, and another copy left serves nothing, as in dedup. Nor does another copy
+/// left whose torrent lists a video file its record does not know.
 pub(crate) fn irreplaceable_torrents(
     title: &crate::keeping::TitleKey,
     replaced: &std::collections::HashSet<String>,
@@ -3714,8 +3719,11 @@ pub(crate) fn irreplaceable_torrents(
             };
             (copy, weighed)
         };
-        let of_title: HashMap<CopyOf, Vec<WeighedCopy>> = if rec.files_read() {
-            let info = after.files.get(hash).copied();
+        let info = after.files.get(hash).copied();
+        let unknown = others && info.is_some_and(|info| lists_an_unknown_file(rec, info));
+        let of_title: HashMap<CopyOf, Vec<WeighedCopy>> = if rec.files_read() && unknown {
+            HashMap::new()
+        } else if rec.files_read() {
             let goes = replaced.contains(hash);
             copies_in(decided.judged, hash, rec, info, after.prefs)
                 .into_iter()
@@ -3886,8 +3894,9 @@ struct WeighedCopy {
     /// The torrent's index in [`CopyTable::torrents`].
     torrent: usize,
     /// The torrent serves the film or the episode from this file, and not from another one it holds
-    /// of the episode, which only counts against a copy that would cost the torrent its place. In a
-    /// torrent a swap replaces, the file the slot named before the swap.
+    /// of the episode, which only counts against a copy that would cost the torrent its place. None
+    /// serves once the debrid service no longer lists one of them ([`FilesOfACopy::one_is_gone`]).
+    /// In a torrent a swap replaces, the file the slot named before the swap.
     serves: bool,
     /// The file is too small to serve beside a larger one of the torrent
     /// ([`crate::selection::is_a_clip`]), so all it can do is protect the torrent.
@@ -3993,6 +4002,7 @@ impl WeighedCopy {
         let serving = &files.serving;
         let served = serving.quality();
         let first = WeighedCopy {
+            serves: !files.one_is_gone,
             standing: serving.standing(decided.judged, hash, &copy.slot()),
             weight: crate::points::Weight::of(served.as_ref(), audio),
             ..weigh(serving.file)
@@ -4045,7 +4055,8 @@ impl WeighedCopy {
 }
 
 /// The copies of films and episodes in the counting torrents whose files are read, by film and
-/// episode, and the counting torrents whose files are unread. Dedup ([`plan_dedup`]) and
+/// episode, and the counting torrents whose files are unread, or that list a video file their record
+/// does not know ([`lists_an_unknown_file`]). Dedup ([`plan_dedup`]) and
 /// [`needed_torrents`] judge them.
 struct CopyTable<'a> {
     torrents: Vec<WeighedTorrent<'a>>,
@@ -4074,12 +4085,12 @@ impl<'a> CopyTable<'a> {
                 continue;
             }
             let hash = hash.to_ascii_lowercase();
-            if !rec.files_read() {
+            let info = listed.get(&hash).copied();
+            if !rec.files_read() || info.is_some_and(|info| lists_an_unknown_file(rec, info)) {
                 unread.push((hash, rec));
                 continue;
             }
             let index = torrents.len();
-            let info = listed.get(&hash).copied();
             let copies: Vec<CopyOf> = copies_in(decided.judged, &hash, rec, info, prefs)
                 .into_iter()
                 .map(|(copy, files)| {
@@ -4251,6 +4262,20 @@ fn utc_minute(at: u64) -> String {
         )
 }
 
+/// Whether the debrid service lists a video file of a torrent that its record `rec` does not know:
+/// one that is new or was renamed, which TMDB could not be asked about yet. `info` is the torrent's
+/// file list. What the torrent holds is not known then, so its record counts as one whose files are
+/// unread.
+fn lists_an_unknown_file(
+    rec: &crate::torrents::TorrentRecord,
+    info: &crate::rd_client::TorrentInfo,
+) -> bool {
+    let known: std::collections::HashSet<&str> =
+        rec.read_files().iter().map(|f| f.path.as_str()).collect();
+    let mut listed = crate::vfs::emittable_video_files(info).into_iter();
+    listed.any(|file| !known.contains(file.path.as_str()))
+}
+
 /// The files of one torrent that hold a film or an episode, as [`copies_in`] gives them.
 struct FilesOfACopy<'a> {
     /// The one the torrent serves it from: a film's copy (rule 11), and for an episode the one
@@ -4264,6 +4289,10 @@ struct FilesOfACopy<'a> {
     /// ([`crate::selection::FilesOfAnEpisode`]). Each protects the torrent all the same, unless it
     /// is a clip beside the other copy too ([`WeighedCopy::protects_its_torrent_from`]).
     too_small_to_serve: Vec<&'a crate::torrents::FileRecord>,
+    /// The debrid service no longer lists one of these files. The one the torrent would be judged by
+    /// may be the one that is gone, so the copy costs no other one its place. Every file still
+    /// protects the torrent.
+    one_is_gone: bool,
 }
 
 /// The films and episodes `rec`, the record of the torrent `hash`, holds a copy of, each with the
@@ -4278,6 +4307,9 @@ fn copies_in<'a>(
 ) -> Vec<(CopyOf, FilesOfACopy<'a>)> {
     let listed = info.map(crate::selection::listed_paths);
     let listed = listed.as_ref();
+    let is_gone = |file: &crate::torrents::FileRecord| {
+        listed.is_some_and(|listed| !listed.contains(file.path.as_str()))
+    };
     let mut out = Vec::new();
     let mut titles = std::collections::HashSet::new();
     for title in &rec.titles {
@@ -4290,6 +4322,7 @@ fn copies_in<'a>(
                     serving: crate::selection::EpisodeFile::alone(file),
                     others: Vec::new(),
                     too_small_to_serve: Vec::new(),
+                    one_is_gone: is_gone(file),
                 };
                 (CopyOf::Film(title.tmdb_id), files)
             })),
@@ -4300,6 +4333,9 @@ fn copies_in<'a>(
                     crate::selection::episode_files(judged, hash, rec, show, listed, prefs);
                 out.extend(serving.into_iter().map(|((season, episode), serving)| {
                     let of_it = held.remove(&(season, episode)).unwrap_or_default();
+                    let one_is_gone = (of_it.may_serve.iter())
+                        .chain(&of_it.too_small_to_serve)
+                        .any(|file| is_gone(file));
                     let mut others = of_it.may_serve;
                     others.retain(|file| file.path != serving.file.path);
                     let copy = CopyOf::Episode {
@@ -4311,6 +4347,7 @@ fn copies_in<'a>(
                         serving,
                         others,
                         too_small_to_serve: of_it.too_small_to_serve,
+                        one_is_gone,
                     };
                     (copy, files)
                 }));
@@ -4491,8 +4528,13 @@ pub(crate) async fn dedup_owned(
             .saturating_add(crate::languages::SETTLE_SECS);
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         if app.dedup_wait_said.swap(until, relaxed) != until {
+            let waits = if config.dedup_remove_duplicates {
+                "deleted"
+            } else {
+                "looked for"
+            };
             info!(
-                "dedup: {}, so no duplicate is deleted before {}",
+                "dedup: {}, so no duplicate is {waits} before {}",
                 crate::selection::SETTLING,
                 utc_minute(until)
             );
@@ -10423,6 +10465,96 @@ mod tests {
                 vec!["sky"],
                 "a single copy of {single:?}, served: {served:?}"
             );
+        }
+    }
+
+    /// Dedup judges the copies of a pack by files the debrid service still lists. An episode the
+    /// record holds in a file that is gone costs no other copy its place, and nor does anything of a
+    /// pack that lists a file its record does not know. Such a pack counts as unread, so it stays
+    /// too. A swap reads the copies it leaves the same way.
+    #[test]
+    fn a_file_no_longer_listed_costs_no_copy_its_place() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        const GONE: &str = "Pack/gone.mkv";
+        const LEFT: &str = "Pack/left.mkv";
+        const NEW: &str = "Pack/new.mkv";
+        type Held<'a> = &'a [(&'a str, u16, u32)];
+        let cases: [(&str, Held, &[&str], &[&str]); 7] = [
+            ("as listed", &[(LEFT, 1080, 1)], &[LEFT], &["single"]),
+            (
+                "the better of two files is gone",
+                &[(GONE, 1080, 1), (LEFT, 480, 1)],
+                &[LEFT],
+                &[],
+            ),
+            (
+                "another episode is left",
+                &[(GONE, 1080, 1), (LEFT, 1080, 2)],
+                &[LEFT],
+                &[],
+            ),
+            ("its only file is gone", &[(GONE, 1080, 1)], &[NEW], &[]),
+            ("a file is new", &[(LEFT, 1080, 1)], &[LEFT, NEW], &[]),
+            ("a worse pack", &[(GONE, 480, 1)], &[NEW], &[]),
+            (
+                "a worse pack all of whose files are known",
+                &[(GONE, 480, 1), (LEFT, 480, 1)],
+                &[LEFT],
+                &["pack"],
+            ),
+        ];
+        let kept = [(MediaType::Show, BREAKING_BAD)];
+        for (case, held, listed, goes) in cases {
+            let of = |files: Held| {
+                let files = files.iter().map(|&(path, resolution, episode)| {
+                    let file = episode_file(path, GB, BREAKING_BAD, &[(1, episode)]);
+                    with_quality(file, qs(resolution, 6_000))
+                });
+                let title = show(BREAKING_BAD, "Breaking Bad", "2008");
+                added_directly(vec![title], files.collect())
+            };
+            let records = recs(vec![
+                ("pack", of(held)),
+                ("single", of(&[("single.mkv", 720, 1)])),
+                ("worst", of(&[("worst.mkv", 360, 1)])),
+            ]);
+            let mut listing = listing_of(&records);
+            listing[0].files = (listed.iter())
+                .map(|path| crate::rd_client::TorrentFile {
+                    path: path.to_string(),
+                    bytes: GB,
+                    selected: 1,
+                    ..Default::default()
+                })
+                .collect();
+            let of_two = &records[..2];
+            let plan = plan_dedup(
+                of_two,
+                &kept.iter().cloned().collect(),
+                &[],
+                &files_of(&listing),
+                &default_prefs(),
+                &Default::default(),
+                undecided(),
+            );
+            assert_eq!(removed(&plan), goes, "{case}");
+
+            // A swap to the worst copy in place of the single, whose slot stays where it is.
+            let stays = irreplaceable_torrents(
+                &kept[0],
+                &hset(&["single"]),
+                AfterTheSwap {
+                    records: &records,
+                    selection: &[],
+                    taken_from: &[],
+                    staged: "worst",
+                    present: &hset(&["pack", "single", "worst"]),
+                    files: &files_of(&listing),
+                    prefs: &default_prefs(),
+                    decided: undecided(),
+                },
+            );
+            assert_eq!(stays.is_empty(), goes == ["single"], "a swap, {case}");
         }
     }
 
@@ -20545,10 +20677,21 @@ mod dedup_owned_tests {
     /// made meanwhile puts the end off, and is said again.
     #[tokio::test]
     async fn dedup_says_once_until_when_it_waits_after_a_changed_setting() {
+        dedup_says_once_until_when_it_waits(true, "no duplicate is deleted before").await;
+    }
+
+    /// With "Remove duplicates" off none is deleted after that time either, so the line does not say
+    /// so.
+    #[tokio::test]
+    async fn dedup_that_removes_nothing_says_until_when_it_looks_for_no_duplicate() {
+        dedup_says_once_until_when_it_waits(false, "no duplicate is looked for before").await;
+    }
+
+    async fn dedup_says_once_until_when_it_waits(remove_duplicates: bool, line: &str) {
         let day = crate::languages::SETTLE_SECS;
         let now = crate::now_unix_secs();
         let (store, _, torrents, provider) = fixture().await;
-        let app = build_app(store.clone(), provider, true).await;
+        let app = build_app(store.clone(), provider, remove_duplicates).await;
         let scan_twice = async || {
             let scans = async {
                 dedup_now(&app, &torrents).await;
@@ -20568,11 +20711,8 @@ mod dedup_owned_tests {
                 .unwrap();
             let logs = scan_twice().await;
             let until = utc_minute(changed + day);
-            assert_eq!(
-                logs.matches("no duplicate is deleted before").count(),
-                1,
-                "{logs}"
-            );
+            assert_eq!(logs.matches(line).count(), 1, "{logs}");
+            assert_eq!(logs.matches("no duplicate is").count(), 1, "{logs}");
             assert!(logs.contains(&until), "{until}: {logs}");
         }
         for key in ["points_changed_at", "languages_changed_at"] {
@@ -20580,18 +20720,42 @@ mod dedup_owned_tests {
             store.set_ui_setting(key, long_ago).await.unwrap();
         }
         let logs = scan_twice().await;
-        assert!(!logs.contains("is deleted before"), "{logs}");
+        assert!(!logs.contains("no duplicate is"), "{logs}");
     }
 
-    /// [`dedup_owned`] over `torrents`, each one the tick can serve ([`servable`]), as the setting
-    /// has it.
+    /// [`servable`], where a torrent whose record's files are read lists those.
+    async fn listed_as_recorded(
+        store: &Store,
+        torrents: &[Torrent],
+    ) -> Vec<(crate::rd_client::TorrentInfo, MediaMetadata)> {
+        let mut current = servable(torrents);
+        for (info, _) in &mut current {
+            let record = store.get_torrent(info.hash.clone()).await;
+            let Some(placed) = record.and_then(|record| record.placed()) else {
+                continue;
+            };
+            info.files = (0..)
+                .zip(placed.files)
+                .map(|(id, file)| crate::rd_client::TorrentFile {
+                    id,
+                    path: file.path,
+                    bytes: file.bytes,
+                    selected: 1,
+                })
+                .collect();
+        }
+        current
+    }
+
+    /// [`dedup_owned`] over `torrents`, each one the tick can serve ([`listed_as_recorded`]), as the
+    /// setting has it.
     async fn dedup_now(app: &AppState, torrents: &[Torrent]) {
         dedup_owned(
             app,
             &app.config.get(),
             torrents,
             &std::collections::HashSet::new(),
-            &servable(torrents),
+            &listed_as_recorded(&app.store, torrents).await,
             app.config.get().dedup_remove_duplicates,
         )
         .await;
@@ -21301,15 +21465,7 @@ mod dedup_owned_tests {
             });
             let torrents = provider.get_torrents().await.unwrap();
             let app = build_app(store.clone(), provider, true).await;
-            dedup_owned(
-                &app,
-                &app.config.get(),
-                &torrents,
-                &std::collections::HashSet::new(),
-                &servable(&torrents),
-                app.config.get().dedup_remove_duplicates,
-            )
-            .await;
+            dedup_now(&app, &torrents).await;
             if fresh {
                 assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
                 assert!(store.get_torrent("set".into()).await.is_some());
@@ -21360,7 +21516,7 @@ mod dedup_owned_tests {
                     &app.config.get(),
                     &torrents,
                     &std::collections::HashSet::new(),
-                    &servable(&torrents),
+                    &listed_as_recorded(&app.store, &torrents).await,
                     true,
                 )
                 .await
@@ -21429,7 +21585,7 @@ mod dedup_owned_tests {
                     &app.config.get(),
                     &torrents,
                     &std::collections::HashSet::new(),
-                    &servable(&torrents),
+                    &listed_as_recorded(&app.store, &torrents).await,
                     true,
                 )
                 .await
@@ -28595,6 +28751,69 @@ mod scan_tick_tests {
             movies.iter().any(|f| f.ends_with("[tmdbid-36557]")),
             "{movies:?}"
         );
+    }
+
+    /// A repair re-adds a 1080p copy, which now lists a 480p file and no longer the one its record
+    /// holds. TMDB is down, so the new file cannot be placed. Dedup does not judge the torrent by the
+    /// file that is gone, which would cost the 720p copy its place. Once TMDB answers, the next tick
+    /// places the file, and the 480p copy goes.
+    #[tokio::test]
+    async fn dedup_judges_no_torrent_by_a_file_that_is_gone_while_tmdb_is_down() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        const GONE: &str = "Skyfall.2012.1080p.BluRay.mkv";
+        const LISTED: &str = "Skyfall.2012.480p.BluRay.mkv";
+        const OTHER: &str = "Skyfall.2012.720p.BluRay.mkv";
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        for (hash, path, resolution) in [("hset", GONE, 1080), ("hother", OTHER, 720)] {
+            let file = crate::torrents::FileRecord {
+                quality: Some(crate::release::QualitySummary {
+                    resolution,
+                    source_tier: 6_000,
+                    ..Default::default()
+                }),
+                ..film_file(path, 4 * GB, 37724)
+            };
+            let record = added_directly(vec![film(37724, "Skyfall", "2012")], vec![file]);
+            store.put_torrent(hash.into(), record).await.unwrap();
+        }
+        crate::languages::fixtures::read_every_file(&store).await;
+        let before = named("tset", "hset", "Skyfall.2012", &[(GONE, 4 * GB)]);
+        let known = store.get_torrent("hset".into()).await.unwrap().placed();
+        let replacement = named("tnew", "hset", "Skyfall.2012", &[(LISTED, 4 * GB)]);
+        let other = named("tother", "hother", "Skyfall.2012", &[(OTHER, 4 * GB)]);
+        let tmdb = LoopbackTmdb::knowing(&[SKYFALL]).await;
+        tmdb.failing.lock().unwrap().push("Skyfall".into());
+        let provider = listing_of(&[replacement, other]);
+        let deleted = provider.deleted.clone();
+        let mut app = app(store.clone(), Arc::new(provider), None, true).await;
+        app.tmdb_client = tmdb.client.clone();
+        let mut state = ScanState::new(HashMap::from([(
+            "tset".to_string(),
+            (before, known.unwrap()),
+        )]));
+        app.repair_manager
+            .restore_repair_replacements(HashMap::from([("tnew".to_string(), "tset".to_string())]))
+            .await;
+
+        for tick in 1..=2 {
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            assert!(!tmdb.searches().is_empty(), "tick {tick}");
+            assert!(deleted.lock().unwrap().is_empty(), "tick {tick}");
+        }
+
+        tmdb.failing.lock().unwrap().clear();
+        let due = state.info_refresh.get_mut("tnew");
+        *due.expect("its files are to be read again") = tokio::time::Instant::now();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let record = store.get_torrent("hset".into()).await.unwrap();
+        assert_eq!(
+            placements(&record),
+            [(LISTED.to_string(), film_placement(37724))]
+        );
+        crate::languages::fixtures::read_every_file(&store).await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(*deleted.lock().unwrap(), ["tnew"]);
     }
 
     /// Ruling 9: a torrent DMM removed that the listing still shows within its lag is not placed
