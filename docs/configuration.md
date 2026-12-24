@@ -108,6 +108,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   The start-up warning that names variables the stored settings differ from leaves this one out (`settings::env_differing`).
 - `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
   An explicit ISO code ignores spoken languages entirely).
+  It also decides which sound track of a file has its format and channels counted in the points (`languages::counted_track`, `docs/modules/languages.md`).
   A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
   An unknown 3-letter code is used as written, with a warning (`config::parse_lang_code`), so a misspelt one gets every release rejected and blacklisted for 30 days.
   `no` is Norwegian and `na` is Nauruan; each is kept, with a warning that names the 3-letter code (`nor`, `nau`) to write instead (`config::MISREADABLE_CODES`).
@@ -166,7 +167,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
   A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (as many points or more, then a known resolution and source before an unknown one, then checked before unchecked; see `docs/modules/tasks.md`).
-  A file that DMM still has to read for its codec and picture costs no other copy and is not removed for its quality.
+  A file that DMM still has to read for its codec and picture, or for its sound while the points of the sound can make a difference, costs no other copy and is not removed for its quality.
   The languages read from the files come before quality: a copy with the wrong sound, or one nobody has read, makes no other redundant, and for a day after a language setting or the points changed nothing is removed (`docs/modules/languages.md`, `docs/modules/settings.md`).
   A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design) or is a set DMM could not split (ruling 23 of its plan).
   Only settled (`Verified`) copies whose files DMM has read take part (rule 25): a `Pending` acquisition, or a torrent whose files are unread, is neither removed nor allowed to displace one.

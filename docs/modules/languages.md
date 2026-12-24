@@ -203,8 +203,11 @@ It has a `SaidBy` for the codec, the picture, the format of the sound and the ch
 - `TheName`: the file was not read for it, or left it out. An MKV can state its codec and nothing of its picture, and "Dolby Vision only" is then what its name says.
 - `Nobody`: neither the file nor a name says it.
 
+`sound_unread` says that the file was read, but by a build that did not read its sound (rule 39), so that a page says of its sound that it is not read yet and not that nothing states it.
+Of several files of a release it holds only while none of them was read for its sound.
 `has_the_file` is true when anything of the file counts, the size of the image where no name gives a resolution among it.
 Of several files that are all alike, what one of them leaves out counts as from its name.
+`track_counted` gives the sound track a file of the library counts by, for its page, and `waits_for_its_sound_alone` whether the sound is all that is still to be read of it.
 
 `states_the_language` is true for a file whose tracks state a wanted language, and the test of a file's name for a dub is then not made (rule 21).
 

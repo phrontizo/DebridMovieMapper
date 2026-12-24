@@ -569,7 +569,11 @@ fn file_as_read(
     );
     quality.kinds_due = is_due(path, reading, wanted.points);
     let quality = crate::selection::served_quality(Some(&quality), path).unwrap_or(quality);
-    let from = KindsFrom::of(&quality, video, counted);
+    let was_read = reading.is_some_and(|r| r.video.is_some() && !r.sound_read);
+    let from = KindsFrom {
+        sound_unread: was_read && Container::from_name(path).is_verifiable(),
+        ..KindsFrom::of(&quality, video, counted)
+    };
     (quality, from)
 }
 
@@ -635,6 +639,7 @@ pub(crate) fn as_read(
         let kinds = quality.kinds().but_the_sound();
         pictures.push(((kinds, quality), from));
     }
+    let none_was_heard = sounds.is_empty();
     let picture = all_alike(pictures, |(kinds, _)| *kinds);
     let sound = all_alike(sounds, |sound| *sound);
     if picture.is_none() && sound.is_none() {
@@ -658,6 +663,7 @@ pub(crate) fn as_read(
     KindsFrom {
         sound: by_the_sound.sound,
         channels: by_the_sound.channels,
+        sound_unread: none_was_heard && by_the_picture.sound_unread,
         ..by_the_picture
     }
 }
@@ -704,6 +710,9 @@ pub(crate) struct KindsFrom {
     pub(crate) picture: SaidBy,
     pub(crate) sound: SaidBy,
     pub(crate) channels: SaidBy,
+    /// The file was read, but not for its sound yet: a build that did not read the sound read it.
+    /// So the sound and the channels are what the names say, or are not known yet.
+    pub(crate) sound_unread: bool,
 }
 
 impl KindsFrom {
@@ -726,7 +735,14 @@ impl KindsFrom {
             picture: said(quality.picture, video.picture),
             sound: said(quality.sound, track.and_then(|track| track.format)),
             channels: said(quality.channels, channels.and_then(Channels::of)),
+            sound_unread: false,
         }
+    }
+
+    /// Whether the sound or the channels are what the names say of a file that is not read for its
+    /// sound yet.
+    pub(crate) fn names_an_unread_sound(&self) -> bool {
+        self.sound_unread && [self.sound, self.channels].contains(&SaidBy::TheName)
     }
 
     /// Where the kinds of a release of quality `release` come from that no file was read of.
@@ -749,6 +765,7 @@ impl KindsFrom {
             picture: self.picture.max(other.picture),
             sound: self.sound.max(other.sound),
             channels: self.channels.max(other.channels),
+            sound_unread: self.sound_unread || other.sound_unread,
         }
     }
 }
@@ -768,6 +785,11 @@ impl JudgedFile {
     /// difference under `points`.
     fn kinds_due(&self, points: &Points) -> bool {
         self.picture_due || (self.sound_due && points.sound_matters())
+    }
+
+    /// Whether it was read for all but its sound ([`KindsFrom::sound_unread`]).
+    fn waits_for_its_sound_alone(&self) -> bool {
+        self.sound_due && !self.picture_due
     }
 
     /// Whether its tracks state a wanted language ([`Judged::states_the_language`]).
@@ -1388,7 +1410,29 @@ impl Judged {
         let mut quality = recorded.unwrap_or_else(QualitySummary::unknown);
         let counted = judged.set_kinds(&mut quality, &self.points);
         let served = crate::selection::served_quality(Some(&quality), &file.path);
-        KindsFrom::of(&served.unwrap_or(quality), judged.video, counted)
+        KindsFrom {
+            sound_unread: judged.waits_for_its_sound_alone(),
+            ..KindsFrom::of(&served.unwrap_or(quality), judged.video, counted)
+        }
+    }
+
+    /// The sound track that `file`, one of the torrent `hash` as its record holds it, counts by.
+    /// `None` when none was read of it.
+    pub(crate) fn track_counted(&self, hash: &str, file: &FileRecord) -> Option<&Track> {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase())?;
+        let recorded = file.quality.clone();
+        let mut quality = recorded.unwrap_or_else(QualitySummary::unknown);
+        let judged = torrent.files.get(&file.path)?;
+        let counted = judged.set_kinds(&mut quality, &self.points)?;
+        Some(counted.track)
+    }
+
+    /// Whether the file `path` of the torrent `hash` was read, but not for its sound yet.
+    pub(crate) fn waits_for_its_sound_alone(&self, hash: &str, path: &str) -> bool {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase());
+        torrent
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(JudgedFile::waits_for_its_sound_alone)
     }
 
     /// Whether the torrent `hash` was among the records these standings were judged from.

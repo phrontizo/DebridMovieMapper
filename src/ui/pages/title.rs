@@ -7928,7 +7928,8 @@ mod tests {
 
         /// Rules 31, 37 and 42 of the points design: "How it scored" has a row for the sound and one
         /// for the channels, the line above names both, and a release DMM read before says what of
-        /// the sound its name alone gives. A kind on "Never" is marked as in any row.
+        /// the sound its name alone gives, and that the sound is not read yet where a build before
+        /// it was read stored the file. A kind on "Never" is marked as in any row.
         #[tokio::test]
         async fn the_sound_and_the_channels_score_and_are_named() {
             use crate::points::Sound;
@@ -7937,7 +7938,11 @@ mod tests {
             const READ: &str = "Alpha.2010.720p.WEB-DL.DDP.Atmos.x264";
             const STATED: &str = "Alpha.2010.720p.BluRay.DTS-HD.MA.7.1.x264";
             const BEFORE: &str = "Alpha.2010.720p.HDTV.AAC2.0.x264";
-            let results = [NAMED, DTS, READ, STATED, BEFORE].into_iter().zip(91..);
+            // Two that 99f926c read, without their sound.
+            const SILENT: &str = "Alpha.2010.720p.HDTV.x264";
+            const NOT_HEARD: &str = "Alpha.2010.720p.WEB-DL.AAC2.0.x264";
+            let names = [NAMED, DTS, READ, STATED, BEFORE, SILENT, NOT_HEARD];
+            let results = names.into_iter().zip(91..);
             let results = results
                 .map(|(name, n)| result(n, name, "👤 5 💾 2 GB\nRD+"))
                 .collect();
@@ -7965,6 +7970,11 @@ mod tests {
                 let stored = r.store.put_reading(hash(n), path, 1, probed, 1);
                 stored.await.unwrap();
             }
+            for (n, name) in [(96, SILENT), (97, NOT_HEARD)] {
+                let key = format!("{}|{name}/{name}.mkv", hash(n));
+                let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"eng"}],"video":{"codec":"H264","picture":null,"width":0,"height":0}}"#;
+                r.store.put_raw_row("file_languages", &key, row.as_bytes());
+            }
             let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
             for (name, facts, sound, channels, from) in [
                 (
@@ -7990,7 +8000,7 @@ mod tests {
                 ),
                 (
                     STATED,
-                    "720p · BluRay · H.264 · DTS-HD MA · 7.1 or more · 2 GB",
+                    "720p · BluRay · H.264 · DTS-HD MA · 7.1 · 2 GB",
                     "DTS-HD MA +0",
                     "7.1 or more +0",
                     Some("From the file itself, but the HD MA of DTS-HD MA from its name only."),
@@ -8001,6 +8011,20 @@ mod tests {
                     "AAC +0",
                     "Stereo +0",
                     Some("From the file itself, but its sound and channels from its name only."),
+                ),
+                (
+                    SILENT,
+                    "720p · HDTV · H.264 · 2 GB",
+                    "Sound not read yet +0",
+                    "Channels not read yet −3",
+                    Some("From the file itself."),
+                ),
+                (
+                    NOT_HEARD,
+                    "720p · WEB · H.264 · AAC · Stereo · 2 GB",
+                    "AAC +0",
+                    "Stereo +0",
+                    Some("From the file itself, but its sound and channels from its name only. DMM has not read the format of its sound yet."),
                 ),
             ] {
                 let line = line_of(&body, name);

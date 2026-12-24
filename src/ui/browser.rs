@@ -1793,7 +1793,8 @@ const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
 ///   each of its five episodes, whose S01E02 Alex marked as bad two days ago for its language. DMM
 ///   read a file of each kind of the pack: S01E01 has English sound and subtitles, S01E02 Russian
 ///   sound, S01E03 no subtitles, and S01E04 is not read yet. S01E05 has French sound, and Alex
-///   keeps it whatever its languages since three days ago. The picture of S01E01 is Dolby Vision
+///   keeps it whatever its languages since three days ago; the format of its sound is not read yet.
+///   S01E03 has a Russian sound track beside its English one. The picture of S01E01 is Dolby Vision
 ///   only, which the household rules out, and each of the others that were read has one of its own.
 ///
 /// The titles, each with its page's address and its name, and the pages of the two copies.
@@ -1965,11 +1966,11 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         .await
         .unwrap();
     use crate::points::{Codec, Picture, Sound};
-    // The last says neither its format nor its channels.
+    // The third has a Russian track beside its English one.
     let read = [
         (
             1,
-            "eng",
+            vec!["eng"],
             vec!["eng"],
             Some((Sound::DtsHdMa, 8)),
             Codec::Hevc,
@@ -1977,7 +1978,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         ),
         (
             2,
-            "rus",
+            vec!["rus"],
             vec!["eng"],
             Some((Sound::DdPlus, 6)),
             Codec::H264,
@@ -1985,16 +1986,23 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         ),
         (
             3,
-            "eng",
+            vec!["eng", "rus"],
             vec![],
             Some((Sound::Lossless, 2)),
             Codec::Hevc,
             Picture::DolbyVisionWithHdr10,
         ),
-        (5, "fre", vec!["eng"], None, Codec::Hevc, Picture::Hdr10),
+        (
+            5,
+            vec!["fre"],
+            vec!["eng"],
+            None,
+            Codec::Hevc,
+            Picture::Hdr10,
+        ),
     ];
-    for (e, language, subtitles, sound, codec, picture) in read {
-        let mut tracks = crate::languages::fixtures::mkv(&[language], &subtitles);
+    for (e, languages, subtitles, sound, codec, picture) in read {
+        let mut tracks = crate::languages::fixtures::mkv(&languages, &subtitles);
         (tracks[0].format, tracks[0].channels) = sound.unzip();
         let probed = crate::probe::Probed {
             tracks,
@@ -2016,6 +2024,13 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
             .await
             .unwrap();
     }
+    // S01E05 was read by a build that did not read the sound.
+    let mut readings = store.all_readings().await;
+    let mut before = readings.remove(&pack_hash).unwrap()[&pack_file(5)].clone();
+    before.sound_read = false;
+    let key = format!("{pack_hash}|{}", pack_file(5));
+    let row = serde_json::to_vec(&before).unwrap();
+    store.put_raw_row("file_languages", &key, &row);
     let kept = crate::languages::Keep {
         by: alex.id.clone(),
         by_name: alex.name.clone(),
@@ -3993,7 +4008,7 @@ mod tests {
             "Sound: English. Subtitles: English.",
             "Sound: Russian. Subtitles: English.",
             "Its sound is not in the language set. DMM replaces it when it finds a better release.",
-            "Sound: English. No subtitles.",
+            "Sound: English, Russian. No subtitles.",
             "It has no subtitles in the language set. DMM replaces it when it finds one that has \
              them, with as many points and no worse a source.",
             "DMM has not checked its languages yet.",
@@ -4023,14 +4038,14 @@ mod tests {
         let pack = s.json["copies"]["pack"].as_str().unwrap();
         let page = page_of(&s, "admin", pack).await;
         for line in [
-            "1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1 or more: 1,155 points. You \
+            "1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1: 1,155 points. You \
              ruled out this kind: Dolby Vision only.",
             "1080p, BluRay, H.264, SDR, DD+, 5.1: 1,140 points.",
             "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture, FLAC or PCM, stereo: 1,155 \
-             points.",
+             points. DMM counts its English sound track.",
             "1080p, BluRay, H.264, SDR (not stated), sound not stated, channels not stated: 1,140 \
              points. By its name only.",
-            "1080p, BluRay, HEVC, HDR10, sound not stated, channels not stated: 1,155 points.",
+            "1080p, BluRay, HEVC, HDR10, sound not read yet, channels not read yet: 1,155 points.",
         ] {
             let drawn = format!(r#"<p class="kinds">{line}</p>"#);
             assert_eq!(page.matches(&drawn).count(), 1, "{line}: {page}");

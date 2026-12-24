@@ -5546,23 +5546,32 @@ mod tests {
     /// at 0.
     #[tokio::test]
     async fn the_first_start_with_the_sound_changes_nothing() {
-        for kept in [None, Some(Points::default())] {
+        let at_0 = serde_json::to_string(&Points::default()).unwrap();
+        for kept in [None, Some("not points"), Some(at_0.as_str())] {
+            let left_by_99f926c = Store::in_memory();
+            let settings = load_or_seed(&left_by_99f926c, &env(WITH_A_TOKEN)).await;
+            let mut s = settings.unwrap();
+            s.points = Some(set_by_an_admin());
+            save(&left_by_99f926c, &s).await.unwrap();
+            saved_by_99f926c(&left_by_99f926c, |_| {}).await;
+            // Its database has the two rows it wrote, and a third only once this build has run. One
+            // that does not decode is passed over.
             let store = Store::in_memory();
             store.mark_setup_finished(1).await.unwrap();
-            let mut s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
-            s.points = Some(set_by_an_admin());
-            save(&store, &s).await.unwrap();
-            saved_by_99f926c(&store, |_| {}).await;
-            // Before this build there was no such row. One that does not decode is passed over.
-            match &kept {
-                None => store.put_raw_ui_setting_row(SOUND_POINTS_KEPT_KEY, b"not points"),
-                Some(points) => {
-                    let row = serde_json::to_string(points).unwrap();
-                    store
-                        .set_ui_setting(SOUND_POINTS_KEPT_KEY, row)
-                        .await
-                        .unwrap();
+            for key in [SETTINGS_KEY, POINTS_KEPT_KEY] {
+                let row = left_by_99f926c.raw_ui_setting_row(key).unwrap();
+                store.put_raw_ui_setting_row(key, &row);
+            }
+            assert_eq!(store.raw_ui_setting_row(SOUND_POINTS_KEPT_KEY), None);
+            match kept {
+                Some("not points") => {
+                    store.put_raw_ui_setting_row(SOUND_POINTS_KEPT_KEY, b"not points");
                 }
+                Some(row) => {
+                    let set = store.set_ui_setting(SOUND_POINTS_KEPT_KEY, row.into());
+                    set.await.unwrap();
+                }
+                None => {}
             }
             let before = store.ui_setting(SETTINGS_KEY).await.unwrap();
             let started = load_or_seed(&store, &env(&[])).await.unwrap();

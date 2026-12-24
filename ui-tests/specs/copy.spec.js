@@ -41,7 +41,8 @@ test('an admin keeps a file without the wanted subtitles, then stops keeping it'
 });
 
 // The five files of the pack: one of a kind the household marks "Never", three whose pictures DMM
-// read, and one it has not read. The screenshots are for people to look at.
+// read, the last of them without its sound, and one it has not read. The screenshots are for people
+// to look at.
 test('each file of a copy says its kinds and its points, on a window of 320 pixels too', async ({ page, context }, testInfo) => {
   await signIn(context, s, 'admin');
   const size = page.viewportSize();
@@ -49,11 +50,11 @@ test('each file of a copy says its kinds and its points, on a window of 320 pixe
     await page.setViewportSize({ width, height: size.height });
     await page.goto(at(s, s.copies.pack));
     await expect(page.locator('.files p.kinds')).toHaveText([
-      '1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1 or more: 1,155 points. You ruled out this kind: Dolby Vision only.',
+      '1080p, BluRay, HEVC, Dolby Vision only, DTS-HD MA, 7.1: 1,155 points. You ruled out this kind: Dolby Vision only.',
       '1080p, BluRay, H.264, SDR, DD+, 5.1: 1,140 points.',
-      '1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture, FLAC or PCM, stereo: 1,155 points.',
+      '1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture, FLAC or PCM, stereo: 1,155 points. DMM counts its English sound track.',
       '1080p, BluRay, H.264, SDR (not stated), sound not stated, channels not stated: 1,140 points. By its name only.',
-      '1080p, BluRay, HEVC, HDR10, sound not stated, channels not stated: 1,155 points.',
+      '1080p, BluRay, HEVC, HDR10, sound not read yet, channels not read yet: 1,155 points.',
     ]);
     expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
     for (const scheme of ['light', 'dark']) {

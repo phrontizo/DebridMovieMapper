@@ -244,21 +244,28 @@ pub(crate) fn kind_words(kind: AKind) -> &'static str {
 /// ([`kind_words`]), a resolution or a source DMM does not know as "not known", since a name can
 /// state a source that is none of the four, and any other kind nothing says as "not stated". A
 /// picture nothing says counts as SDR, and is called so, but not where the resolution or the
-/// source is not known: every picture then counts as the lowest of its row (rules 6 and 7).
-pub(crate) fn part_words(parts: &Parts) -> [&'static str; 6] {
+/// source is not known: every picture then counts as the lowest of its row (rules 6 and 7). Of a
+/// file read but not for its sound yet, `sound_unread`, a sound the names leave out is "not read
+/// yet" (rule 40).
+pub(crate) fn part_words(parts: &Parts, sound_unread: bool) -> [&'static str; 6] {
     let [resolution, source, codec, picture, sound, channels] = parts.map(|(kind, _)| kind);
     let no_picture = if resolution.is_some() && source.is_some() {
         "SDR (not stated)"
     } else {
         "Picture not stated"
     };
+    let (no_sound, no_channels) = if sound_unread {
+        ("Sound not read yet", "Channels not read yet")
+    } else {
+        ("Sound not stated", "Channels not stated")
+    };
     [
         resolution.map_or("Resolution not known", kind_words),
         source.map_or("Source not known", kind_words),
         codec.map_or("Codec not stated", kind_words),
         picture.map_or(no_picture, kind_words),
-        sound.map_or("Sound not stated", kind_words),
-        channels.map_or("Channels not stated", kind_words),
+        sound.map_or(no_sound, kind_words),
+        channels.map_or(no_channels, kind_words),
     ]
 }
 
@@ -622,13 +629,35 @@ impl Points {
     /// of the row "Channels" have different points, or one is "Never" (rule 40). While it cannot,
     /// nothing waits for a file to be read for its sound.
     pub fn sound_matters(&self) -> bool {
+        self.sound_rows_that_matter().contains(&true)
+    }
+
+    /// Whether each of the rows "Sound" and "Channels" can make a difference.
+    fn sound_rows_that_matter(&self) -> [bool; 2] {
         let sound = Sound::ALL.map(|kind| self.of(AKind::Sound(kind)));
         let channels = Channels::ALL.map(|kind| self.of(AKind::Channels(kind)));
         let differs = |row: &[Kind]| {
             row.iter()
                 .any(|kind| kind.never || kind.points != row[0].points)
         };
-        differs(&sound) || differs(&channels)
+        [differs(&sound), differs(&channels)]
+    }
+
+    /// Whether `new` puts a kind of the sound or the channels on "Never" that was allowed.
+    pub(crate) fn rules_out_another_sound(&self, new: &Points) -> bool {
+        let sounds = Sound::ALL.map(AKind::Sound).into_iter();
+        sounds
+            .chain(Channels::ALL.map(AKind::Channels))
+            .any(|kind| new.is_never(kind) && !self.is_never(kind))
+    }
+
+    /// Whether a file not read for its sound may do under `new` what nobody can tell yet: a kind of
+    /// the sound or the channels is ruled out, or one of the two rows starts to make a difference
+    /// (rule 29).
+    pub(crate) fn asks_more_of_the_sound(&self, new: &Points) -> bool {
+        let (was, is) = (self.sound_rows_that_matter(), new.sound_rows_that_matter());
+        let mut rows = was.into_iter().zip(is);
+        rows.any(|(was, is)| is && !was) || self.rules_out_another_sound(new)
     }
 
     /// Whether neither the format nor the channel count of a sound track is "Never", and how many
@@ -1880,7 +1909,7 @@ mod tests {
         );
         let no_sound = ["Sound not stated", "Channels not stated"];
         let p = Points::default();
-        let said = |kinds: Kinds| part_words(&p.parts(&kinds));
+        let said = |kinds: Kinds| part_words(&p.parts(&kinds), false);
         let known = Kinds {
             resolution: Some(Resolution::P720),
             source: Some(Source::Web),

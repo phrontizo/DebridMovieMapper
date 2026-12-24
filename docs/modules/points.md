@@ -29,6 +29,7 @@ The derived order of each enum is this one, so of two resolutions the higher is 
 A camera recording and an untagged source both have tier 0 and are `None`.
 
 `kind_words` gives each of the 35 kinds the words the pages use for it, and `part_words` those of the six rows of `Points::parts`, a resolution or a source DMM does not know being "not known", and any other kind that nothing says "not stated" (`every_kind_has_words`).
+For a file not read for its sound yet the two rows of the sound are "not read yet" in its place.
 
 `Kinds` holds one kind of each row, with `None` for a kind that nothing says.
 `release::ReleaseInfo::kinds` gives those of a release's name, or of its file when DMM read the release before (`languages::as_read`), and `release.md` says how a name is read.

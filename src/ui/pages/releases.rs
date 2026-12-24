@@ -13,7 +13,8 @@ use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::languages::{KindsFrom, SaidBy};
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, part_words, AKind, Codec, Parts, Picture, Points, Sound};
+use crate::points::{kind_words, part_words};
+use crate::points::{AKind, Channels, Codec, Parts, Picture, Points, Sound};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -705,11 +706,12 @@ impl Drawn<'_> {
     /// ([`notes`]).
     fn how_it_scored(&self) -> Markup {
         let parts = &self.line.parts;
+        let all_words = part_words(parts, self.line.kinds_from.sound_unread);
         html! {
             details.scored {
                 summary aria-describedby=(self.name_id) { "How it scored" }
                 dl {
-                    @for ((kind, points), words) in parts.iter().zip(part_words(parts)) {
+                    @for ((kind, points), words) in parts.iter().zip(all_words) {
                         dt {
                             (words)
                             @if kind.is_some_and(|kind| self.points.is_never(kind)) { " (never)" }
@@ -835,11 +837,20 @@ fn scope_value(
     }
 }
 
+/// A count of channels among the facts of a release or a file, where "7.1 or more", its name on the
+/// Settings page and in "How it scored", would read as a condition.
+pub(super) fn channels_in_a_line(channels: Channels) -> &'static str {
+    match channels {
+        Channels::SevenOne => "7.1",
+        other => kind_words(AKind::Channels(other)),
+    }
+}
+
 /// What a line holds and is: for a show, what the release holds; then its resolution, its source,
 /// its codec, its picture unless that is SDR, the format and the channels of its sound, its size and
 /// its sound's languages, each that it has. The six kinds are those its points are counted from, in
-/// the same words, and one DMM does not know is left out. A camera recording is of none of the
-/// sources that have points, and says that it is one.
+/// the same words but for 7.1 ([`channels_in_a_line`]), and one DMM does not know is left out. A
+/// camera recording is of none of the sources that have points, and says that it is one.
 fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
     let info = &line.info;
     let mut parts = Vec::new();
@@ -861,7 +872,7 @@ fn facts_text(line: &Line, show: bool, counts: &HashMap<u32, usize>) -> String {
         words(codec.map(AKind::Codec)),
         words(picture.map(AKind::Picture)),
         words(sound.map(AKind::Sound)),
-        words(kinds.channels.map(AKind::Channels)),
+        kinds.channels.map(channels_in_a_line),
     ];
     parts.extend(named.into_iter().flatten().map(str::to_string));
     if let Some(bytes) = info.size_bytes {
@@ -1092,6 +1103,10 @@ pub(super) fn from_the_file(from: &KindsFrom, sound: Option<Sound>) -> Option<St
     ))
 }
 
+/// After the sentence that the sound of a file is its name's, while the file is not read for its
+/// sound yet (rule 40 of the points design).
+pub(super) const SOUND_UNREAD: &str = "DMM has not read the format of its sound yet.";
+
 /// The sentences under a line's points (rule 31 of the points design). First, of the points: that
 /// its kinds come from its file, with what of them only its name says (rule 33), and that a name
 /// without a source or a resolution costs the other kinds their points (rule 7). Then of
@@ -1106,8 +1121,13 @@ fn notes(line: &Line) -> Vec<String> {
         (None, None) => Some("resolution and source are"),
     };
     let said = |when: bool, words: &str| when.then(|| words.to_string());
+    let from = &line.kinds_from;
+    let from_the_file = from_the_file(from, line.info.kinds().sound);
     [
-        from_the_file(&line.kinds_from, line.info.kinds().sound),
+        from_the_file.map(|sentence| match from.names_an_unread_sound() {
+            true => format!("{sentence} {SOUND_UNREAD}"),
+            false => sentence,
+        }),
         missing.map(|missing| {
             format!(
                 "Its {missing} not known, so its codec, picture, sound and channels each get the \
