@@ -15,6 +15,11 @@ An admin sets them on the Settings page (`ui.md`).
 | `Source` | `Remux`, `BluRay`, `Web`, `Hdtv` |
 | `Codec` | `Hevc`, `Av1`, `H264`, `Another` (stated, and none of the three) |
 | `Picture` | `Sdr`, `Hdr10`, `Hdr10Plus`, `Hlg`, `DolbyVisionWithHdr10`, `DolbyVisionOnly` |
+| `Sound` | `TrueHdAtmos`, `DdPlusAtmos`, `DtsX`, `TrueHd`, `DtsHdMa`, `Lossless` (FLAC, PCM and the like), `DdPlus`, `Dts`, `Dd`, `Aac`, `Another` |
+| `Channels` | `SevenOne` (or more), `FiveOne`, `Stereo`, `Mono` |
+
+`Sound` and `Channels` have no points yet, and neither `Kinds` nor `AKind` holds them: names and files are read for them and what they say is stored.
+`Channels::of` gives the kind of a count of channels, with the one for low sounds counted: eight or more are `SevenOne`, six and seven `FiveOne`, two to five `Stereo` (rule 35, `a_channel_count_is_of_the_kind_it_reaches`).
 
 The derived order of each enum is this one, so of two resolutions the higher is the `min`.
 `ALL` lists the kinds of a row, and `AKind` is one kind of any row.

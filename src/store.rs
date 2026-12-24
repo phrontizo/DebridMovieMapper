@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::languages::{Keep, Keeps, Reading, Readings};
 use crate::numbering::{NumberingRow, Numberings};
-use crate::probe::{Probed, Video};
+use crate::probe::{Probed, Track, Video};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -7993,8 +7993,9 @@ impl Store {
 
     /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
     /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
-    /// video and the same tracks, its `at` stays too: the file's languages have been known since,
-    /// and the waits counted from it ([`crate::languages`]) must not start again.
+    /// video, or was not read for its sound, and has the same tracks, its `at` stays too: the file's
+    /// languages have been known since, and the waits counted from it ([`crate::languages`]) must
+    /// not start again. The format and the channels a track has only now make it no other track.
     pub async fn put_reading(
         &self,
         hash: String,
@@ -8004,13 +8005,19 @@ impl Store {
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
-            let seen_first = |r: &&Reading| r.video.is_none() && r.tracks == probed.tracks;
+            let same = |a: &[Track], b: &[Track]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_language(b))
+            };
+            let seen_first = |r: &&Reading| {
+                (r.video.is_none() || !r.sound_read) && same(&r.tracks, &probed.tracks)
+            };
             Some(Reading {
                 at: stored.as_ref().filter(seen_first).map_or(at, |r| r.at),
                 bytes,
                 searched_at: stored.and_then(|r| r.searched_at),
                 tracks: probed.tracks,
                 video: Some(probed.video),
+                sound_read: true,
             })
         })
         .await
@@ -8018,7 +8025,8 @@ impl Store {
 
     /// Store that the file `path`, of `bytes`, of the release `hash` was read at `at` and cannot be
     /// parsed: a reading with no tracks that says nothing of the picture. An earlier reading keeps
-    /// its tracks and all else it holds, since a read for the picture must not cost the languages.
+    /// its tracks and all else it holds, since a read for the picture or the sound must not cost the
+    /// languages.
     pub async fn put_unparsed_reading(
         &self,
         hash: String,
@@ -8033,9 +8041,11 @@ impl Store {
                 tracks: Vec::new(),
                 searched_at: None,
                 video: None,
+                sound_read: false,
             });
             Some(Reading {
                 video: known.video.or(Some(Video::default())),
+                sound_read: true,
                 ..known
             })
         })
@@ -18723,7 +18733,7 @@ mod tests {
     // ── what each file holds, and the files an admin keeps ───────────────────
 
     use crate::languages::fixtures::mkv;
-    use crate::points::{Codec, Picture};
+    use crate::points::{Codec, Picture, Sound};
 
     /// A decision of "Alex" to keep a file of `bytes`.
     fn keep(bytes: u64) -> Keep {
@@ -18788,6 +18798,7 @@ mod tests {
             tracks,
             searched_at: None,
             video: Some(video),
+            sound_read: true,
         };
         assert_eq!(
             st.all_readings().await,
@@ -18940,6 +18951,7 @@ mod tests {
                 tracks,
                 searched_at: Some(6),
                 video: Some(Video::default()),
+                sound_read: true,
             }
         );
     }
@@ -18962,6 +18974,7 @@ mod tests {
             tracks: mkv(&["rus"], &[]),
             searched_at: Some(6),
             video: None,
+            sound_read: false,
         }
     }
 
@@ -18990,6 +19003,7 @@ mod tests {
             .unwrap();
         let with_its_video = Reading {
             video: Some(video),
+            sound_read: true,
             ..reading_from_before()
         };
         assert_eq!(
@@ -19022,6 +19036,52 @@ mod tests {
         assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], changed);
     }
 
+    /// Rule 39 of the points design: 99f926c read the languages and the picture, and the read for
+    /// the sound adds the format and the channels to the tracks. They are the same tracks, so `at`
+    /// stays. A read after that one is a new one, and so is one that finds another language.
+    #[tokio::test]
+    async fn a_reading_for_the_sound_keeps_when_the_file_was_first_read() {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus","assumed":false}],"searched_at":6,"video":{"codec":"Hevc","picture":"Sdr","width":1920,"height":1080}}"#;
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Sdr),
+            width: 1920,
+            height: 1080,
+        };
+        let before = Reading {
+            video: Some(video),
+            ..reading_from_before()
+        };
+        let of = |language: &str| {
+            let mut tracks = mkv(&[language], &[]);
+            tracks[0].format = Some(Sound::Dts);
+            tracks[0].channels = Some(6);
+            tracks
+        };
+        for (language, at) in [("rus", 5), ("eng", 50)] {
+            let st = Store::in_memory();
+            st.put_raw_row("file_languages", "aaaa|Film.mkv", row.as_bytes());
+            assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], before);
+            let tracks = of(language);
+            for (now, at) in [(50, at), (60, 60)] {
+                let read = Probed {
+                    tracks: tracks.clone(),
+                    video,
+                };
+                st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read, now)
+                    .await
+                    .unwrap();
+                let after = Reading {
+                    at,
+                    tracks: tracks.clone(),
+                    sound_read: true,
+                    ..before.clone()
+                };
+                assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], after);
+            }
+        }
+    }
+
     /// A file whose languages were read before keeps them when the read for its picture finds
     /// nothing to parse. One with no reading is stored with no tracks.
     #[tokio::test]
@@ -19036,6 +19096,7 @@ mod tests {
         let readings = &st.all_readings().await["aaaa"];
         let known = Reading {
             video: Some(Video::default()),
+            sound_read: true,
             ..reading_from_before()
         };
         assert_eq!(readings["Film.mkv"], known);

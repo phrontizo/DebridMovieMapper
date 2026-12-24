@@ -1,6 +1,6 @@
 # `language_check.rs`
 
-The reading job: it reads the sound and subtitle tracks of the library's files that nobody has read, and with them the codec, the picture and the size of the image, and stores them.
+The reading job: it reads the sound and subtitle tracks of the library's files that nobody has read, and with them the format and the channels of the sound, the codec, the picture and the size of the image, and stores them.
 It adds, deletes and replaces nothing.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, and what the tracks mean is `languages.md`.
 
@@ -12,7 +12,7 @@ A fetch reads the one file it checks, so without this job nobody knows the langu
 A file is due when all of these hold:
 
 - It is an MKV or MP4 placed as a film or on an episode, in a `Verified` record that counts (rule 1).
-- It has no reading (`Store::try_all_readings`), or one written before DMM read the picture (`languages::files_to_see`).
+- It has no reading (`Store::try_all_readings`), or one written before DMM read the picture or the sound (`languages::files_to_see`).
   A reading that does not decode counts as none, so its file is read again, and the new reading replaces the row (rule 11, `a_reading_that_does_not_decode_is_read_again_once`).
 - Its title is not leaving, and its release's corrections row, if it has one, decodes (rule 3).
 - Its torrent is one the library can serve (`tasks::serving_torrents`): listed as finished and not hidden by the instant repair.
@@ -26,9 +26,13 @@ Of these, the files of torrents added by hand come before those of fetched ones,
 The files due for their picture alone follow, the torrent that came last first (rule 16 of the points design, `files_never_read_come_before_those_read_without_their_picture`).
 They are the files read before DMM read the picture, and the single copies DMM fetched that have no reading (`a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it`).
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
+Last come the files that were read for their picture and not for their sound, by a build that did not read it (rule 39 of the points design, `files_due_for_their_sound_alone_come_after_those_due_for_their_picture`).
+A comparison waits for a file that is due for its picture and for none that is due for its sound, so the pictures come first.
+One read settles all three, so a file due for its picture is never read again for its sound (`one_read_settles_the_picture_and_the_sound`).
 
 Within each group a file with fewer busy answers and tries with no answer comes first (below).
 A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
+One due for its picture goes behind the files due for their sound alone once it has more than three.
 A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run
@@ -87,7 +91,7 @@ Players share that cache, and a timeout or a 5xx says nothing against the addres
 A file in which the probe finds nothing to parse may have no tracks it can read, but one failed request inside the probe, or an error page sent with a 200, looks the same.
 The run stores nothing for it at first, so the file stays due.
 Once three runs in a row have found that, the third stores a reading with no tracks, and the file is not read again (`a_file_that_cannot_be_parsed_is_stored_with_no_tracks_after_three_runs`).
-A file whose languages were read before keeps them, is counted by them in the log line, and only its video is stored as unknown (`a_file_that_no_longer_parses_keeps_its_languages`).
+A file whose languages were read before keeps them, is counted by them in the log line, and its video and its sound are stored as unknown, or stay what an earlier read found (`a_file_that_no_longer_parses_keeps_its_languages`, `a_file_that_no_longer_parses_is_not_read_for_its_sound_for_ever`).
 The single copy of a torrent DMM fetched goes on counting as the check of its fetch left it (`a_fetched_single_that_no_longer_parses_still_counts_as_its_fetch_left_it`).
 
 Such a read is an answer, so it is none of the three tries after which a file waits a day.

@@ -124,6 +124,66 @@ impl Picture {
     ];
 }
 
+/// The format of a sound track (rule 35).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub enum Sound {
+    TrueHdAtmos,
+    DdPlusAtmos,
+    DtsX,
+    TrueHd,
+    DtsHdMa,
+    /// FLAC, PCM and the other formats that lose nothing.
+    Lossless,
+    DdPlus,
+    Dts,
+    Dd,
+    Aac,
+    /// A format that is stated and is none of the others.
+    Another,
+}
+
+impl Sound {
+    pub const ALL: [Self; 11] = [
+        Self::TrueHdAtmos,
+        Self::DdPlusAtmos,
+        Self::DtsX,
+        Self::TrueHd,
+        Self::DtsHdMa,
+        Self::Lossless,
+        Self::DdPlus,
+        Self::Dts,
+        Self::Dd,
+        Self::Aac,
+        Self::Another,
+    ];
+}
+
+/// How many channels a sound track has (rule 35).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub enum Channels {
+    /// 7.1 or more.
+    SevenOne,
+    FiveOne,
+    Stereo,
+    Mono,
+}
+
+impl Channels {
+    pub const ALL: [Self; 4] = [Self::SevenOne, Self::FiveOne, Self::Stereo, Self::Mono];
+
+    /// The kind of a track of `count` channels, the one for low sounds counted: 6 for 5.1. A count
+    /// of 0 says nothing.
+    pub fn of(count: u32) -> Option<Self> {
+        match count {
+            0 => None,
+            1 => Some(Self::Mono),
+            2..=5 => Some(Self::Stereo),
+            6..=7 => Some(Self::FiveOne),
+            8.. => Some(Self::SevenOne),
+        }
+    }
+}
+
 /// One kind of any row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub enum AKind {
@@ -977,6 +1037,25 @@ mod tests {
             assert_eq!(kind.never, ["2160p", "1440p"].contains(&name), "{name}");
         }
         assert_eq!(p.step, 20);
+    }
+
+    /// Rule 35: the count includes the channel for low sounds, and `ALL` is in the order the derived
+    /// one has.
+    #[test]
+    fn a_channel_count_is_of_the_kind_it_reaches() {
+        use Channels::{FiveOne, Mono, SevenOne, Stereo};
+        let kinds: Vec<_> = (0..=9).map(Channels::of).collect();
+        let (stereo, five_one, seven_one) = (Some(Stereo), Some(FiveOne), Some(SevenOne));
+        #[rustfmt::skip]
+        assert_eq!(kinds, [
+            None, Some(Mono),
+            stereo, stereo, stereo, stereo,
+            five_one, five_one,
+            seven_one, seven_one,
+        ]);
+        assert_eq!(Channels::of(u32::MAX), seven_one);
+        assert!(Channels::ALL.is_sorted());
+        assert!(Sound::ALL.is_sorted());
     }
 
     /// Rule 5: HEVC and HDR together stay under the step.

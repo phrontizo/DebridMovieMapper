@@ -12,7 +12,9 @@ The selection repoint, dedup, `observe`'s pack gate and an upgrade's prune ask w
 A `Reading` holds the tracks read from one file, when they were read (`at`), the file's size (`bytes`), when the upgrade engine last searched for a replacement and found nothing (`searched_at`), and what was read of its picture (`video`, `probe.md`).
 `video` is `None` in a reading written before DMM read the picture.
 Its tracks stay valid, so the file counts as before until it is read once more (rule 16 of the points design, `a_reading_from_before_is_still_judged_for_its_languages`).
-It holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
+`sound_read` says whether the tracks were read for the format and the channels of the sound too.
+It is false in a reading written before DMM read those, whose tracks and video stay valid the same way until the file is read once more (rule 39 of the points design).
+A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
 A row that does not decode is `None` there, and its file is `Due`.
@@ -25,9 +27,10 @@ A torrent DMM fetched that holds a single copy has none, because the check of it
 When a reading of such a torrent does not decode and it has no other of that copy, the copy is read again (rule 11, `a_fetched_copy_whose_reading_does_not_decode_is_due`).
 The copies are counted before the container is looked at, so in a fetched pack of one MKV and one AVI the MKV is read.
 
-`files_to_see` gives those the job still has to read for their picture (rule 16 of the points design).
-They are the same files and the single copies DMM fetched, each with no reading or with one that has no `video` (`a_file_is_due_for_its_picture_until_it_was_read_for_it`).
-A file is never `Due` for its picture alone, so a fetched single counts as its fetch left it until the job reads it.
+`files_to_see` gives those the job still has to read for their picture or their sound (rules 16 and 39 of the points design).
+They are the same files and the single copies DMM fetched, each with no reading or with one that has no `video` or no `sound_read` (`a_file_is_due_for_its_picture_until_it_was_read_for_it`).
+A file due for its sound alone holds no comparison back, so its `kinds_due` is false.
+A file is never `Due` for its picture or its sound alone, so a fetched single counts as its fetch left it until the job reads it.
 Then its languages are stored too, and it is judged by them like any other file.
 
 ## A decision to keep a file
@@ -90,6 +93,21 @@ Its copies pass with `stated: true`, because a fetch passes them too: counted as
 `judge` never answers the other three standings.
 `Due` is a file the job can read and has not (rule 16), `Kept` is one an admin keeps (rule 34), and `Unjudged` is one in a container the probe cannot parse, whose stored `quality.unverified` decides.
 
+## Which sound track counts
+
+`counted_track` picks the sound track a file's two rows of sound are taken from (rule 38 of the points design, `the_wanted_track_with_the_most_points_counts_for_the_file`).
+Nothing calls it yet.
+It looks at the tracks that state a wanted language, by the test `judge` uses for `stated`.
+Where none does, it looks at those that state no language, an assumed one and a tag the probe does not know among them, and where there are none of those either, at all of them.
+Of these the one with the most points for its format and its channels together counts, one with neither on "Never" before any other, and the first of equal ones.
+The caller gives what a format and a channel count are worth, so this module holds no points.
+
+A track counts as what the file says, with what the names add (rule 37, `a_name_adds_to_a_track_only_what_the_file_leaves_out`).
+A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.
+A name never turns one basic format into another.
+Where a track of the file has the basic format the names give, they speak of that track, and add nothing to one of another format: with `TrueHD Atmos` in the name, a DD+ track beside the TrueHD one is DD+.
+The answer holds the track as it was read too, which says what came from a name.
+
 ## Which copy may replace which
 
 `may_replace(new, old)` says whether a copy of standing `new` may make one of standing `old` redundant, quality aside.
@@ -148,9 +166,11 @@ It also puts the kinds of `points.md` on each file's quality, a kept file's too 
 
 - `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
   A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
+- `sound` and `channels` are what those names say, the nearest first (`a_quality_holds_the_sound_of_the_nearest_name`).
+  What was read of the sound tracks is not put there yet.
 - `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
   `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
-- `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
+- `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see` whose reading has no `video`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
   A file in a container DMM cannot read, and one it read and found nothing in, are not due.
   A file with no recorded quality keeps none while it is due, which counts as not read too (`points::Rank::due`), and gets one of unknown kinds once it is not, so it waits for nothing.
 

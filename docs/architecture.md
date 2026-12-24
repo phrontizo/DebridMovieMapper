@@ -50,11 +50,11 @@ Each module has a page under `docs/modules/`, named after it.
 | `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait, `TorrentioScraper`, and `NumberedScraper`, which asks for an episode by the search's number |
 | `release.rs` | Release-name parser, the hard filters and the one order of search results (`rank`), and the quality recorded for a copy (`QualitySummary`) |
-| `points.rs` | The kinds a release can be of (resolution, source, codec, picture), the points of each, their sum and "Never", and every comparison of two copies' quality (`rank`, `improvement`); no I/O |
+| `points.rs` | The kinds a release can be of (resolution, source, codec, picture, and those of sound and channels, which nothing compares by yet), the points of each, their sum and "Never", and every comparison of two copies' quality (`rank`, `improvement`); no I/O |
 | `releases.rs` | The release list of a title: one search for a film or an episode, every release found in `rank`'s order with the hard-filtered ones after, the marks a title's page shows on each, DMM's choice, and whether a release can be picked |
-| `probe.rs` | MKV/MP4 reader that checks audio and subtitle languages, and gives the codec, the picture and the size of the image |
-| `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), which files are to be read (`files_to_read`, and `files_to_see` for their picture), which copy may replace which for it (`may_replace`), and the kinds of a file on the records planners rank (`Judged::as_judged`); no I/O |
-| `language_check.rs` | The reading job: reads the tracks and the picture of the files nobody has read for them (`run_once`), a few per run |
+| `probe.rs` | MKV/MP4 reader that checks audio and subtitle languages, and gives the codec, the picture and the size of the image, and the format and the channels of each sound track |
+| `languages.rs` | What the tracks read from a file in the library count as against the current language settings (`judge`), which files are to be read (`files_to_read`, and `files_to_see` for their picture and their sound), which sound track counts for a file (`counted_track`), which copy may replace which for it (`may_replace`), and the kinds of a file on the records planners rank (`Judged::as_judged`); no I/O |
+| `language_check.rs` | The reading job: reads the tracks, the picture and the sound of the files nobody has read for them (`run_once`), a few per run |
 | `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
 | `unfinished.rs` | `Unfinished`: the torrents the last listing showed unfinished, and since when each has been stuck |
 | `selection.rs` | Points `selection` slots at the best copy present |
@@ -135,7 +135,7 @@ The jobs:
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.
 - **Account move** = `account_move::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`, which a switch to another debrid account sends): while a move waits for releases, it asks the new account for at most ten of them per run and settles those whose check has ended (`docs/modules/account_move.md`).
-- **Reading job** = `language_check::run_once` (every 15 minutes): it reads the sound and subtitle tracks, the codec and the picture of at most thirty files that nobody has read for them, and stores them.
+- **Reading job** = `language_check::run_once` (every 15 minutes): it reads the sound and subtitle tracks, with the format and the channels of the sound, the codec and the picture of at most thirty files that nobody has read for them, and stores them.
   It deletes and replaces nothing (`docs/modules/language_check.md`).
 
 The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run, the reading job's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy, file or stage, and an instant repair waits for the gate within its own 30 s bound.

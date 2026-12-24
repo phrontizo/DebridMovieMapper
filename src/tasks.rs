@@ -2326,6 +2326,8 @@ pub(crate) fn mirror_quality(
         codec: named.codec,
         picture: named.picture,
         hdr10_from_disc: named.hdr10_from_disc(),
+        sound: named.sound.format,
+        channels: named.sound.channels,
         ..crate::release::QualitySummary::of(&r)
     }
 }
@@ -2383,7 +2385,8 @@ pub(crate) struct Backfilled {
 /// quality from `observe`.
 ///
 /// A copy whose quality holds neither a codec nor a picture, whatever its torrent's origin, takes
-/// those the names state and keeps the rest: its quality was written before they were read.
+/// those the names state and keeps the rest: its quality was written before they were read. The same
+/// goes for the format of the sound and its channels, whether it has a codec or not.
 ///
 /// Each write is a compare-and-set on the files it names ([`Store::set_copy_qualities_if`]) or on
 /// the unread quality ([`Store::set_unread_quality_if`]), so a quality `observe` or an upgrade wrote
@@ -2482,10 +2485,13 @@ pub(crate) async fn backfill_owned_quality(
 }
 
 /// Whether [`backfill_owned_quality`] reads a copy whose quality is `stored` at all: one with
-/// none, whatever its torrent's origin, one with neither a codec nor a picture ([`lacks_kinds`]),
-/// and, in a torrent added directly (`heals`), one whose resolution or source tier is untagged.
+/// none, whatever its torrent's origin, one with neither a codec nor a picture ([`lacks_kinds`]) or
+/// nothing of its sound ([`lacks_sound`]), and, in a torrent added directly (`heals`), one whose
+/// resolution or source tier is untagged.
 fn may_backfill(stored: Option<&crate::release::QualitySummary>, heals: bool) -> bool {
-    stored.is_none_or(|q| lacks_kinds(q) || (heals && crate::points::tagged(q) != (true, true)))
+    stored.is_none_or(|q| {
+        lacks_kinds(q) || lacks_sound(q) || (heals && crate::points::tagged(q) != (true, true))
+    })
 }
 
 /// Whether `q` holds neither a codec nor a picture: every quality written before they were read
@@ -2495,12 +2501,18 @@ fn lacks_kinds(q: &crate::release::QualitySummary) -> bool {
     q.codec.is_none() && q.picture.is_none()
 }
 
+/// The same for the format of the sound and its channels.
+fn lacks_sound(q: &crate::release::QualitySummary) -> bool {
+    q.sound.is_none() && q.channels.is_none()
+}
+
 /// What [`backfill_owned_quality`] writes over `stored` from a copy's `reading`, or `None` when
 /// it writes nothing: the reading where there is no quality; in a torrent added directly
 /// (`heals`), a reading that tags an axis the stored quality left at 0 and untags none, keeping
 /// the stored `unverified` flag (`observe` sets it on a copy whose audio it could not check, and
 /// the heal fixes the axes, never that flag); and otherwise the stored quality with the codec and
-/// the picture of the reading, where it has neither and the reading has one.
+/// the picture of the reading, where it has neither and the reading has one, and with its sound and
+/// channels likewise.
 fn backfilled_quality(
     stored: Option<&crate::release::QualitySummary>,
     reading: crate::release::QualitySummary,
@@ -2519,12 +2531,17 @@ fn backfilled_quality(
             ..reading
         });
     }
-    (lacks_kinds(old) && !lacks_kinds(&reading)).then(|| crate::release::QualitySummary {
-        codec: reading.codec,
-        picture: reading.picture,
-        hdr10_from_disc: reading.hdr10_from_disc,
-        ..old.clone()
-    })
+    let mut new = old.clone();
+    if lacks_kinds(old) && !lacks_kinds(&reading) {
+        new.codec = reading.codec;
+        new.picture = reading.picture;
+        new.hdr10_from_disc = reading.hdr10_from_disc;
+    }
+    if lacks_sound(old) {
+        new.sound = reading.sound;
+        new.channels = reading.channels;
+    }
+    (new != *old).then_some(new)
 }
 
 /// The hashes of the records whose torrent looks gone from the provider: a `Verified` record of a
@@ -7178,6 +7195,24 @@ mod tests {
             (Some(Codec::Another), Some(Picture::Sdr)),
             "both from the file's name"
         );
+
+        // The sound and the channels too, each from the nearest name that gives it.
+        use crate::points::{Channels, Sound};
+        let sound = |torrent: &str, path: &str| {
+            let quality = quality(torrent, path);
+            (quality.sound, quality.channels)
+        };
+        let torrent = "Show S01 1080p WEB-DL DDP5.1 H.264";
+        let five_one = Some(Channels::FiveOne);
+        assert_eq!(
+            sound(torrent, "Show - S01E01.mkv"),
+            (Some(Sound::DdPlus), five_one)
+        );
+        assert_eq!(
+            sound(torrent, "Show - S01E01 AAC.mkv"),
+            (Some(Sound::Aac), five_one)
+        );
+        assert_eq!(sound("Show S01", "Show - S01E01.mkv"), (None, None));
     }
 
     /// `quality` with the codec `codec`.
@@ -7349,6 +7384,100 @@ mod tests {
                 ("fetched", &filled),
                 ("unread", &filled),
                 ("known", &has_its_codec),
+                ("silent", &before),
+            ] {
+                let rec = store.get_torrent(hash.into()).await.unwrap();
+                let held = match &rec.files {
+                    Files::Read(files) => files[0].quality.as_ref(),
+                    Files::Unread { quality, .. } => quality.as_ref(),
+                };
+                assert_eq!(held, Some(quality), "{hash}");
+            }
+        }
+    }
+
+    /// A quality 99f926c wrote has a codec and a picture and no sound: it takes the sound and the
+    /// channels from the names, once, and keeps the codec and the picture it has. One with neither
+    /// pair takes both.
+    #[tokio::test]
+    async fn the_backfill_gives_qualities_written_before_their_sound() {
+        use crate::points::{Channels, Codec, Picture, Sound};
+        let store = Store::in_memory();
+        let before = crate::release::QualitySummary {
+            codec: Some(Codec::H264),
+            picture: Some(Picture::Sdr),
+            unverified: true,
+            ..qs(720, 3_000)
+        };
+        let older = crate::release::QualitySummary {
+            codec: None,
+            picture: None,
+            ..before.clone()
+        };
+        let has_its_channels = crate::release::QualitySummary {
+            channels: Some(Channels::Stereo),
+            ..before.clone()
+        };
+        let name = "Film.2019.2160p.BluRay.HDR.x265.DTS-HD.MA.5.1.mkv";
+        let added = film_added_directly(603, name, Some(before.clone()));
+        let fetched = crate::torrents::fixtures::fetched(
+            &added.titles[0],
+            added.titles.clone(),
+            added.placed().unwrap().files,
+        );
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: vec![],
+                quality: Some(before.clone()),
+            },
+            ..fetched.clone()
+        };
+        let mut infos = Vec::new();
+        for (hash, name, rec) in [
+            ("added", name, added),
+            ("fetched", name, fetched),
+            ("unread", name, unread),
+            (
+                "older",
+                name,
+                film_added_directly(603, name, Some(older.clone())),
+            ),
+            (
+                "known",
+                name,
+                film_added_directly(603, name, Some(has_its_channels.clone())),
+            ),
+            (
+                "silent",
+                "Film.mkv",
+                film_added_directly(603, "Film.mkv", Some(before.clone())),
+            ),
+        ] {
+            store.put_torrent(hash.into(), rec).await.unwrap();
+            infos.push(listing_with(hash, "Film", &[(name, 2_000_000_000)]));
+        }
+        let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
+        let filled = crate::release::QualitySummary {
+            sound: Some(Sound::DtsHdMa),
+            channels: Some(Channels::FiveOne),
+            ..before.clone()
+        };
+        let filled_whole = crate::release::QualitySummary {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Hdr10),
+            ..filled.clone()
+        };
+        for written in [4, 0] {
+            let records = store.all_torrents().await;
+            let pass = backfill_owned_quality(&store, &records, &infos, &|| false).await;
+            let stopped = false;
+            assert_eq!(pass, Backfilled { written, stopped });
+            for (hash, quality) in [
+                ("added", &filled),
+                ("fetched", &filled),
+                ("unread", &filled),
+                ("older", &filled_whole),
+                ("known", &has_its_channels),
                 ("silent", &before),
             ] {
                 let rec = store.get_torrent(hash.into()).await.unwrap();

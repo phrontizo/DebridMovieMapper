@@ -44,11 +44,41 @@ A bare `web` word in a name with no other tag, such as `Charlotte's Web.mkv`, is
 `ReleaseInfo::source` stays the one all the names give, so such a result is a BluRay in Dolby Vision only.
 `NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
 
-`QualitySummary` holds the codec and the picture of a copy's names.
+`parse` also reads the format of the sound and its channels (`ReleaseInfo::sound` and `channels`, rules 35 and 36 of the points design).
+Nothing compares by them yet, and `Kinds` does not hold them.
+Each is `None` when the name does not say it (`a_name_gives_its_sound_and_channels`):
+
+| The name says | Sound |
+|---|---|
+| Atmos with `TrueHD` | `TrueHdAtmos` |
+| Atmos with one of the spellings of DD+, or `DDPA` | `DdPlusAtmos` |
+| Atmos with neither, `DD Atmos` among them | `TrueHdAtmos` from a BluRay or a Remux, `DdPlusAtmos` from any other source |
+| `DTS:X`, `DTS-X`, `DTSX` | `DtsX` |
+| `TrueHD` | `TrueHd` |
+| `DTS-HD MA`, `DTS-MA`, or `DTS-HD` alone | `DtsHdMa` |
+| `FLAC`, `ALAC`, `PCM`, `LPCM` | `Lossless` |
+| `DDP`, `DD+`, `EAC3`, `E-AC-3`, `Dolby Digital Plus` | `DdPlus` |
+| `DTS`, `DTS-ES`, `DTS-HD HRA` | `Dts` |
+| `AC3`, `AC-3`, `Dolby Digital`, or `DD` with channels after it | `Dd` |
+| `AAC`, `HE-AAC` | `Aac` |
+| `MP3`, `MP2`, `Vorbis`, `WMA`, `AC-4`, or `Opus` among the tags of its line or with channels after it | `Another` |
+
+A tag starts a word, and no letter follows it, so `HDTS` is no DTS and `DTS-HDChina` is DTS from a group.
+A name that gives several formats counts as the first in the order of `points::Sound`, which is that of the Settings page.
+
+The channels are two numbers right after a format (`DDP5.1`, `DDP5 1`, `TrueHD Atmos 7.1`), a number with `ch` (`6CH`, `5.1ch`), or two numbers on their own.
+Those on their own count only after the first resolution, source or codec tag of their line, with no letter or digit glued to them and no year beside them, so `Area 5.1`, `Show.S05.1of6` and `5.1.2024` give none.
+Neither do two numbers in front of a unit, such as the `5.1 GB` of a search result (`the_size_of_a_search_result_is_no_channel_count`).
+Of several counts the one after the format that counts is taken, and where that has none, the greatest in the name.
+
+The file's own name comes first, then its folders' and the release's, for the format and the channels each on its own (`the_sound_comes_from_the_nearest_name_that_gives_it`).
+`NamedSound::or` joins them: Atmos alone is of the format a farther name gives, and else the nearest source decides, as for Dolby Vision.
+
+`QualitySummary` holds the codec, the picture, the sound and the channels of a copy's names.
 `QualitySummary::of` takes them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
 `QualitySummary::of_candidate` is the quality a search result is compared at: that of `of`, or of the file when DMM read the release before.
 A record never holds it, so what a record says stays what the names say.
-A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
+A quality written before the codec and the picture were read has neither, and one written before the sound was read has neither format nor channels; the quality backfill fills both pairs (`tasks.md`).
 `hdr10_from_disc` says that the picture is `DolbyVisionWithHdr10` for the disc of the release alone, with no name that mentions HDR.
 The record keeps it, since a file of that release whose own name says WEB is `DolbyVisionOnly`.
 A record without it counts as one whose name mentions HDR, and the build before ignores it.

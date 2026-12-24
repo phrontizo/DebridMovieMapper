@@ -11,7 +11,7 @@ A save that lands in the middle of an `acquire` does not change that call's pref
 `probe_file` and `audio_unchecked`, which the upgrade engine calls, take the prefs from the caller, so a pass probes under the configuration it started with.
 Whenever a probe gives tracks, `verify_file` stores them with the file's listed size (`Store::put_reading`) before it judges them, so the checks of `observe`, of the upgrade's staging and of a pick each leave a reading, also for a release they then reject (`a_fetch_check_stores_what_it_read`, `a_staged_upgrade_rejected_for_its_sound_stores_what_was_read`).
 A probe that fails stores nothing, and a reading that cannot be stored is logged and changes no verdict (`a_reading_that_cannot_be_stored_changes_no_verdict`).
-The video the probe read with the tracks is stored with them.
+The video the probe read with the tracks is stored with them, and so are the format and the channels of each sound track, so a file a check read is not read again for either.
 `read_tracks` reads and stores the tracks and the video of a library file for the reading job, and judges nothing (`language_check.md`).
 It resolves the file once and probes it once, and answers a `TrackRead` (`reading_a_library_file_stores_it_and_tells_a_busy_service_from_no_answer`).
 A file in which nothing could be parsed is `Unparsed`, and nothing is stored for it: the job stores that through `store_unparsed` once three runs in a row got that answer.

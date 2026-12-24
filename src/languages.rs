@@ -8,7 +8,7 @@ use crate::acquire::{audio_unchecked, lang_req};
 use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::error::AppError;
-use crate::points::Picture;
+use crate::points::{Channels, Picture, Sound};
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
     Verify, Video,
@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// or a file moved to another title needs no new read (rule 14).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Reading {
-    /// When the tracks were read. A later read that finds the same ones and adds the video leaves
-    /// it (`Store::put_reading`).
+    /// When the tracks were read. A later read that finds the same ones and adds the video or their
+    /// sound leaves it (`Store::put_reading`).
     pub at: u64,
     /// The file's size, which with its name finds the file again in another debrid service's list.
     pub bytes: u64,
@@ -40,6 +40,11 @@ pub struct Reading {
     /// ([`files_to_see`]), and its tracks stay valid meanwhile (rule 16 of the points design).
     #[serde(default)]
     pub video: Option<Video>,
+    /// The tracks were read for the format and the channels of the sound too. `false` when the file
+    /// was read before DMM read them: the job reads it once more, as for the picture (rule 39 of
+    /// the points design). A track read for them may still say neither.
+    #[serde(default)]
+    pub sound_read: bool,
 }
 
 /// Every stored reading: by lowercased hash, then path. `None` is a row that does not decode: its
@@ -128,18 +133,20 @@ pub fn files_to_read<'a>(
     copies
 }
 
-/// The files of `record` that the reading job still has to read for their picture (rule 16 of the
-/// points design): each file placed as a film or on an episode whose container the probe can parse,
-/// in a `Verified` record that counts, that `stored`, the readings of the torrent, hold no reading
-/// of or one with no video. The one copy of a torrent DMM fetched is among them. A file that is
-/// due for its languages ([`files_to_read`]) is too, and one read answers both.
+/// The files of `record` that the reading job still has to read for their picture or their sound
+/// (rules 16 and 39 of the points design): each file placed as a film or on an episode whose
+/// container the probe can parse, in a `Verified` record that counts, that `stored`, the readings of
+/// the torrent, hold no reading of or one with no video or not read for its sound. The one copy of
+/// a torrent DMM fetched is among them. A file that is due for its languages ([`files_to_read`]) is
+/// too, and one read answers all three.
 pub fn files_to_see<'a>(
     record: &'a TorrentRecord,
     stored: Option<&HashMap<String, Option<Reading>>>,
 ) -> Vec<&'a FileRecord> {
-    let video_of = |f: &FileRecord| stored?.get(&f.path)?.as_ref()?.video;
+    let reading_of = |f: &FileRecord| stored?.get(&f.path)?.as_ref();
+    let is_read = |f: &FileRecord| reading_of(f).is_some_and(|r| r.video.is_some() && r.sound_read);
     let mut copies = settled_copies(record);
-    copies.retain(|f| Container::from_name(&f.path).is_verifiable() && video_of(f).is_none());
+    copies.retain(|f| Container::from_name(&f.path).is_verifiable() && !is_read(f));
     copies
 }
 
@@ -173,6 +180,95 @@ pub fn judge(tracks: &[Track], req: &LangReq, language_unknown: bool) -> Standin
         Verify::Pass => Standing::Passed {
             stated: wanted_sound(req).is_none_or(|wants| states_one_of(tracks, &wants)),
         },
+    }
+}
+
+/// The sound track a file counts by ([`counted_track`]), and what it counts as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CountedTrack<'a> {
+    /// The track as it was read, so what it leaves out comes from the names.
+    pub track: &'a Track,
+    pub sound: Option<Sound>,
+    pub channels: Option<Channels>,
+}
+
+/// The sound track of `tracks` that counts for the file on the title `req` is for (rule 38 of the
+/// points design), or `None` when there is no sound track: the one with the most points of those
+/// that state a wanted language, and where none does, of those that state no language, and else of
+/// all. `named` is the format and the channels the file's names give, and `worth` says of a format
+/// and a channel count whether neither is on "Never" and how many points they have together. One
+/// that is allowed comes before any that is not, and the first of equal ones counts.
+///
+/// A track counts as what it says itself, and the names add what it leaves out (rule 37): its
+/// format or its channels where the file does not say them, and that TrueHD or DD+ is Atmos and DTS
+/// is DTS:X or DTS-HD MA. Where a track of the file has the format the names give, they speak of
+/// that one and say nothing of a track of another format.
+pub fn counted_track<'a>(
+    tracks: &'a [Track],
+    req: &LangReq,
+    named: (Option<Sound>, Option<Channels>),
+    worth: impl Fn(Option<Sound>, Option<Channels>) -> (bool, i64),
+) -> Option<CountedTrack<'a>> {
+    let (named_sound, named_channels) = named;
+    let of_the_named_format =
+        |t: &Track| t.format.is_some() && t.format.map(basic) == named_sound.map(basic);
+    let named_is_there = sound(tracks).any(of_the_named_format);
+    let counted = |track: &'a Track| {
+        let says_it = of_the_named_format(track) || !named_is_there;
+        let (sound, channels) = match track.format {
+            _ if !says_it => (track.format, None),
+            None => (named_sound, named_channels),
+            Some(format) => (Some(as_named(format, named_sound)), named_channels),
+        };
+        CountedTrack {
+            track,
+            sound,
+            channels: track.channels.and_then(Channels::of).or(channels),
+        }
+    };
+    let wants = wanted_sound(req);
+    let is_wanted = |t: &Track| {
+        let states_it = |wants: &Vec<String>| states_one_of(std::slice::from_ref(t), wants);
+        wants.as_ref().is_none_or(states_it)
+    };
+    let states_none = |t: &Track| !names_a_language(t);
+    let best_of = |looked_at: &dyn Fn(&Track) -> bool| {
+        let of_these = sound(tracks).filter(|t| looked_at(t)).map(counted);
+        of_these.reduce(|best, next| {
+            let worth = |t: &CountedTrack| worth(t.sound, t.channels);
+            if worth(&next) > worth(&best) {
+                next
+            } else {
+                best
+            }
+        })
+    };
+    best_of(&is_wanted)
+        .or_else(|| best_of(&states_none))
+        .or_else(|| best_of(&|_| true))
+}
+
+/// The basic format of `sound`, which is as much as a file says of it as a rule.
+fn basic(sound: Sound) -> Sound {
+    match sound {
+        Sound::TrueHdAtmos => Sound::TrueHd,
+        Sound::DdPlusAtmos => Sound::DdPlus,
+        Sound::DtsX | Sound::DtsHdMa => Sound::Dts,
+        basic => basic,
+    }
+}
+
+/// What a track of `format`, as the file says it, counts as when its names say `named`: a kind of
+/// the same basic format, and never another. A name that says Atmos may mean either format that
+/// has it, since one that gives no format is read by its source.
+fn as_named(format: Sound, named: Option<Sound>) -> Sound {
+    let is_atmos = matches!(named, Some(Sound::TrueHdAtmos | Sound::DdPlusAtmos));
+    match (basic(format), named) {
+        // The kinds of DTS stand in the order in which one says more than the next.
+        (Sound::Dts, Some(named)) if basic(named) == Sound::Dts => format.min(named),
+        (Sound::TrueHd, _) if is_atmos => Sound::TrueHdAtmos,
+        (Sound::DdPlus, _) if is_atmos => Sound::DdPlusAtmos,
+        _ => format,
     }
 }
 
@@ -293,7 +389,7 @@ struct JudgedFile {
 
 /// Put the kinds of a file on `quality`, the file's own or its release's: for the codec and the
 /// picture what was read from it, `video`, then what its path says, `named`, and the release's last
-/// (rules 14 and 15 of the points design).
+/// (rules 14 and 15 of the points design). The sound is that of the names alone.
 fn put_kinds(quality: &mut QualitySummary, named: NamedKinds, video: Video) {
     let named = named.or(NamedKinds::of_quality(quality));
     quality.codec = video.codec.or(named.codec);
@@ -302,6 +398,8 @@ fn put_kinds(quality: &mut QualitySummary, named: NamedKinds, video: Video) {
         Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
         read => read.or(named.picture),
     };
+    quality.sound = named.sound.format;
+    quality.channels = named.sound.channels;
     if quality.resolution == 0 {
         quality.image_resolution = video.resolution();
     }
@@ -1406,6 +1504,7 @@ pub(crate) mod fixtures {
             kind,
             language: (code != "?").then(|| code.trim_end_matches('*').to_string()),
             assumed: code.ends_with('*'),
+            ..Default::default()
         };
         sound
             .iter()
@@ -1427,6 +1526,7 @@ pub(crate) mod fixtures {
             tracks: mkv(sound, subtitles),
             searched_at: None,
             video: Some(Video::default()),
+            sound_read: true,
         }
     }
 
@@ -2504,6 +2604,10 @@ mod tests {
             })
         };
         let now = || Some(reading(&["eng"], &["eng"]));
+        let without_its_sound = |reading: Reading| Reading {
+            sound_read: false,
+            ..reading
+        };
         let pending = TorrentRecord {
             status: OwnedStatus::Pending,
             ..single(PATH)
@@ -2530,6 +2634,14 @@ mod tests {
             ("read before", single(PATH), vec![(PATH, before())], &[PATH]),
             ("a damaged row", single(PATH), vec![(PATH, None)], &[PATH]),
             ("read", single(PATH), vec![(PATH, now())], &[]),
+            // Read for its picture by 99f926c: it is read for its sound, which no comparison
+            // waits for.
+            (
+                "read but for its sound",
+                single(PATH),
+                vec![(PATH, now().map(without_its_sound))],
+                &[PATH],
+            ),
             ("an AVI", single("Film.avi"), vec![], &[]),
             ("a pending copy", pending, vec![], &[]),
             ("one only shown", shown, vec![], &[]),
@@ -2548,7 +2660,8 @@ mod tests {
             let waits = records[0].1.status == OwnedStatus::Pending;
             for file in judged.as_judged("a", &records[0].1).read_files() {
                 let quality = file.quality.as_ref().unwrap();
-                let is_due = waits || due.contains(&file.path.as_str());
+                let for_its_picture = case != "read but for its sound";
+                let is_due = waits || (for_its_picture && due.contains(&file.path.as_str()));
                 assert_eq!(quality.kinds_due, is_due, "{case}: {}", file.path);
             }
         }
@@ -2568,6 +2681,168 @@ mod tests {
             panic!("unread");
         };
         assert!(quality.unwrap().kinds_due);
+    }
+
+    /// Sound tracks of an MKV, each its language as [`mkv`] takes it, its format and its channels.
+    fn sound_tracks(tracks: &[(&str, Option<Sound>, u32)]) -> Vec<Track> {
+        let track = |(language, format, channels): &(&str, Option<Sound>, u32)| Track {
+            format: *format,
+            channels: (*channels > 0).then_some(*channels),
+            ..mkv(&[language], &[]).remove(0)
+        };
+        tracks.iter().map(track).collect()
+    }
+
+    /// What a file of a film made in English counts as, by the test's own points for the two rows:
+    /// `points` for a kind, and `None` for "Never". A kind it does not name has 0.
+    fn counted(
+        tracks: &[(&str, Option<Sound>, u32)],
+        named: (Option<Sound>, Option<Channels>),
+        sounds: &[(Sound, Option<i64>)],
+        channels: &[(Channels, Option<i64>)],
+    ) -> Option<(Option<Sound>, Option<Channels>)> {
+        fn of<K: PartialEq + Copy>(row: &[(K, Option<i64>)], kind: Option<K>) -> Option<i64> {
+            let set = row.iter().find(|(of, _)| Some(*of) == kind);
+            set.map_or(Some(0), |(_, points)| *points)
+        }
+        let worth = |s: Option<Sound>, c: Option<Channels>| {
+            let points = (of(sounds, s), of(channels, c));
+            let allowed = points.0.is_some() && points.1.is_some();
+            (allowed, points.0.unwrap_or(0) + points.1.unwrap_or(0))
+        };
+        let mut tracks = sound_tracks(tracks);
+        tracks.extend(mkv(&[], &["eng"]));
+        counted_track(&tracks, &title_in("en"), named, worth).map(|t| (t.sound, t.channels))
+    }
+
+    /// Rule 38 of the points design.
+    #[test]
+    fn the_wanted_track_with_the_most_points_counts_for_the_file() {
+        use Channels::{FiveOne, Mono, SevenOne, Stereo};
+        use Sound::{Aac, Dd, Dts, TrueHd};
+        let no_name = (None, None);
+        let is = |sound, channels| Some((Some(sound), Some(channels)));
+        let russian = ("rus", Some(TrueHd), 8);
+        let english = [("eng", Some(Dd), 2), ("eng", Some(Dts), 6)];
+        let more_for_dd = [(Dd, Some(9))];
+
+        // The review focus: a better track in a language nobody wants is no better.
+        let film = [russian, english[0]];
+        let best = [(TrueHd, Some(50)), (Dd, Some(-50))];
+        assert_eq!(counted(&film, no_name, &best, &[]), is(Dd, Stereo));
+        // The two rows are taken together, from one track.
+        let of = |sounds: &[_], channels: &[_]| counted(&english, no_name, sounds, channels);
+        assert_eq!(of(&more_for_dd, &[]), is(Dd, Stereo));
+        assert_eq!(of(&more_for_dd, &[(FiveOne, Some(10))]), is(Dts, FiveOne));
+        // Of equal ones the first, which most players take.
+        assert_eq!(of(&[], &[]), is(Dd, Stereo));
+
+        // The review focus: a track on "Never" beside one that is not, whatever the points.
+        let film = [("eng", Some(Dts), 6), ("eng", Some(Aac), 2)];
+        let never = [(Dts, None), (Aac, Some(-900))];
+        assert_eq!(counted(&film, no_name, &never, &[]), is(Aac, Stereo));
+        let never = [(FiveOne, None)];
+        assert_eq!(counted(&film, no_name, &[], &never), is(Aac, Stereo));
+        // With every one on "Never" the file is.
+        let never = [(Dts, None), (Aac, None)];
+        assert_eq!(counted(&film, no_name, &never, &[]), is(Dts, FiveOne));
+
+        // With no track that states the language, those that state none, an assumed one among them;
+        // then all of them.
+        let film = [russian, ("?", Some(Dd), 1), ("eng*", Some(Dts), 6)];
+        let most = [(TrueHd, Some(99)), (Dts, Some(9))];
+        assert_eq!(counted(&film, no_name, &most, &[]), is(Dts, FiveOne));
+        assert_eq!(counted(&film[..2], no_name, &most, &[]), is(Dd, Mono));
+        let film = [("ger", Some(Aac), 2), russian];
+        assert_eq!(counted(&film, no_name, &most, &[]), is(TrueHd, SevenOne));
+
+        assert_eq!(counted(&[], (Some(Dd), Some(Mono)), &[], &[]), None);
+        // A title that asks for no language takes every track.
+        let tracks = sound_tracks(&[("eng", Some(Dd), 2), russian]);
+        let worth = |s: Option<Sound>, _| (true, i64::from(s == Some(TrueHd)));
+        let counted = counted_track(&tracks, &title_in("xx"), no_name, worth).unwrap();
+        assert_eq!(counted.track, &tracks[1]);
+    }
+
+    /// Rule 37 of the points design: a name says of which kind of its format a track is, and
+    /// nothing else of a track that says its format.
+    #[test]
+    fn a_name_adds_to_a_track_only_what_the_file_leaves_out() {
+        use Channels::{FiveOne, SevenOne, Stereo};
+        use Sound::{
+            Aac, Another, Dd, DdPlus, DdPlusAtmos, Dts, DtsHdMa, DtsX, Lossless, TrueHd,
+            TrueHdAtmos,
+        };
+        for (format, name, counts_as) in [
+            (Some(TrueHd), TrueHdAtmos, TrueHdAtmos),
+            (Some(DdPlus), DdPlusAtmos, DdPlusAtmos),
+            (Some(Dts), DtsX, DtsX),
+            (Some(Dts), DtsHdMa, DtsHdMa),
+            (Some(DtsHdMa), DtsX, DtsX),
+            // Atmos of the other format, as a name that gives none is read by its source.
+            (Some(DdPlus), TrueHdAtmos, DdPlusAtmos),
+            (Some(TrueHd), DdPlusAtmos, TrueHdAtmos),
+            // The file knows better.
+            (Some(DdPlusAtmos), DdPlus, DdPlusAtmos),
+            (Some(DtsHdMa), Dts, DtsHdMa),
+            (Some(Dd), TrueHdAtmos, Dd),
+            (Some(Dd), DdPlus, Dd),
+            (Some(DdPlus), Dd, DdPlus),
+            (Some(TrueHd), DtsHdMa, TrueHd),
+            (Some(Aac), DtsX, Aac),
+            (Some(Another), Lossless, Another),
+            // The file says nothing.
+            (None, DtsHdMa, DtsHdMa),
+        ] {
+            let found = counted(
+                &[("eng", format, 2)],
+                (Some(name), Some(SevenOne)),
+                &[],
+                &[],
+            );
+            let expected = Some((Some(counts_as), Some(Stereo)));
+            assert_eq!(found, expected, "{format:?} named {name:?}");
+        }
+        let named = (Some(Dd), Some(FiveOne));
+        let found = counted(&[("eng", None, 0)], named, &[], &[]);
+        assert_eq!(found, Some(named));
+
+        // A name speaks of the track of its own format where the file has one: here the English
+        // track is no Atmos, and one that says nothing is not the Russian one.
+        let named = (Some(TrueHdAtmos), Some(SevenOne));
+        let russian = ("rus", Some(TrueHd), 8);
+        let found = counted(&[russian, ("eng", Some(DdPlus), 6)], named, &[], &[]);
+        assert_eq!(found, Some((Some(DdPlus), Some(FiveOne))));
+        let found = counted(&[russian, ("eng", None, 0)], named, &[], &[]);
+        assert_eq!(found, Some((None, None)));
+
+        // The points are asked for what a track counts as, so a name can lift one over another.
+        let film = [("eng", Some(DdPlus), 6), ("eng", Some(TrueHd), 6)];
+        let points = [(DdPlus, Some(5)), (TrueHd, Some(1)), (TrueHdAtmos, Some(9))];
+        let found = counted(&film, (Some(TrueHdAtmos), None), &points, &[]);
+        assert_eq!(found, Some((Some(TrueHdAtmos), Some(FiveOne))));
+    }
+
+    /// Rule 36 of the points design: the sound of a file's own name comes before its release's, and
+    /// a file whose name says nothing has the release's.
+    #[test]
+    fn a_quality_holds_the_sound_of_the_nearest_name() {
+        let release = QualitySummary {
+            sound: Some(Sound::Dts),
+            channels: Some(Channels::FiveOne),
+            ..quality(false).unwrap()
+        };
+        for (path, sound) in [
+            ("Show.S01E01.mkv", (Sound::Dts, Channels::FiveOne)),
+            ("Show.S01E01.AAC2.0.mkv", (Sound::Aac, Channels::Stereo)),
+        ] {
+            let read = super::file_quality(&release, path, None);
+            let judged = as_read(path, release.clone(), None);
+            for quality in [read, judged] {
+                let found = (quality.sound.unwrap(), quality.channels.unwrap());
+                assert_eq!(found, sound, "{path}");
+            }
+        }
     }
 
     /// An admin's decision to keep a file is about its languages. Its kinds are as read.
@@ -2723,9 +2998,11 @@ mod tests {
                     kind: TrackKind::Audio,
                     language: Some("eng".into()),
                     assumed: false,
+                    ..Default::default()
                 }],
                 searched_at: None,
                 video: None,
+                sound_read: false,
             }
         );
     }

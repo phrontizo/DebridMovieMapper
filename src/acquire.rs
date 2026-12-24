@@ -9725,6 +9725,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9805,6 +9806,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9919,6 +9921,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9985,6 +9988,7 @@ mod tests {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
                     assumed: false,
+                    ..Default::default()
                 }]))),
                 st.clone(),
             );
@@ -10065,6 +10069,7 @@ mod tests {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
                     assumed: false,
+                    ..Default::default()
                 }]))),
                 st.clone(),
             );
@@ -10112,6 +10117,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -11381,6 +11387,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("rus".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -11436,6 +11443,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12433,6 +12441,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("fra".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12480,6 +12489,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12885,6 +12895,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -14881,6 +14892,7 @@ mod tests {
             kind: crate::probe::TrackKind::Audio,
             language: Some("fra".into()),
             assumed: false,
+            ..Default::default()
         }])));
         let (provider, validator) = corrected_copy_checked(
             &st,
@@ -17060,6 +17072,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
         } else {
             vec![]
@@ -17328,6 +17341,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -17538,6 +17552,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );

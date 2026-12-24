@@ -10649,6 +10649,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
             assumed: false,
+            ..Default::default()
         }])))
     }
 
@@ -13152,6 +13153,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
             assumed: false,
+            ..Default::default()
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -13368,6 +13370,7 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
         )
         .await;
@@ -13463,6 +13466,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
             assumed: false,
+            ..Default::default()
         }])));
         let app = app_with_prober(scraper, provider, store.clone(), prober);
 
@@ -13860,6 +13864,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
             assumed: false,
+            ..Default::default()
         }])));
         app_with_prober(scraper, provider, store.clone(), prober)
     }
@@ -40729,6 +40734,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("ita".into()),
             assumed: false,
+            ..Default::default()
         }])));
         let app = app_with_prober(
             Arc::new(MockScraper {
@@ -41439,6 +41445,7 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }

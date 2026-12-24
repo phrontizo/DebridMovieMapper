@@ -50,7 +50,7 @@ The rest can be rebuilt.
 `episode_plans` holds what the episode monitor last planned to fetch for each listed show, and its next run writes it again.
 `numbering` holds each show's translation between the search's episode numbers and TMDB's, and the reconcile job reads a show with no row again.
 It was added without a schema bump too.
-`file_languages` holds the sound and subtitle languages read from each file, also added without a schema bump; a file with no row, or whose row does not decode, counts as unread.
+`file_languages` holds the sound and subtitle languages read from each file, with the picture and the format and channels of the sound, also added without a schema bump; a file with no row, or whose row does not decode, counts as unread.
 `titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
 `stuck_since` keeps since when each unfinished torrent has been stuck, so a restart does not start the time again; losing it starts every stuck torrent's time again from the next listing.

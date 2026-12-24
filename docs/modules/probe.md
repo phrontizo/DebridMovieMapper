@@ -52,3 +52,47 @@ Every element and box is read within its parent, and each step moves on by at le
 `Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 2,000 high is 2160p, 2,300 or 1,400 is 1440p, 1,700 or 1,000 is 1080p, 1,100 or 700 is 720p, 900 or 560 is 576p, and less is 480p.
 A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_size_gives_the_resolution`).
 `Video` is stored with a reading, so the rule about renamed fields and variants holds for it too, and for `points::Codec` and `points::Picture`.
+
+## The sound
+
+Each sound `Track` has the `format` and the `channels` its container gives, read from the same bytes (rule 37 of the points design, `an_mkv_says_the_format_and_the_channels_of_its_sound`, `an_mp4_says_the_format_and_the_channels_of_its_sound`).
+Either is `None` where the container does not say it, and for every other track.
+As with the video, the headers of the stream itself are not read, so an MKV never says Atmos or DTS:X, and seldom DTS-HD MA.
+
+In an MKV the format is the `CodecID`:
+
+| `CodecID` | Format |
+|---|---|
+| `A_TRUEHD` | `TrueHd` |
+| `A_EAC3` | `DdPlus` |
+| `A_AC3` and its variants | `Dd` |
+| `A_DTS/LOSSLESS` | `DtsHdMa` |
+| `A_DTS` and its other variants | `Dts` |
+| `A_AAC` and its variants | `Aac` |
+| `A_FLAC`, `A_ALAC`, `A_PCM/…`, `A_MLP`, `A_TTA1`, `A_WAVPACK4` | `Lossless` |
+| `A_MS/ACM`, `A_QUICKTIME` | not said, since another field holds it |
+| any other | `Another` |
+
+The channels are the `Channels` element of `Audio`, and 1 when `Audio` leaves it out, which is its default.
+A track with no `Audio` element says nothing of them.
+
+In an MP4 the format is the type of the first sample entry of `stsd`:
+
+| Entry | Format | Channels |
+|---|---|---|
+| `ac-3` | `Dd` | the coding mode in `dac3` |
+| `ec-3` | `DdPlus`, or `DdPlusAtmos` when `dec3` has the flag for it | the coding mode in `dec3`, with the further channels it names |
+| `mp4a` | `Aac`, or what the object type in `esds` says: `Dd`, `DdPlus`, `Dts`, or `Another` for MP3 | the AAC configuration in `esds` |
+| `dtsc`, `dtse`, `dtsh` | `Dts` | the entry |
+| `dtsl` | `DtsHdMa` | the entry |
+| `dtsx`, `dtsy` | `DtsX` | the entry |
+| `mlpa` | `TrueHd` | the entry |
+| `alac`, `fLaC` and those of PCM | `Lossless` | the entry |
+| any other, such as `Opus` | `Another` | the entry |
+
+Where such a box is missing or does not say them, the channels are the entry's own.
+A count of 2 there says nothing for a track of any format but `Lossless` and `Another`, because many programs write 2 for all of them.
+An entry of QuickTime's second layout is read without its boxes, and one of the third without channels either.
+
+Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).
+Both are stored with the track, so the rule about renamed fields and variants holds for `points::Sound` too (`a_stored_track_may_lack_its_sound`).
