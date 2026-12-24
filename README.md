@@ -563,6 +563,7 @@ The page answers at once, and the picked release's line under "What the library 
 A pick of the copy the library already holds is checked where it is, so its line says it is being checked from the start.
 A pick that passed says the same until DMM swaps it in.
 DMM checks a picked release as it checks any other, and swaps it in only when it passes; after that, the upgrade engine never replaces it with one of the releases that ranked above it when you picked.
+A better copy that is or comes into your account beside a pick is not deleted for it. Once a release turns up that could replace the pick, DMM fetches nothing but plays that better copy, and the pick ends, unless the copy is of a release that ranked above the pick when you picked.
 If the pick fails, the title's page says why for seven days, and the library keeps the copy it had.
 A release that only a kind marked "Never" keeps out can still be picked with "Pick anyway": DMM fetches it and replaces it once a release of kinds you allow turns up.
 A release that holds several seasons cannot be picked.

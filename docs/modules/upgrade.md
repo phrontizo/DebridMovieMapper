@@ -67,8 +67,14 @@ The swap writes the slot, and with that the pick has ended (`store.md`), also wh
 When the debrid service fails to delete the picked copy, the release found ranks above it and keeps the slot, and a later scan deletes the picked copy as the duplicate (`a_pick_whose_delete_fails_once_goes_with_the_next_scan`, `a_pick_that_can_never_be_deleted_costs_one_add`).
 On the film path the picked copy alone sets the bar, and the swap replaces the pick and every copy that is no upgrade on it.
 A better copy, such as one in a set that rule 40 keeps for another film, does not set the bar and is not replaced.
-It stays beside the new copy, though, and once the swap has ended the pick, dedup would remove the new copy if the better one ranks at least as high.
-So a release that would lose to a copy above the pick is not staged ("Nothing is staged that dedup would remove again", below), and the pick keeps its slot (ruling 13 of the releases plan, `the_pick_is_judged_against_its_own_score`).
+When a release turns up that may replace a pick and a better copy is in the library already, nothing is fetched and that copy takes the slot (rule 12 of the points design, `give_to_a_better_copy`, `the_pick_is_judged_against_its_own_score`, `a_better_copy_takes_the_slot_of_a_pick_when_a_release_may_replace_it`).
+The film path, both episode phases, a pack in place of a pack and consolidation ask so once they have a release that improves on the pick and that it did not pass over.
+So a pick ends no sooner than when the release itself would have replaced it.
+The copy is the one the selection repoint would choose if nobody had picked (`selection::better_copy_than_the_pick`), and it must be checked, of no ruled-out kind and not of a release the pick passed over.
+A copy nobody has read, an unchecked one, a dub, one with the wrong sound, one turned away and one on "Never" take no slot, and the release is judged as if they were not asked (`no_other_copy_takes_the_slot_of_a_pick`).
+The write ends the pick, and dedup then deletes the picked copy as the duplicate.
+Of a picked pack only the pick of that episode ends: the pack stays for the others.
+The pick of an episode other than the one it was made on can end on the first day, for a release the list of that one never held, as it could before (`the_pick_of_one_episode_of_a_pack_ends_for_a_release_its_list_never_held`).
 Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`, `a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade`).
 While the cached file lists cannot be read, nothing is staged (`may_stage`, `no_pick_is_replaced_while_the_file_lists_cannot_be_read`).
 The per-episode phases already judge an episode at the copy its slot names, which is the pick.
@@ -91,9 +97,10 @@ A picked pack goes as any other pack does: whole for a pack that covers it ("A p
 It stays in the account for an episode that nothing found may take, and serves that one alone (`a_picked_pack_on_never_is_replaced_though_it_stays_for_another_episode`, `a_pack_found_that_falls_short_for_one_episode_costs_no_file_of_it`).
 No scan gives a slot back to a copy of a ruled-out kind while an allowed one holds it, so a picked copy that could not be deleted costs one add in all (`a_picked_pack_on_never_that_stays_gets_no_slot_back`, `a_consolidation_of_picks_on_never_whose_deletes_fail_is_made_once`).
 The pick passed over every release the list ranked, so it stays while only those are allowed, while the candidate is not ready, and when it fails its probe (`a_pick_on_never_stays_while_every_allowed_release_was_passed_over`, `a_pick_on_never_stays_while_the_candidate_is_not_ready`, `a_pick_on_never_stays_when_the_candidate_fails_its_probe`).
-Its replacement costs no better copy: another copy of the film goes with it only where the new one makes it redundant, and no release is staged that such a copy would make redundant itself (`a_pick_of_a_resolution_on_never_costs_no_better_copy_beside_it`).
-Another copy of a ruled-out kind goes with it (`another_copy_on_never_is_pruned_with_the_pick`), and so does an allowed copy that is worse than the release (`a_pick_on_never_beside_an_allowed_copy_is_replaced_with_it`).
-Dedup still keeps the picked copy and deletes an allowed one beside it, as for any pick, until the pass finds a release (`a_pick_of_a_resolution_on_never_goes_once_beside_an_allowed_copy`).
+Its replacement costs no better copy: another copy of the film goes with it only where the new one makes it redundant, and beside any allowed copy no release is staged, since that copy takes the slot (`a_pick_of_a_resolution_on_never_costs_no_better_copy_beside_it`).
+Another copy of a ruled-out kind goes with it (`another_copy_on_never_is_pruned_with_the_pick`).
+Every allowed copy beside such a pick would serve before it, so dedup keeps each of them, and the best takes the slot once a release turns up (`a_pick_of_a_resolution_on_never_goes_once_beside_an_allowed_copy`).
+Where that release is worth the step over the copy, the copy is upgraded on a later pass as any other.
 A picked pack that serves an episode's slot and is on "Never" holds back no single, where an allowed one does for its points (`a_pick_on_never_serving_an_episode_does_not_hold_back_a_singleton`, `a_singleton_s_upgrade_moves_no_slot_off_a_better_2160p_copy`).
 When the picks cannot be read, the pass visits no title.
 The steps that go on without them (`decided_if_read`) then read the tables no more that pass, so the warning is not repeated at each, while a title's visit still reads them again (`a_pass_whose_picks_cannot_be_read_warns_once`).
@@ -246,6 +253,7 @@ So a set stays while another kept title needs a copy it holds (`after_a_swap_a_s
 Two replaced sets that hold the only copies of another kept film both stay (`two_replaced_sets_holding_another_kept_film_both_stay`).
 One more torrent stays (ruling 26): one added directly whose files are still unread, unless a cached file list of it shows a single feature-length video, since the scan has not yet said what else it holds (rule 50).
 So it stays when its cached file list shows more than one, as a set the schema step carried as one film's record does (`a_hand_added_set_with_unread_files_stays_after_its_films_swap_and_goes_once_read`), when the cache holds no list of it (`a_hand_added_torrent_with_unread_files_and_no_cached_list_stays_and_goes_once_read`), and when no list of it can be read: the read of the cache fails (`Store::try_all_infos`) or its row does not decode (`a_hand_added_torrent_with_unread_files_stays_when_its_cached_file_list_cannot_be_read`).
+One whose files are read and that lists a video its record does not know is treated the same way until the scan has placed the video (`tasks::lists_an_unknown_file`, `a_hand_added_torrent_that_lists_an_unknown_film_stays_until_the_scan_placed_it`).
 Once the scan has read its files the carve-out no longer holds, and the film's next swap, or dedup, removes it when nothing kept needs it.
 `prunable_after_swap` reads the records and the lists afresh (`a_film_listed_while_the_pass_runs_keeps_its_set`), and takes the kept titles from `keeping::kept_titles`.
 A torrent serves only as dedup counts it (`tasks::serving_torrents`): listed `downloaded`, not hidden by the instant repair, with a cached file list that shows a video, so a copy nothing can play never lets a set holding a playable one go (`a_replaced_set_stays_while_the_other_copy_of_its_kept_film_is_hidden_by_a_repair`, `a_replaced_set_stays_while_the_other_copy_of_its_kept_film_lists_no_video`).
@@ -325,6 +333,7 @@ A file of a pack added by hand whose episode has no slot counts as served by the
 In a pack DMM fetched, every file whose episode has no slot and no other copy counts as served (ruling 77 of the points plan).
 The slot can have named a single that dedup deleted because the pack's file was better, and the slot went with it (`an_episode_of_a_fetched_pack_whose_slot_went_with_a_single_is_upgraded`).
 At its end a pass says once how many ruled-out copies it found nothing for, among the titles it visited (`log_never`, `a_pass_says_how_many_ruled_out_copies_have_nothing_to_replace_them`).
+A copy is not counted while a release its search found could not be judged, or a release or pack that may replace it waits for its turn (`a_copy_whose_release_waits_for_its_turn_is_not_one_with_nothing_to_replace_it`; the turns are described below).
 
 **A release whose check never answers is passed over** (ruling AL of the unread-files plan).
 A check that gives no answer ends a film's visit, and an episode's search, so the releases below it would never be tried and the release would be added and deleted on every pass.
@@ -336,7 +345,9 @@ The log of a pick put off for a day gives that answer by its status alone (`the_
 A 401, a 402, a 429 and an add that never reached the service count nothing, and nor does a 403 to a lookup (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
 A 403 to an add can be about the release or about the account.
 It counts once the pass ends, and only when the debrid service took another add of that pass (`note_what_failed`, ruling 98 of the points plan, `a_refusal_counts_as_a_fault_in_a_pass_that_took_another_add`).
-A pack refused so in place of a pack with a file of a ruled-out kind is not asked for in its place again for a week, since the search for each of the old pack's files would find it again on another day (`a_refused_pack_is_tried_once_a_week_though_the_weeks_are_spread`).
+A release refused so in place of a copy of a ruled-out kind is not asked for in its place again for a week, whether it is a film, a single episode or a pack (`note_a_refusal`, `a_refused_release_waits_a_week_in_place_of_a_copy_on_never`).
+For a pack that also covers the search for each of the old pack's files, which would find it again on another day (`a_refused_pack_is_tried_once_a_week_though_the_weeks_are_spread`).
+In place of an allowed copy it is asked for on every pass.
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
 
@@ -351,7 +362,7 @@ What a release staged as a pack was found to hold stays in `PACKS_FOUND`, `NOT_S
 `rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
 An add counts as refused for a 4xx by the account move's test (`provider::refused_for_the_release`), and the next release is tried (`a_release_whose_add_is_refused_is_passed_over_for_a_week`).
 A 402 is left out here, though the move takes it for a refusal of the release, since it can be about the account.
-After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered for the week (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`).
+After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered for the week (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`), except after a 403 in place of a copy of a ruled-out kind (above).
 A fault that passes says nothing of a release: no lookup after the add was answered, its files could not be selected, it is still being looked up, or it lists no files (`UpgradePass::faulted`, `a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
 Such a release is not staged again in the visit, and the next pass tries it afresh, until it has met such a fault on three passes (`UNANSWERED`, above).
 A release that lists files and no video among them is no such fault, whatever its status: it is passed over for the title for the week (`a_release_with_no_video_is_not_staged_again_for_a_week`).
@@ -374,7 +385,7 @@ Every episode the old pack serves has to gain at least the step at its own file,
 When one does not, the episodes go one at a time (`a_pack_with_one_better_file_goes_one_episode_at_a_time`).
 Phase (2) asks this with what its search for the sample found, so it costs no search of its own.
 It asks only when the swap could delete the pack (`may_replace_whole`) and every file the pack serves was read, is kept by nobody and is due a search.
-A file of a ruled-out kind counts in its week too: it is not searched for, and it is among the files the new pack must improve on, since the weeks of a pack's files can start on different days (`a_pack_whose_files_wait_from_different_days_is_still_replaced_whole`).
+A file of a ruled-out kind and an unchecked one count in their week too: neither is searched for, and both are among the files the new pack must improve on, since the weeks of a pack's files can start on different days (`a_pack_whose_files_wait_from_different_days_is_still_replaced_whole`, `an_unchecked_file_in_its_week_does_not_hold_its_pack_back`).
 An episode whose slot names another copy in the account does not hold the pack back and keeps its slot (`serves_the_rest_elsewhere`, ruling 53 of the points plan, `a_pack_beside_a_better_single_is_replaced_whole`).
 The swap then deletes the old pack only when its own file of that episode is worth no more than a copy left ("The languages of a replaced copy", above).
 One the pack does not serve for any other reason does (`an_episode_left_out_for_another_reason_keeps_the_pack`).
@@ -447,6 +458,9 @@ A release that is tried leaves the queue, and if it fails again it joins at the 
 One that had a place and did not ask for it leaves the queue too, provided the pass visited its title to the end.
 If the pass ended before that title or put it off, the release keeps its turn (`one_whose_title_was_not_looked_at_keeps_its_place`).
 A show is not visited to the end when one of its searches failed, or when an episode was given up with releases left to try, as after a check that gave no answer (`UpgradePass::cut_short`, ruling 146 of the points plan, `an_episode_whose_better_release_never_answers_gets_the_turn_of_its_good_one`, `a_show_whose_search_fails_keeps_the_turns_of_its_releases`).
+A place that was not asked for is kept once for such a visit, and given up at the second (`Turns::were_cut_short`).
+Its release may no longer be offered, and the show would be searched whole on every pass until the entry lapsed (`a_show_whose_search_always_fails_is_searched_whole_on_two_passes_only`).
+A visit none of whose searches was answered does not count, so an outage of the search costs no release its turn (`a_release_keeps_its_turn_while_the_search_is_down`).
 Its cursor is stamped all the same.
 In a pack, the sample does not stand for the other files while a release of the show has a place it was not asked for yet: each of them is searched for, as if the sample had found something (ruling 150 of the points plan, `a_pack_is_searched_past_its_sample_only_when_its_show_has_a_place`).
 Otherwise the good release of a later episode would lose its turn each time the sample's own release was out for the week, and wait for its 30 days to end (`a_good_release_for_a_late_episode_of_a_pack_gets_its_turn`).
@@ -464,13 +478,19 @@ So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at l
 A consolidation pack that ranks no higher than singles that all stay can do this.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
 Before the film pass, phases (1) and (2), a swap of one pack for another and consolidation stage a candidate, they ask whether it would last (`foresee`, `Foreseen::lasts`).
+Phase (2) asks it for an episode whose file in the pack has the wrong sound too, since another torrent can hold that episode in the right sound at more points (`a_wrong_sound_is_not_replaced_beside_a_better_copy`).
+They ask about one candidate at a time and stop at the first that would last, and the runtime gets its thread back before each question.
+The question looks only at the torrents that share a film or episode with the candidate, and at those that share another with one of them, and so on (`LibraryNow::around`), since dedup compares no other torrent with it.
 The question puts the candidate in the library as if it was staged and swapped in, and runs dedup's own planner on that (`undone_by_dedup`), as the swap asks it again once the candidate is staged (below).
 So the answer is what dedup would do, whatever stands beside the copy that is replaced (`the_question_before_staging_answers_as_dedup_does`).
 A candidate dedup would delete is not staged, and that is logged at debug.
 It counts at its release's quality, or at its file's where DMM read it before, capped by the file the search result names.
-Its languages are not known yet, so it is taken to pass and to state a wanted language.
+It has its own hash, so a tie at equal points falls as dedup would decide it (`a_tie_is_decided_by_the_hash_of_the_release`).
+It has the size the search gives, shared over its episodes where that is the size of a whole pack, so a clip in another torrent is seen as one (`a_clip_beside_the_other_copy_holds_no_release_back`).
+Its languages are not known yet, so it is taken to pass and to state a wanted language, unless DMM read the release before and knows that it states none (`languages::may_state_the_language`).
 A dub by its name and a copy that states no language therefore hold nothing back, since dedup lets neither cost such a release (`a_dub_or_a_copy_of_no_stated_language_holds_no_replacement_back`).
 One that turns out to state none is dropped after its check when dedup would then delete it, and remembered for a week.
+After that week its reading answers the question, so it is not staged again while the copy that stays is there (`a_release_known_to_state_no_language_is_not_staged_again`).
 Nor does a copy hold it back that is turned away for the film or episode, is an open pick's, has the wrong sound or is unchecked (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`, `a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
 A copy whose file nobody has read yet counts as one that will pass, in every phase: dedup would delete the candidate once the file was read, so the visit waits for the read.
 The film pass names the torrents the swap would replace, those the candidate makes redundant among them, phase (1) the singleton, phase (2) the pack when nothing else needs it, and a swap of one pack for another the old pack.
@@ -481,6 +501,7 @@ When a table dedup judges by cannot be read, dedup deletes nothing, and any cand
 The question deletes nothing, so it takes no lock: the swap asks again under `AppState::redundant_removal`.
 A visit knows the languages of a release only once it is staged, so `apply_upgrade` asks again between the check and the swap, for a film, a single episode and a pack replaced whole, and consolidation asks the same once its pack is recorded (`judge_the_swap`, ruling V of the unread-files plan).
 `undone_by_dedup` runs dedup's own planner on the library as the swap would leave it, with the new copy's files placed as the scan will place them (`LibraryNow`).
+A film's other videos are among them, beside the film, since dedup judges no torrent that lists a video its record does not know (`an_extra_beside_a_staged_film_does_not_hide_that_dedup_would_delete_it`).
 When dedup would delete the new copy for one that stays, the release is rolled back and the next one is tried (`a_release_dedup_would_remove_again_is_dropped_before_the_swap_and_remembered`, `a_release_dropped_before_its_swap_is_followed_by_the_next_in_the_same_pass`, `the_release_after_a_dropped_one_is_tried`).
 That happens when a better copy arrives in the account while the release is checked, or when the file read is worse than the release's name says and a copy that stays is better than it.
 The engine remembers the dropped release for a week, or until DMM restarts or the points change (`AcquisitionEngine::upgrade_was_undone`), and does not blacklist it, since a title with no copy may take it.

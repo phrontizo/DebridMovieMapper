@@ -45,6 +45,11 @@ A torrent takes part only when its record counts, is **settled** (`Verified`), h
 A `Pending` acquisition, a hidden, not-downloaded or file-less copy, a record whose files are unread (rule 25) and one that is only shown are never removed, and none of them counts as serving a film or an episode, so none can displace a playable copy.
 Nor does a copy of a release whose corrections row does not decode, which the tree does not serve (ruling 10, `corrections.md`): `dedup_owned` reads the corrections and leaves those releases out of what serves (`dedup_leaves_out_a_copy_whose_corrections_row_does_not_decode`).
 When it cannot read the corrections table at all, it plans nothing that pass and logs at warn, as when the records or the lists cannot be read (`dedup_plans_nothing_while_the_corrections_table_cannot_be_read`).
+A record can differ from what its torrent lists, as when a repair re-added the torrent with other files while TMDB was down (`dedup_judges_no_torrent_by_a_file_that_is_gone_while_tmdb_is_down`).
+A torrent that lists a video file its record does not know counts as one whose files are unread, so it is not removed and costs no copy its place (`lists_an_unknown_file`).
+That ends once the scan has read its files again and placed the video (see the refresh below, `a_video_a_read_record_does_not_know_is_placed_once_and_the_worse_copy_goes`).
+Where every listed file is known and the best one the record holds of a film or an episode is no longer listed, the torrent's copy of that film or episode costs no other copy its place (`a_file_no_longer_listed_costs_no_copy_its_place`).
+The file that is gone still protects the torrent.
 Copies are compared per film and per episode (rule 28), each at the rank of the file the torrent serves it from: a film's copy (rule 11), and for an episode the file `selection::episode_file` gives, which the slots and the upgrade pass's show phases read too (`selection.md`).
 Where a torrent holds an episode in several files, another copy makes it redundant only when it serves the episode at least as well as each of them (`a_pack_is_not_deleted_for_a_copy_between_its_two_files_of_an_episode`).
 So a pack stays while one of them is unread, and while its slot is about to move from one to the other.
@@ -58,7 +63,7 @@ The rank (`points.md`) orders by a kind an admin ruled out, then the points, the
 A copy serves a film or an episode at least as well as another when its rank is the same or better and it is no dub unless the other is one too.
 Neither of the two may still have to be read for its picture (rule 19 of the points design): such a file makes no copy redundant and is made redundant by none (`dedup_waits_for_both_files_to_be_read`).
 A copy with no recorded quality counts as such a file.
-Only the points wait so: a copy with the wrong sound, one turned away and one beside a picked copy are redundant at once, as far as the languages allow (`a_copy_with_the_wrong_sound_does_not_wait`).
+Only the points wait so: a copy with the wrong sound and one turned away are redundant at once, as far as the languages allow (`a_copy_with_the_wrong_sound_does_not_wait`).
 A dub is a file tagged only with audio languages other than the title's, by the selection repoint's audio-language test (`selection::copy_tags_wrong_audio` under `selection::title_audio_prefs`, i.e. `AUDIO_LANGUAGE` resolved from any record of the title that records its languages).
 So a right-language copy is never deleted in favour of a better-ranked dub.
 A file whose stored tracks state a wanted language is no dub, whatever its name says (`tracks_that_state_the_language_outweigh_a_name_that_says_rus`).
@@ -102,7 +107,11 @@ A copy turned away for its film or episode serves it worse than any other copy, 
 It stays beside a copy nobody has read, and when it passed also beside one that did not, or that states no wanted language where it does.
 A torrent turned away for something it holds is still no candidate while a `selection` slot names it, so it serves until the repoint has moved its slots to replacements that passed their checks (`a_copy_marked_bad_stays_until_a_replacement_serves_its_slot`).
 It stays while it holds the only copy of another kept episode or title, as any torrent does (`a_pack_bad_for_one_episode_stays_while_it_is_the_only_copy_of_another_kept_episode`, `a_set_turned_away_stays_while_another_kept_title_needs_it`).
-The copy a live mark names for a slot serves that film or episode better than any other copy, so every other copy of it is redundant, and the marked torrent is never a candidate (`a_picked_copy_is_kept_over_a_better_one`, `dedup_keeps_the_picked_copy_and_deletes_the_better_one`).
+The copy a live mark names for a slot holds it, and the marked torrent is never a candidate.
+It makes every other copy redundant that would not serve before it if there were no pick (rule 12 of the points design, `WeighedCopy::would_serve_before_the_pick`).
+That is asked as the selection repoint asks it: a dub, a copy with the wrong sound, one turned away and one with no more points go, and a better one stays (`dedup_deletes_no_copy_that_is_better_than_the_pick_beside_it`).
+A copy nobody has read may still turn out to be better, so it stays until it is read, and so does every copy beside a pick whose own file is still to be read.
+A better copy stays also when the pick passed it over (`dedup_keeps_the_picked_copy_and_the_better_one`).
 A mark on a copy turned away for its slot, or on a file with the wrong sound, counts for nothing.
 A torrent with a file an admin keeps is never a candidate, and the kept file makes no other copy redundant (rules 34 and 35 of the unread-files design, `the_torrent_of_a_kept_file_is_never_removed_nor_makes_another_redundant`).
 The copy of an open pick (a request that has not failed, decision 20 of the releases plan) serves nothing in dedup, as a `Pending` copy does, so it is neither removed nor makes the copy it is to replace redundant before the pick job swaps it in (`a_copy_of_an_open_pick_is_never_removed`).
@@ -110,6 +119,7 @@ When any of those tables cannot be read, nothing is planned that pass and a warn
 The stored readings are one of those tables, since a dub DMM fetched counts as passed without its reading; one that does not decode leaves its file unread, which makes nothing redundant (`a_reading_that_cannot_be_read_deletes_nothing`).
 Nothing is planned, and no dry run logged, for a day after a language setting or the points changed (rule 14 of that design, `dedup_removes_nothing_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
 One line at info level then says until when, and again only after a restart or when another change puts the end off (`dedup_says_once_until_when_it_waits_after_a_changed_setting`).
+It says that no duplicate is deleted before then, or with `DEDUP_REMOVE_DUPLICATES` off that none is looked for (`dedup_that_removes_nothing_says_until_when_it_looks_for_no_duplicate`).
 A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`fresh_dedup_groups`: an upgrade swap may be in flight) is left out of the plan, dry-run log included, until the window passes.
 Where dedup prefers the old copy it would otherwise delete the just-staged one while the swap prunes the old one, losing both: a release an admin picked that has fewer points, or a consolidation pack that loses less than the step for an episode.
 The swap also re-checks that the staged copy is still owned before it prunes (`upgrade::prune_behind_staged`).
@@ -238,7 +248,11 @@ A repair replacement in that state goes to the batch with the listing the tick r
 A listed `downloaded` torrent whose cached listing shows no emittable video file (TorBox can report a finished torrent with `files: null`, and the listing is otherwise fetched once per id) is shown with nothing placed and has its files fetched again by `refresh_fileless_infos`, before new torrents are placed.
 The first fetch comes `FIRST_INFO_REFRESH_AFTER` (5 min) after the scan loop first notices the torrent (the schedule is in memory, so a restart notices them all again), then again `INFO_REFRESH_AFTER` (1 h) after every fetch that fails or still finds none, at most `MAX_INFO_REFRESHES_PER_TICK` (10) per tick.
 A fresh list with an emittable video file replaces the cached one (seen state plus the listing cache), and the torrent's files are placed from it with what its record holds as known (rule 16): a placed file keeps its placement, a file new to the list is placed, and a record writes the result through `Store::replace_files` or `Store::place_unread`.
-A refresh TMDB can't place (its search failed, or the tick's breaker is already set) changes nothing: the torrent stays file-less and is tried again after `TMDB_RETRY_AFTER`.
+The refresh also takes a torrent whose record's files are read and that lists a video the record does not know, after a restart too.
+A move from Real-Debrid to TorBox can leave one, and so can a release added again with all its files.
+Its known files keep their placements and what a person decided about them (`a_video_placed_later_leaves_what_a_person_decided_of_the_known_file`), and a video TMDB has no match for is placed on nothing, so the torrent leaves the refresh (`many_records_that_lack_a_listed_video_are_read_again_a_few_a_tick`).
+A release whose corrections row does not decode is not read again for it.
+A refresh TMDB can't place (its search failed, or the tick's breaker is already set) changes nothing: the torrent is shown as before and is tried again after `TMDB_RETRY_AFTER`.
 Once a refresh succeeds, the VFS shows the torrent and the mirror can record it.
 A cached list with files is never swapped for an empty one, and a list that comes back empty leaves every placement as it was (`a_lapsed_file_list_keeps_the_placements`).
 A torrent with no record that DMM removed within the listing's lag is not refreshed until the lag has passed, so its files are not placed afresh (`a_torrent_dmm_just_removed_is_not_placed_afresh_when_its_files_come_back`).
@@ -257,6 +271,7 @@ A torrent kept out is not shown, placed from its file names or cached, and the t
 `observe` still sees the full listing, and dedup deletes every listed id of a hash it removes but judges only copies in the tick's data.
 The tick takes the repair replacements (`take_repair_replacements`) before the listing and puts them back (`RepairManager::restore_repair_replacements`, where an entry recorded since the take wins) when it is skipped for a failed or suspect listing, so the next tick still reuses the repaired torrent's placements.
 A repair replacement is the same hash under a new id: the tick reads its file list again and places it with what the record, or the scan's memory of the old id, holds as known (rule 16), so a placed file keeps its placement, a file new to the list is placed, and a list that comes back empty changes nothing (`a_repair_replacement_keeps_its_placements`, `a_file_that_appears_later_is_placed_then`).
+When TMDB cannot be asked about a file new to the list, the replacement is shown with the placements known, and the refresh places the file later (`dedup_judges_no_torrent_by_a_file_that_is_gone_while_tmdb_is_down`).
 A replacement with no record that DMM removed within the listing's lag is shown as the scan remembers it, and nothing of it is placed afresh (`a_repair_replacement_of_a_torrent_dmm_just_removed_is_not_placed_afresh`).
 Then the same-hash duplicate deletion (`dedup_torrents_by_hash`) keeps the first `downloaded` torrent listed per hash (the newest) and deletes the other `downloaded` torrents with that hash.
 It is not governed by `DEDUP_REMOVE_DUPLICATES`, runs only once first-start setup is finished, and is gated on `all_idle`; a torrent id listed twice in one listing (a page-boundary repeat) is skipped, never deleted; both provider clients already drop such repeats (`rd_client::drop_repeated_ids`), so this skip is a second guard.

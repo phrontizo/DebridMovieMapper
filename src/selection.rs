@@ -2378,6 +2378,74 @@ pub(crate) fn plan_slots(
     (creations, repoints)
 }
 
+/// The move that gives `slot`, which a live pick holds, to a better copy in another torrent, when a
+/// release turned up that may replace the pick (rule 12 of the points design): the one
+/// [`plan_selection_repoints`] would make if nobody had picked the copy the slot serves. The copy
+/// must be checked, of no ruled-out kind, and not of a release the pick passed over. `None` when
+/// there is none, when no live pick holds the slot, or in the day in which no slot moves.
+pub(crate) fn better_copy_than_the_pick(
+    records: &[(String, TorrentRecord)],
+    selection: &[(String, SelectionEntry)],
+    present: &[&TorrentInfo],
+    prefs: &crate::config::QualityPrefs,
+    tables: &DecidedTables,
+    slot: &str,
+) -> Option<SlotRepoint> {
+    let key = parse_slot(slot)?;
+    let of_the_slot: Vec<_> = (selection.iter())
+        .filter(|(named, _)| named == slot)
+        .cloned()
+        .collect();
+    let held = &of_the_slot.first()?.1.hash;
+    let decided = tables.decided();
+    let refused = decided.refuses(held, key.tmdb, key.episode);
+    if tables.settling || refused || !decided.picked(slot, held) {
+        return None;
+    }
+    let passed_over = &tables.picks.get(slot)?.passed_over;
+    let kind = match key.is_movie {
+        true => crate::scraper::MediaKind::Movie,
+        false => crate::scraper::MediaKind::Series,
+    };
+    let of_the_title: Vec<_> = (records.iter())
+        .filter(|(_, rec)| rec.holds(kind, key.tmdb))
+        .cloned()
+        .collect();
+    let mut picks = tables.picks.clone();
+    picks.remove(slot);
+    let unpicked = Decided {
+        picks: &picks,
+        ..decided
+    };
+    let mut present: Vec<&TorrentInfo> = (present.iter().copied())
+        .filter(|t| {
+            t.hash.eq_ignore_ascii_case(held)
+                || !passed_over.iter().any(|h| h.eq_ignore_ascii_case(&t.hash))
+        })
+        .collect();
+    loop {
+        let plan = plan_selection_repoints(&of_the_title, &of_the_slot, &present, prefs, unpicked);
+        let to = plan.into_iter().next()?;
+        let hash = to.to.hash.clone();
+        if hash.eq_ignore_ascii_case(held) {
+            return None;
+        }
+        let record = of_the_title
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(&hash));
+        let quality = record.and_then(|(h, rec)| {
+            let rec = tables.judged.as_judged(h, rec);
+            let files = rec.read_files().iter();
+            let file = { files }.find(|file| file.path == to.to.file_path)?;
+            served_quality(file.quality.as_ref(), &file.path)
+        });
+        if quality.is_some_and(|q| !q.unverified && !points::is_ruled_out(&q, prefs)) {
+            return Some(to);
+        }
+        present.retain(|t| !t.hash.eq_ignore_ascii_case(&hash));
+    }
+}
+
 /// The episodes of the show `tmdb` whose slot [`plan_slots`] moves onto, or makes on, a file that
 /// has not the wrong sound. The upgrade pass leaves the wrong sound of such an episode to the
 /// scan's repoint and searches for no replacement of it (ruling X of the unread-files plan).
