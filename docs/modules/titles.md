@@ -2,9 +2,10 @@
 
 The details of a title that the UI shows, cached from TMDB.
 `TitleRecord` holds the title, year, show status (`None` for a movie), overview, poster path, IMDB id, episode count (every regular episode TMDB lists, `None` for a movie) and `fetched_at`.
-It also holds how many of a show's regular episodes have aired (`aired_episode_count`, see `tmdb_client.md`), the season of its last episode to air with whether more of that season is to come and whether TMDB lists the season after it (`last_season`, a `tmdb_client::LastSeason`), a show's next episode (`tmdb_client::NextEpisode`: season, episode and air date), the YouTube id of the title's trailer, and `details_version`.
-Those five are `#[serde(default)]`, and so is `LastSeason::next_season_listed`, so a row written before them reads with none of them and needs no schema step.
-`details_version` is `TITLE_DETAILS_VERSION` (4) in a record fetched from TMDB, 3 in a row fetched before TMDB's next season was read, 2 in one fetched before the last season, 1 in one fetched before the aired count, and 0 in an older row and in a record made without a fetch.
+It also holds how many of a show's regular episodes have aired (`aired_episode_count`, see `tmdb_client.md`), the season of its last episode to air with whether more of that season is to come and whether TMDB lists the season after it (`last_season`, a `tmdb_client::LastSeason`), a show's next episode (`tmdb_client::NextEpisode`: season, episode and air date), the YouTube id of the title's trailer, the TMDB collection a film is in (`collection`, a `tmdb_client::CollectionRef`: its id and name), and `details_version`.
+Those six are `#[serde(default)]`, and so is `LastSeason::next_season_listed`, so a row written before them reads with none of them and needs no schema step (`a_row_written_before_the_field_reads_with_no_collection`).
+The record holds nothing else of the collection, whose films are asked of TMDB when they are needed (`TmdbClient::collection`).
+`details_version` is `TITLE_DETAILS_VERSION` (5) in a record fetched from TMDB, 4 in a row fetched before a film's collection was read, 3 in one fetched before TMDB's next season was read, 2 in one fetched before the last season, 1 in one fetched before the aired count, and 0 in an older row and in a record made without a fetch.
 A title's page says from the last season and the next episode which season of a running show is coming (`ui.md`).
 The pages count a user's watched episodes out of the aired count, while the list rules' finished estimate keeps the episode count (`watchlist::show_probably_finished_from`).
 `Store` keeps one record per title in the `titles` table (see `store.md`).
