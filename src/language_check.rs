@@ -41,8 +41,9 @@ const WAIT_SECS: u64 = 86_400;
 const RETRIES_PER_RUN: u32 = 2;
 
 /// For how long after a busy answer a file that had more than [`TRIES_BEFORE_A_WAIT`] of them goes
-/// behind every other. Then it has a try again, so one that is always busy ends a run in an hour,
-/// and one that was asked for while the service was throttling is read soon after.
+/// behind every other. Then it has a try again, so one that was asked for while the service was
+/// throttling is read soon after. Each further busy answer doubles it, up to [`WAIT_SECS`], so that
+/// several files that are always busy do not end every run.
 const BUSY_SECS: u64 = 3_600;
 
 /// For how long a file has to give no answer before the job's log line counts it (ruling 72 of the
@@ -116,7 +117,12 @@ impl Tries {
     /// ([`unread`]).
     fn is_too_busy(&self, hash: &str, path: &str, now: u64) -> bool {
         let tried = self.of(hash, path);
-        tried.busy > TRIES_BEFORE_A_WAIT && now.saturating_sub(tried.busy_at) < BUSY_SECS
+        let Some(further) = tried.busy.checked_sub(TRIES_BEFORE_A_WAIT + 1) else {
+            return false;
+        };
+        let doubled = 2u64.saturating_pow(further);
+        let waits = BUSY_SECS.saturating_mul(doubled).min(WAIT_SECS);
+        now.saturating_sub(tried.busy_at) < waits
     }
 
     /// Whether the file is waiting out the day after its last try with no answer.
@@ -234,8 +240,8 @@ pub(crate) fn due_files(
 ///
 /// The ones due for their sound alone come after all these, also after one that waited out the day
 /// after its last try. Only a file that was busy again and again goes among them, by its tries, for
-/// an hour after the last time ([`Tries::is_too_busy`]): it would end every run before it reached
-/// them.
+/// an hour or more after the last time ([`Tries::is_too_busy`]): it would end every run before it
+/// reached them.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -974,13 +980,14 @@ mod tests {
             assert_eq!(due[2] == languages, busy == 4, "busy {busy} times: {due:?}");
         }
 
-        // It gets a try before the sound an hour after its last busy answer, however many it had,
-        // so it blocks a run in an hour and does not wait for the whole backlog.
-        for _ in 0..3 {
-            given.now += 3_599;
-            assert_eq!(given.due()[2], languages);
+        // It gets a try before the sound an hour after its last busy answer, and each further one
+        // doubles the time, up to a day. So it does not wait for the whole backlog, and several
+        // files that are always busy do not end every run.
+        for hours in [1, 2, 4, 8, 16, 24, 24] {
+            given.now += hours * 3_600 - 1;
+            assert_eq!(given.due()[2], languages, "{hours} hours");
             given.now += 1;
-            assert_eq!(given.due()[2], sound);
+            assert_eq!(given.due()[2], sound, "{hours} hours");
             given.tries.note_busy("cc", &languages, given.now);
         }
     }

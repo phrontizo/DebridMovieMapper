@@ -33,7 +33,8 @@ Within each group a file with fewer busy answers and tries with no answer comes 
 A file due for its languages with `TRIES_BEFORE_A_WAIT` (3) of them goes behind the files due for their picture, also once it has waited out its day.
 Neither ever goes behind the files due for their sound alone for tries with no answer, however many of those are left (`a_file_that_waited_out_its_day_comes_before_those_due_for_their_sound_alone`).
 One that was busy more than three times goes among them for `BUSY_SECS` (an hour) after its last busy answer, since it would end every run before they are reached.
-Then it is tried before them again, so a file that is always busy ends one run in an hour, and one that was asked for while the service was throttling waits an hour at most.
+Then it is tried before them again, and each further busy answer doubles the time, up to a day.
+So one that was asked for while the service was throttling waits an hour, and several files that are always busy soon end few runs.
 A file that never answers, or is always busy, can therefore end a few runs early and not keep the pictures unread (ruling 16 of the points plan, `a_file_that_is_always_busy_does_not_keep_the_pictures_unread`).
 
 ## A run

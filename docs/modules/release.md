@@ -68,7 +68,9 @@ The `X` of a codec written apart, as in `DTS.X.264`, makes no DTS:X.
 A format can also be a word of the title, as in `The.DTS.Story.2019` or `Atmos.2020`.
 So where a year or an episode comes after it on its line, it counts only when one also comes before it, or a resolution, source or codec tag does, or when it stands in brackets or has channels right after it (ruling 4 of the plan for sound and channels).
 A title with no year and no episode after it, such as `The.DTS.Story`, therefore gives DTS, which ends once the file is read.
-A real format with the year after it, as in `Movie.Name.AC3.DVDRip.2005.avi`, is lost.
+A year or an episode that comes after such a tag says nothing of the title, so `Movie.Name.AC3.DVDRip.2005.avi` gives DD (ruling 4, as extended).
+A real format with the year straight after it, as in `Movie.Name.AC3.2005.DVDRip.avi`, is lost.
+`a_path_gives_the_sound_its_names_have` holds names of many shapes.
 `Opus` is a word too common for that and always needs such a tag before it, or channels after it.
 
 A name that gives several formats counts as the first in the order of `points::Sound`, which is that of the Settings page.

@@ -536,9 +536,10 @@ static YEAR_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[ .-](?:(?:19|20)\d{2}(?:[^0-9p]|$)|\d{2}(?:[^0-9a-z]|$))").unwrap()
 });
 // Two digits after them that are no day but a depth or a rate (`5.1 10-bit`, `5.1 60 fps`,
-// `5.1 23.976`). `24.720p` is a day and a resolution.
+// `5.1 23.976`). The rates with a part after the point are 23.976, 29.97 and 59.94, and `24.10bit`
+// is a day and a depth.
 static NO_DAY_AFTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ .-]\d{2}(?:[ .-]?(?:bit|fps)|\.\d{2,3}(?:[^0-9pi]|$))").unwrap()
+    Regex::new(r"^[ .-]\d{2}(?:[ .-]?(?:bit|fps)|\.9\d{1,2}(?:[^0-9pi]|$))").unwrap()
 });
 // What makes them another number than the channels: a year, or the word before them.
 static ANOTHER_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -557,7 +558,8 @@ fn is_among_tags(lower: &str, at: usize) -> bool {
 
 /// Whether a format at the byte `at` of the (lowercased) name/description is no word of the title,
 /// as it is in `The.DTS.Story.2019` and `Atmos.2020`: no year and no episode comes after it on its
-/// line, or one comes before it, or a tag does, or it stands in brackets. So a title with neither
+/// line before a tag does, or one comes before it, or a tag does, or it stands in brackets. So a
+/// title with neither
 /// (`The.DTS.Story`) gives its word as a format, which ends once the file is read, while a file
 /// that never is (`Film.AC3.DVDRip.avi`) keeps its real one.
 fn is_past_the_title(lower: &str, at: usize) -> bool {
@@ -565,7 +567,9 @@ fn is_past_the_title(lower: &str, at: usize) -> bool {
     let before = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
     let after = after.lines().next().unwrap_or_default();
     let in_brackets = before.rfind(['[', '(']) > before.rfind([']', ')']);
-    !TAGS_START_RE.is_match(after)
+    // What comes after a tag is no part of the title, and says nothing of it.
+    let follows_a_tag = |m: regex::Match| QUALITY_TAG_RE.is_match(&after[..m.start()]);
+    TAGS_START_RE.find(after).is_none_or(follows_a_tag)
         || in_brackets
         || TAGS_START_RE.is_match(before)
         || is_among_tags(lower, at)
@@ -3590,8 +3594,10 @@ mod tests {
                 (Some(DdPlusAtmos), None),
             ),
             ("Movie.Name.DTS-X.2160p.mkv".into(), (Some(DtsX), None)),
-            // The year or the episode comes last, so the format reads as the title's.
-            ("Movie.Name.AC3.DVDRip.2005.avi".into(), none),
+            // A tag before the year or the episode ends the title. With none between them the
+            // format reads as the title's.
+            ("Movie.Name.AC3.DVDRip.2005.avi".into(), (Some(Dd), None)),
+            ("Movie.Name.AC3.2005.DVDRip.avi".into(), none),
             ("Show.AAC.S01E05.mkv".into(), none),
             ("The.DTS.Story.2019.1080p.WEB.x264-GRP".into(), none),
             ("Flac.2019.1080p.WEB.x264-GRP".into(), none),
@@ -3611,6 +3617,8 @@ mod tests {
             ("Show 1080p WEB 5.1.24".into(), none),
             ("Show 1080p WEB 5.1.24 x264".into(), none),
             ("Show.1080p.WEB.5.1.24.720p".into(), none),
+            ("Show.1080p.WEB.5.1.24.10bit".into(), none),
+            ("Show.1080p.WEB.5.1.24.264".into(), none),
             // A depth or a rate after the channels is no day.
             (
                 "Movie 2020 WEB H264 5.1 10-bit".into(),
@@ -3662,6 +3670,74 @@ mod tests {
             let r = parse(&raw("Torrentio\n1080p", description, "h", None));
             assert_eq!(r.channels, sound, "{description}");
         }
+    }
+
+    /// Paths of many shapes, read as a file of the library is: each of its names by itself.
+    #[test]
+    fn a_path_gives_the_sound_its_names_have() {
+        use Channels::{FiveOne, SevenOne};
+        use Sound::{Aac, Another, Dd, DdPlusAtmos, Dts, DtsHdMa, DtsX, Lossless, TrueHdAtmos};
+        let format = |sound| (Some(sound), None);
+        let five_one = (None, Some(FiveOne));
+        #[rustfmt::skip]
+        let paths = [
+            // No year before the format, and one after a tag.
+            ("Movie Name DTS-HD MA 1080p BluRay 2019.mkv", format(DtsHdMa)),
+            ("Movie.Name.Atmos.2160p.WEB-DL.2020.mkv", format(DdPlusAtmos)),
+            ("Movie Name AAC 480p.mkv", format(Aac)),
+            ("Movie Name FLAC BD 1080p.mkv", format(Lossless)),
+            ("Movie.Name.MP3.avi", format(Another)),
+            ("Movie.Name.AC3.avi", format(Dd)),
+            ("Movie.Name.AC3/Movie.avi", format(Dd)),
+            ("[Grp] Show - 05 (AAC).mkv", format(Aac)),
+            ("Show - 05 - FLAC 1080p.mkv", format(Lossless)),
+            ("Show 5x01 DTS.mkv", format(Dts)),
+            ("Show.Season.1.DTS.1080p/Show.E01.mkv", format(Dts)),
+            ("Show.E05.AAC.720p.mkv", format(Aac)),
+            ("BDRemux.DTS-HD.MA.Film.mkv", format(DtsHdMa)),
+            ("Film.UHD.TrueHD.Atmos.mkv", format(TrueHdAtmos)),
+            ("Film.HDTV.AC3.avi", format(Dd)),
+            ("Film.DVDRip.AC3.avi", format(Dd)),
+            ("Film.DVD9.AC3.mkv", format(Dd)),
+            ("Film.HDRip.AC3.avi", format(Dd)),
+            ("Film.SATRip.AC3.avi", format(Dd)),
+            ("Film.DVDScr.AC3.avi", format(Dd)),
+            ("Film.Open.Matte.DTS.1080p.mkv", format(Dts)),
+            ("Фильм (2019) DTS.mkv", format(Dts)),
+            // Channels on their own.
+            ("Film 2019 1080p WEB H264 5.1 10-bit.mkv", five_one),
+            ("Film 2019 1080p WEB H264 5.1 24fps.mkv", five_one),
+            ("Film 2019 1080p WEB H264 5.1 60 fps.mkv", five_one),
+            ("Film.2019.1080p.BluRay.x265.5.1.10.bit.mkv", five_one),
+            ("Film 2019 1080p x264 5.1 23.976.mkv", five_one),
+            ("Film 2019 Part 1080p 5.1.mkv", five_one),
+            // DTS beside a codec or another format.
+            ("Film.2019.1080p.BluRay.DTS.X.HEVC.mkv", format(DtsX)),
+            ("Film.2019.1080p.BluRay.DTS.X.265.mkv", format(Dts)),
+            ("Film.2019.1080p.BluRay.DTS-X.264.mkv", format(Dts)),
+            ("Film.2019.1080p.BluRay.DTS:X.H.264.mkv", format(DtsX)),
+            (
+                "Film.2019.1080p.BluRay.TrueHD.7.1.Atmos.DTS-HD.HRA.mkv",
+                (Some(TrueHdAtmos), Some(SevenOne)),
+            ),
+            ("Film.2019.1080p.BluRay.DTS.DTS-HD.MA.mkv", format(DtsHdMa)),
+            ("Film.2019.1080p.BluRay.FLAC.DTS.mkv", format(Lossless)),
+            (
+                "Film.2019.1080p.BluRay.DTS-HD.MA.5.1.AC3-GRP/Film.2019.1080p.AC3.mkv",
+                (Some(Dd), Some(FiveOne)),
+            ),
+            // A word of the title.
+            ("Film.EC3.2019.1080p.mkv", (None, None)),
+        ];
+        let mut misread = Vec::new();
+        for (path, sound) in paths {
+            let named = NamedKinds::of_path(path).sound;
+            let found = (named.format, named.channels);
+            if found != sound {
+                misread.push(format!("{path}: {found:?} and not {sound:?}"));
+            }
+        }
+        assert!(misread.is_empty(), "{misread:#?}");
     }
 
     /// Each line of a search result is read by itself: a format on a line of its own, with no year
