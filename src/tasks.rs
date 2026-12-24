@@ -3600,8 +3600,8 @@ pub(crate) fn plan_dedup(
 ///
 /// Copies are compared as [`plan_dedup`] compares them under `decided`: a copy turned away for what
 /// it holds serves it worse than any other copy, a live mark's copy serves its slot better than any
-/// that would not serve before it without the pick, an open pick's copy serves nothing, and the languages of the two files come before their
-/// quality.
+/// that would not serve before it without the pick, an open pick's copy serves nothing, and the
+/// languages of the two files come before their quality.
 pub(crate) fn needed_torrents(
     records: &[(String, crate::torrents::TorrentRecord)],
     kept: &std::collections::HashSet<crate::keeping::TitleKey>,
@@ -3660,7 +3660,9 @@ pub(crate) struct AfterTheSwap<'a> {
 /// ([`WeighedCopy::serves_at_least_as_well_as`], ruling W): a far worse copy that happens to be there
 /// costs no checked one. A copy left is one of a counting `Verified` record outside `replaced`, not
 /// turned away for the film or the episode, whose torrent is the staged one, or is there to serve
-/// and no open pick's. The hashes are lowercased.
+/// and no open pick's. One the staged copy makes redundant takes no place either, since the next
+/// scan deletes it: whether one copy may cost another does not carry over, as the last check of
+/// [`dedup_owned`] says. The hashes are lowercased.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3791,6 +3793,15 @@ pub(crate) fn irreplaceable_torrents(
             left.push((staged, copies_of(&hash, rec, !staged)));
         }
     }
+    // Whether the staged copy makes `new` redundant, another copy left of the same film or episode.
+    let goes_for_the_staged = |copy: &CopyOf, new: &[WeighedCopy]| {
+        let staged = left.iter().filter(|(staged, _)| *staged);
+        let mut staged = staged.filter_map(|(_, copies)| copies.get(copy)).flatten();
+        staged.any(|staged| {
+            let mut new = new.iter();
+            staged.serves && new.all(|new| !new.protects_its_torrent_from(staged))
+        })
+    };
     let replaceable = |copy: &CopyOf, old: &[WeighedCopy]| {
         let slot = slots.get(copy.slot().as_str());
         let is_moved = slot.is_some_and(|entry| is_staged(&entry.hash));
@@ -3808,6 +3819,7 @@ pub(crate) fn irreplaceable_torrents(
             };
             copies.get(copy).is_some_and(|new| {
                 !new.is_empty()
+                    && (*staged || !goes_for_the_staged(copy, new))
                     && new
                         .iter()
                         .all(|new| old.iter().all(|old| takes_the_place(new, old)))
@@ -4047,10 +4059,10 @@ impl WeighedCopy {
     /// Otherwise it does when both files were read for their picture (rule 19 of the points design),
     /// its rank is the same or better, it is no copy DMM cannot check beside a checked one that a
     /// slot would not leave for it (ruling 37 of the points plan,
-    /// [`crate::points::Weight::makes_redundant`]), and it is no dub unless `mine` is one too. A `mine` turned
-    /// away or with the wrong sound ranks below every other copy, and with the wrong sound it is
-    /// worse than any dub, except in the day after a file of a torrent added by hand was read with
-    /// it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
+    /// [`crate::points::Weight::makes_redundant`]), and it is no dub unless `mine` is one too. A
+    /// `mine` turned away or with the wrong sound ranks below every other copy, and with the wrong
+    /// sound it is worse than any dub, except in the day after a file of a torrent added by hand was
+    /// read with it ([`WeighedCopy::newly_wrong`]): then no copy serves as well.
     fn serves_at_least_as_well_as(&self, mine: &WeighedCopy) -> bool {
         let wrong_sound = mine.standing == crate::languages::Standing::WrongSound;
         let ranks_as_high = self.weight.makes_redundant(&mine.weight);

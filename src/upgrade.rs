@@ -4914,29 +4914,37 @@ enum PickedSlot {
     BeingRead,
 }
 
-/// Rule 12 of the points design, asked when a release turned up that may replace the live pick of
-/// `slot`, a slot of the title `title`: when a better copy is in the library already, that copy
-/// takes the slot ([`crate::selection::better_copy_than_the_pick`]), so nothing has to be fetched.
-/// The write ends the pick, and the next scan may delete the picked copy as its duplicate; a picked
-/// pack stays for its other episodes. Held under `AppState::redundant_removal`, so that dedup does
-/// not delete the copy in between. The slot stays when anything it goes by cannot be read.
+/// Rule 12 of the points design, asked when the releases `found` turned up, which may replace the
+/// live picks of `slots`, slots of the title `title`: where a better copy is in the library already,
+/// that copy takes the slot ([`crate::selection::better_copy_than_the_pick`]), so nothing has to be
+/// fetched. A pick made while the pass ran stays, and so does one that now passes over each of
+/// `found`. The write ends the pick, and the next scan may delete the picked copy as its duplicate; a
+/// picked pack stays for its other episodes. Held under `AppState::redundant_removal`, so that dedup
+/// does not delete the copy in between, and no pick is swapped in. The slots stay when anything it
+/// goes by cannot be read. Gives [`PickedSlot::Given`] when one of them was given, and
+/// [`UpgradePass::was_given`] tells which.
 async fn give_to_a_better_copy(
     app: &UpgradePass<'_>,
     title: &crate::keeping::TitleKey,
-    slot: &str,
+    slots: &[String],
+    found: &[release::ReleaseInfo],
     idle_window: Duration,
 ) -> PickedSlot {
-    let picked = decided(app)
-        .await
-        .is_ok_and(|d| live_pick(d, slot).is_some());
-    if !picked {
+    let Ok(read) = decided(app).await else {
+        return PickedSlot::Stays;
+    };
+    let picked: Vec<_> = (slots.iter())
+        .filter(|slot| !app.was_given(slot))
+        .filter_map(|slot| Some((slot, live_pick(read, slot)?)))
+        .collect();
+    if picked.is_empty() {
         return PickedSlot::Stays;
     }
     let _judging = app.redundant_removal.lock().await;
     let library = match LibraryNow::read(app, &app.config, None).await {
         Ok(library) => library,
         Err(unread) => {
-            warn!("upgrade: {slot} {unread}; its pick keeps it");
+            warn!("upgrade: {} {unread}; its pick keeps it", picked[0].0);
             return PickedSlot::Stays;
         }
     };
@@ -4945,49 +4953,62 @@ async fn give_to_a_better_copy(
     };
     let listing = app.listing.get().map_or(&[][..], Vec::as_slice);
     let present = present_infos(app, listing, infos, &library.corrections).await;
-    let Some(repoint) = crate::selection::better_copy_than_the_pick(
-        &library.records,
-        &library.selection,
-        &present,
-        &app.config.acquisition.prefs,
-        &library.decided,
-        slot,
-    ) else {
-        return PickedSlot::Stays;
-    };
     let (kind, tmdb_id) = (MediaKind::from(&title.0), title.1);
-    let episode = crate::store::episode_of_slot(slot).map(|(_, s, e)| [(s, e)]);
-    let copies = copies_serving(app, kind, tmdb_id, episode.as_ref().map(|ep| &ep[..])).await;
-    if being_read(app, &copies, idle_window).await {
-        return PickedSlot::BeingRead;
-    }
-    let (from, to) = (repoint.from.hash.clone(), repoint.to.hash.clone());
-    let moved = crate::store::SlotMove {
-        slot: repoint.slot,
-        expected: repoint.from,
-        new: repoint.to,
-        unless: Some(from.clone()),
-    };
-    match app
-        .store
-        .repoint_selections_unless_picked(vec![moved])
-        .await
-    {
-        Ok(true) => {
-            info!(
-                "upgrade: {slot} now served from {} instead of the pick {}: a release turned up that may replace the pick, and this better copy is there already",
-                short_hash(&to),
-                short_hash(&from)
-            );
-            lock(&app.given).insert(slot.to_string());
-            PickedSlot::Given
+    let mut outcome = PickedSlot::Stays;
+    for (slot, seen) in picked {
+        // Ruling 14 of the releases plan: a pick made since the pass read them holds.
+        let still_gives_way = live_pick(&library.decided, slot).is_some_and(|mark| {
+            let passes_over = |hash: &str| {
+                let mut passed_over = mark.passed_over.iter();
+                passed_over.any(|h| h.eq_ignore_ascii_case(hash))
+            };
+            mark.hash.eq_ignore_ascii_case(&seen.hash)
+                && found.iter().any(|cand| !passes_over(&cand.info_hash))
+        });
+        if !still_gives_way {
+            continue;
         }
-        Ok(false) => PickedSlot::Stays,
-        Err(e) => {
-            warn!("upgrade: {slot} could not be written ({e}); its pick keeps it");
-            PickedSlot::Stays
+        let Some(repoint) = crate::selection::better_copy_than_the_pick(
+            &library.records,
+            &library.selection,
+            &present,
+            &app.config.acquisition.prefs,
+            &library.decided,
+            slot,
+        ) else {
+            continue;
+        };
+        let episode = crate::store::episode_of_slot(slot).map(|(_, s, e)| [(s, e)]);
+        let copies = copies_serving(app, kind, tmdb_id, episode.as_ref().map(|ep| &ep[..])).await;
+        if being_read(app, &copies, idle_window).await {
+            return PickedSlot::BeingRead;
+        }
+        let (from, to) = (repoint.from.hash.clone(), repoint.to.hash.clone());
+        let moved = crate::store::SlotMove {
+            slot: repoint.slot,
+            expected: repoint.from,
+            new: repoint.to,
+            unless: Some(from.clone()),
+        };
+        match app
+            .store
+            .repoint_selections_unless_picked(vec![moved])
+            .await
+        {
+            Ok(true) => {
+                info!(
+                    "upgrade: {slot} now served from {} instead of the pick {}: a release turned up that may replace the pick, and this better copy is there already",
+                    short_hash(&to),
+                    short_hash(&from)
+                );
+                lock(&app.given).insert(slot.to_string());
+                outcome = PickedSlot::Given;
+            }
+            Ok(false) => {}
+            Err(e) => warn!("upgrade: {slot} could not be written ({e}); its pick keeps it"),
         }
     }
+    outcome
 }
 
 /// The releases passed over for `slot` while its pick is live ([`live_pick`]), lowercased: the
@@ -5410,7 +5431,8 @@ async fn try_upgrade_movie(
         return Err(UpgradeSkip::NoChange("no meaningful upgrade".into()));
     }
     let title = (MediaType::Movie, tmdb_id);
-    match give_to_a_better_copy(app, &title, &movie_slot(tmdb_id), idle_window).await {
+    let slots = [movie_slot(tmdb_id)];
+    match give_to_a_better_copy(app, &title, &slots, &ranked, idle_window).await {
         PickedSlot::Stays => {}
         PickedSlot::Given => {
             return Err(UpgradeSkip::NoChange(
@@ -7564,6 +7586,7 @@ impl SingleSearch<'_> {
 /// search, and waits its week ([`note_searched`]), once each episode it serves has had one and one
 /// of them found nothing: while one gave no answer, the wait would hold that episode too.
 struct PackSearches<'a> {
+    tmdb_id: u64,
     pack_hash: &'a str,
     /// The pack's file of each episode that waits a week then: one that is unchecked, or of a
     /// ruled-out kind.
@@ -7581,10 +7604,12 @@ struct PackSearches<'a> {
 
 impl PackSearches<'_> {
     /// Note that `episode` has had its search, or that the sample's promised nothing for it, and
-    /// whether that `found_nothing`.
+    /// whether that `found_nothing`. It found something when the pick of the episode gave way to a
+    /// better copy for it ([`give_to_a_better_copy`]).
     async fn had(&mut self, app: &UpgradePass<'_>, episode: (u32, u32), found_nothing: bool) {
         self.searched.insert(episode);
-        if found_nothing && !self.a_pack_waits {
+        let slot = crate::store::episode_slot(self.tmdb_id, episode.0, episode.1);
+        if found_nothing && !self.a_pack_waits && !app.was_given(&slot) {
             self.found_nothing.insert(episode);
         }
         let Some(path) = self.waits_for.get(&episode) else {
@@ -8461,17 +8486,20 @@ async fn replace_pack(
             continue;
         }
         // Rule 12 of the points design: a better copy that is there already takes the slot of a pick,
-        // and the pack goes on being replaced for the episodes left to it.
-        for (season, episode) in bars.iter().map(|(episode, _)| *episode) {
-            let slot = crate::store::episode_slot(tmdb_id, season, episode);
+        // and the pack goes on being replaced for the episodes left to it. Asked once in a visit.
+        if foreseen.is_none() {
             let title = (MediaType::Show, tmdb_id);
-            let of_it = live_pick(decided, &slot)
-                .is_some_and(|mark| mark.hash.eq_ignore_ascii_case(pack_hash));
-            if of_it && !app.was_given(&slot) {
-                let given = give_to_a_better_copy(app, &title, &slot, idle_window).await;
-                if given == PickedSlot::BeingRead {
-                    return PackReplaced::Waits;
-                }
+            let slots = bars.iter();
+            let slots = slots.map(|((s, e), _)| crate::store::episode_slot(tmdb_id, *s, *e));
+            let of_it = |slot: &String| {
+                live_pick(decided, slot)
+                    .is_some_and(|mark| mark.hash.eq_ignore_ascii_case(pack_hash))
+            };
+            let slots: Vec<String> = slots.filter(of_it).collect();
+            let found = std::slice::from_ref(&cand);
+            let given = give_to_a_better_copy(app, &title, &slots, found, idle_window).await;
+            if given == PickedSlot::BeingRead {
+                return PackReplaced::Waits;
             }
         }
         bars.retain(|((s, e), _)| !app.was_given(&crate::store::episode_slot(tmdb_id, *s, *e)));
@@ -9108,7 +9136,8 @@ async fn upgrade_show_episodes_and_packs(
         // points design), and the visit goes on to the next single.
         if !ranked.is_empty() {
             let title = (MediaType::Show, tmdb_id);
-            match give_to_a_better_copy(app, &title, &slot, idle_window).await {
+            let slots = std::slice::from_ref(&slot);
+            match give_to_a_better_copy(app, &title, slots, &ranked, idle_window).await {
                 PickedSlot::Stays => {}
                 PickedSlot::Given => continue,
                 PickedSlot::BeingRead => {
@@ -9415,6 +9444,7 @@ async fn upgrade_show_episodes_and_packs(
         // the only ones still searched this visit.
         let mut worth_searching: Option<std::collections::HashSet<(u32, u32)>> = None;
         let mut searches = PackSearches {
+            tmdb_id,
             pack_hash,
             waits_for,
             ruled_out,
@@ -9523,11 +9553,12 @@ async fn upgrade_show_episodes_and_packs(
             ranked
                 .retain(|cand| !(tick.not_singles).contains(&cand.info_hash.to_ascii_lowercase()));
             // Rule 12 of the points design, as in phase (a): a better copy that is there already
-            // takes the slot. The search then counts as one that found nothing for the pack.
+            // takes the slot.
             let slot = crate::store::episode_slot(tmdb_id, season, episode);
             if !ranked.is_empty() && !app.was_given(&slot) {
                 let title = (MediaType::Show, tmdb_id);
-                match give_to_a_better_copy(app, &title, &slot, idle_window).await {
+                let slots = std::slice::from_ref(&slot);
+                match give_to_a_better_copy(app, &title, slots, &ranked, idle_window).await {
                     PickedSlot::Stays | PickedSlot::Given => {}
                     PickedSlot::BeingRead => {
                         return ShowEpisodePass {
@@ -10263,22 +10294,19 @@ async fn consolidate_show_seasons(
             if app.store.get_torrent(r.info_hash.clone()).await.is_some() {
                 continue;
             }
-            // Rule 12 of the points design: a better copy that is there already takes the slot of
-            // each pick the pack may replace.
-            for (s, e) in picks.iter().map(|(episode, _)| *episode) {
-                let slot = crate::store::episode_slot(tmdb_id, s, e);
-                let title = (MediaType::Show, tmdb_id);
-                if app.was_given(&slot) {
-                    continue;
-                }
-                let given = give_to_a_better_copy(app, &title, &slot, idle_window).await;
+            if before_staging.is_none() {
+                // Rule 12 of the points design: a better copy that is there already takes the slot
+                // of each pick the pack may replace.
+                let slots = picks.iter();
+                let slots = slots.map(|((s, e), _)| crate::store::episode_slot(tmdb_id, *s, *e));
+                let slots: Vec<String> = slots.collect();
+                let (title, found) = ((MediaType::Show, tmdb_id), std::slice::from_ref(&r));
+                let given = give_to_a_better_copy(app, &title, &slots, found, idle_window).await;
                 if given == PickedSlot::BeingRead {
                     return Err(UpgradeSkip::Deferred(
                         "a copy of the season is being read; skip consolidation staging".into(),
                     ));
                 }
-            }
-            if before_staging.is_none() {
                 let aired: Vec<(u32, u32)> = season_aired
                     .iter()
                     .map(|e| (season, *e))
@@ -19917,6 +19945,199 @@ mod tests {
             assert_eq!(holds, ["hnew", "hold", "hpick"], "day {day}");
             assert_eq!(slots, ["hnew", "hpick"], "day {day}");
         }
+    }
+
+    /// Rule 12 of the points design, seed 52085: a picked 480p copy, a 1080p AVI of a torrent added by
+    /// hand beside it, and a better release whose sound states no language. The release takes the
+    /// slots, but may not cost the pick its torrent, and the AVI goes for the release, so it may not
+    /// either: the pick stays. Where the release states the language, the picked copy goes. The
+    /// release is added once in three weeks either way, whether DMM read it before or not, so the
+    /// question before staging agrees with the swap.
+    #[tokio::test]
+    async fn a_copy_the_new_one_makes_redundant_costs_the_pick_nothing() {
+        let unstated = || reading(&["?"], &["eng"]);
+        for offered in [OfferedFor::Film, OfferedFor::ASingle, OfferedFor::APack] {
+            for avi in [true, false] {
+                for (stated, read_before) in [(false, false), (false, true), (true, false)] {
+                    let case = format!(
+                        "{offered:?}, an AVI: {avi}, stated: {stated}, read before: {read_before}"
+                    );
+                    let [held, new] = offered.episodes();
+                    let sound = || if stated { english() } else { unstated() };
+                    let mut copies = vec![offered.copy("hold", held, &q480_web(), Beside::Right)];
+                    if avi {
+                        let mut copy = offered.copy("havi", held, &q1080_web(), Beside::Unread);
+                        if let Files::Read(files) = &mut copy.1.files {
+                            for file in files {
+                                file.path = file.path.replace(".mkv", ".avi");
+                            }
+                        }
+                        copies.push(copy);
+                    }
+                    let name = "1080p.BluRay";
+                    let offer = match offered {
+                        OfferedFor::Film => offer(FILM_WANTED, "hnew", name, sound()),
+                        OfferedFor::APack => {
+                            let files = [(E1, Some(english())), (E2, Some(sound()))];
+                            pack_offer("hnew", name, &files)
+                        }
+                        _ => offer(episode_wanted(E1), "hnew", name, sound()),
+                    };
+                    let shelf = Shelf::with_slots(by_name(&copies), vec![offer]).await;
+                    let store = &shelf.app.store;
+                    for slot in offered.slots(held) {
+                        pick(store, slot, "hold", &[]).await;
+                    }
+                    if read_before {
+                        for file in &shelf.placed["hnew"].files {
+                            let read = sound().tracks.into();
+                            let path = file.path.clone();
+                            let put = store.put_reading("hnew".into(), path, file.bytes, read, 1);
+                            put.await.unwrap();
+                        }
+                    }
+                    let (_, added) = over_days(&shelf, 21).await;
+                    assert_eq!(added, [(1, "hnew".to_string())], "{case}");
+                    for slot in offered.slots(new) {
+                        assert_eq!(shelf.serves(slot).await, "hnew", "{case}");
+                    }
+                    let expected: &[&str] = if stated { &["hnew"] } else { &["hnew", "hold"] };
+                    assert_eq!(shelf.holds().await, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Ruling 14 of the releases plan, for rule 12 of the points design: a pick made while the pass
+    /// runs is not ended by what the pass found before it. A better copy takes the slot only from the
+    /// pick the pass read, and only while that does not pass over each release that turned up.
+    #[tokio::test]
+    async fn no_pick_made_while_the_pass_runs_gives_way_to_a_better_copy() {
+        for (picked_now, passed_over, gives_way) in [
+            ("hold", vec![], true),
+            ("hold", vec!["hanother"], true),
+            ("hold", vec!["hnew"], false),
+            ("hthird", vec![], false),
+        ] {
+            for (slot, wanted) in [
+                (movie_slot(SET_FILM), FILM_WANTED),
+                (slot_of(E1), episode_wanted(E1)),
+            ] {
+                let is_film = wanted == FILM_WANTED;
+                let offered = if is_film {
+                    OfferedFor::Film
+                } else {
+                    OfferedFor::ASingle
+                };
+                let copies = [
+                    ("hold", q720_web()),
+                    ("hother", q1080_remux()),
+                    ("hthird", q480_web()),
+                ]
+                .map(|(hash, quality)| offered.copy(hash, &[E1], &quality, Beside::Right));
+                let shelf = Shelf::with_slots(by_name(&copies), vec![]).await;
+                let store = &shelf.app.store;
+                pick(store, slot.clone(), "hold", &[]).await;
+                let pass = UpgradePass::new(&shelf.app);
+                let listing = shelf.app.provider.get_torrents().await.unwrap();
+                pass.listing.set(listing).unwrap();
+                decided(&pass).await.unwrap();
+                let held = store.get_selection(slot.clone()).await.unwrap();
+                let path = held.file_path.replace("hold", picked_now);
+                let entry = SelectionEntry {
+                    hash: picked_now.into(),
+                    file_path: path,
+                };
+                store.put_selection(slot.clone(), entry).await.unwrap();
+                pick(store, slot.clone(), picked_now, &passed_over).await;
+                let title = (
+                    if is_film {
+                        MediaType::Movie
+                    } else {
+                        MediaType::Show
+                    },
+                    wanted.0,
+                );
+                let new = offer(wanted, "hnew", "1080p.WEB-DL", english());
+                let found = [release::parse(&new.candidate)];
+                let slots = [slot.clone()];
+                let outcome =
+                    give_to_a_better_copy(&pass, &title, &slots, &found, Duration::ZERO).await;
+                let case = format!("{slot}: {picked_now} passes over {passed_over:?}");
+                let expected = match gives_way {
+                    true => (PickedSlot::Given, "hother"),
+                    false => (PickedSlot::Stays, picked_now),
+                };
+                assert_eq!(outcome, expected.0, "{case}");
+                assert_eq!(shelf.serves(slot.clone()).await, expected.1, "{case}");
+                assert_eq!(picked_slots(&shelf).await.is_empty(), gives_way, "{case}");
+            }
+        }
+    }
+
+    /// Rule 12 in consolidation: a season pack turned up that beats the pick of an episode, and a
+    /// better copy of that episode is there already and stays. The copy takes the slot and the pick ends. With
+    /// two other singles to gather the pack is still taken for them, and with one nothing is fetched.
+    #[tokio::test]
+    async fn consolidation_gives_the_slot_of_a_pick_to_a_better_copy() {
+        for gathers in [false, true] {
+            // It holds an episode of another season too, so no pack of this one takes its place.
+            let of_two_seasons = [E2, (2, 1)].map(|(s, e)| {
+                let path = format!("hother/S.S{s:02}E{e:02}.mkv");
+                episode_file_of(&path, &[(s, e)], q1080_remux())
+            });
+            let other =
+                crate::torrents::fixtures::added_directly(vec![the_show()], of_two_seasons.into());
+            let mut copies = vec![
+                single("h1", E1, q720_web(), english()),
+                single("hpick", E2, q480_web(), english()),
+                ("hother", other, vec![english(), english()]),
+            ];
+            let mut episodes = vec![E1, E2];
+            if gathers {
+                copies.push(single("h3", E3, q720_web(), english()));
+                episodes.push(E3);
+            }
+            let pack = pack_offer("hpack", "1080p.BluRay", &in_english_pack(&episodes));
+            let shelf = Shelf::with_slots(copies, vec![pack]).await;
+            shelf.airs(&episodes);
+            pick(&shelf.app.store, slot_of(E2), "hpick", &[]).await;
+            let ((), logs) =
+                crate::test_log::capture_async(tracing::Level::INFO, shelf.day()).await;
+            assert!(
+                logs.contains("instead of the pick hpick"),
+                "{gathers}: {logs}"
+            );
+            let (holds, slots) = left_of(&shelf, &episodes).await;
+            if gathers {
+                assert_eq!(holds, ["hother", "hpack"]);
+                assert_eq!(slots, ["hpack", "hother", "hpack"]);
+            } else {
+                assert_eq!(holds, ["h1", "hother"]);
+                assert_eq!(slots, ["h1", "hother"]);
+            }
+            assert_eq!(
+                picked_slots(&shelf).await,
+                Vec::<String>::new(),
+                "{gathers}"
+            );
+        }
+    }
+
+    /// The line that closes a pass does not count a file on "Never" whose slot a better copy has
+    /// just been given.
+    #[tokio::test]
+    async fn a_pick_that_gave_way_is_not_one_with_nothing_to_replace_it() {
+        let copies = vec![
+            Shelf::episodes(&[(E1, q2160_remux(), english()), (E2, q1080_web(), english())]),
+            single("hother", E1, q1080_remux(), english()),
+        ];
+        let new = offer(episode_wanted(E1), "hnew", "1080p.WEB-DL", english());
+        let shelf = Shelf::with_slots(copies, vec![new]).await;
+        pick(&shelf.app.store, slot_of(E1), "hold", &[]).await;
+        let ((), logs) = crate::test_log::capture_async(tracing::Level::INFO, shelf.pass()).await;
+        assert_eq!(shelf.serves(slot_of(E1)).await, "hother", "{logs}");
+        assert!(!logs.contains("nothing to replace them"), "{logs}");
     }
 
     /// Rules 12 and 24: a picked pack of a resolution on "Never" whose file of another episode had

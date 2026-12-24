@@ -74,6 +74,8 @@ The copy is the one the selection repoint would choose if nobody had picked (`se
 A copy nobody has read, an unchecked one, a dub, one with the wrong sound, one turned away and one on "Never" take no slot, and the release is judged as if they were not asked (`no_other_copy_takes_the_slot_of_a_pick`).
 The write ends the pick, and dedup then deletes the picked copy as the duplicate.
 Of a picked pack only the pick of that episode ends: the pack stays for the others.
+A pick made while the pass ran does not end so: the slot must still hold the pick the pass read, and that must not pass over every release that turned up (ruling 14 of the releases plan, `no_pick_made_while_the_pass_runs_gives_way_to_a_better_copy`).
+For a pack in place of a pack and for consolidation this is asked once in a visit, of all the picked episodes together, before the first pack that would do is staged (`consolidation_gives_the_slot_of_a_pick_to_a_better_copy`).
 The pick of an episode other than the one it was made on can end on the first day, for a release the list of that one never held, as it could before (`the_pick_of_one_episode_of_a_pack_ends_for_a_release_its_list_never_held`).
 Such a copy counts only while dedup would count it as serving (`tasks::serving_torrents`): one hidden by the instant repair, or whose cached file list shows no video or is missing, holds nothing against the release (ruling 15, `a_copy_above_the_pick_that_cannot_be_served_does_not_hold_back_an_upgrade`, `a_copy_above_the_pick_hidden_by_repair_does_not_hold_back_an_upgrade`).
 While the cached file lists cannot be read, nothing is staged (`may_stage`, `no_pick_is_replaced_while_the_file_lists_cannot_be_read`).
@@ -277,6 +279,7 @@ There the new copy counts as any other copy left (below), so the old pack stays 
 The pack then serves nothing, and the next scan moves the episode's slot onto the better file once it was read, or dedup deletes the pack.
 Any other copy that can serve must also serve the film or the episode at least as well, as dedup compares the two (`a_swap_deletes_a_copy_another_copy_left_serves_as_well`), so a 480p copy that happens to be there costs no checked 720p one (`a_worse_copy_left_lets_a_swap_delete_no_copy`).
 Copies turned away for the film or the episode and the copies of open picks do not count.
+Nor does a copy the new one makes redundant, since the next scan deletes it: an AVI may cost a checked copy its place, and a new copy that states no language may cost the AVI its place but not the checked copy (`a_copy_the_new_one_makes_redundant_costs_the_pick_nothing`).
 A file of the new copy that is still unread costs no checked copy (`a_swap_onto_an_unread_pack_deletes_no_checked_one`).
 A copy added by hand whose file was read with the wrong sound less than a day ago stays, and only its slot moves; the next scan's dedup deletes it once the day is over (ruling AJ of the unread-files plan, `a_swap_deletes_a_dub_added_by_hand_only_a_day_after_its_read`).
 A swap onto a pack reads the pack's files first (rule 28, below), so this holds there only for a file a correction placed after the read.
