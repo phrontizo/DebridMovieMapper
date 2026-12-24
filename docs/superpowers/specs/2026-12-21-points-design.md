@@ -219,6 +219,42 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 34. Beside "Never" the page says that a title with no other release stays without a copy until one appears.
     Beside AV1 it says that many players cannot play it.
 
+### Sound and channels
+
+The owner asked for these on 24 December 2026 and approved rules 35 to 37, 39 and 41 the same day. The other rules here are my call.
+
+35. The points have two more rows, after "Picture":
+
+    | | Kinds, all of which start with 0 points |
+    |---|---|
+    | Sound | TrueHD Atmos; DD+ Atmos; DTS:X; TrueHD; DTS-HD MA; FLAC or PCM; DD+; DTS; DD; AAC; another |
+    | Channels | 7.1 or more; 5.1; stereo; mono |
+
+    They are part of the sum of rule 3, and each kind has a "Never" like the others.
+    Eight or more channels count as 7.1, six and seven as 5.1, two to five as stereo.
+36. Before DMM has a file, both come from the release's name, or from the file's own name where that says it.
+    "Atmos" with no other format counts as TrueHD Atmos for a BluRay or Remux and as DD+ Atmos for anything else, and so does "DD Atmos".
+    "DTS-HD" alone counts as DTS-HD MA, and DTS-HD HRA as DTS.
+    A name that gives several formats counts as the first of them in the order of the table.
+    A name that says nothing of one of the two counts as the lowest points of that row, as a codec does (rule 6), and is not ruled out (rule 8).
+37. When DMM reads a file's tracks, it also reads the format and the number of channels of each sound track, from the same bytes.
+    The file decides the basic format and the channels.
+    It seldom says Atmos, DTS:X or DTS-HD MA, so a track of TrueHD, DD+ or DTS is one of these when the name says so.
+    A name never turns one basic format into another.
+38. One track counts for the file, and both rows are taken from that track.
+    Only the tracks in a language the settings want are looked at, by the test part 4 uses. Where none states such a language, the tracks that state none are looked at, and where there are none of those either, all of them.
+    Of these the track with the most points for the two rows together counts, one with no kind on "Never" before any that has one.
+    A file is therefore ruled out for its sound only when every track that is looked at is.
+39. A file read before this build has no sound stored, so it is read once more, in the order and at the pace of rule 16.
+40. Until then the file counts by its names.
+    It is not replaced, deleted or moved out of its slot for its points before it has been read for its sound, as rule 19 says for the picture, but only while the two rows can make a difference: while two kinds of a row have different points, or one is on "Never".
+    With the points DMM starts with nothing waits for the sound.
+41. The first start of this build changes no points and starts no day of rest (rule 27), since every kind starts at 0.
+42. The pages show the two rows wherever they show the others: in the group "Points", in "How it scored", on a copy's page and in the counts of the confirming screen (rules 29, 31 and 33).
+    A copy's page says which of the two came from the name only, and that Atmos, DTS:X or DTS-HD MA did.
+43. A build that goes back drops the points of the two rows when it saves its settings.
+    This build then takes them from the points it kept beside the record (rule 27), where those have them.
+
 ## Left to the builder
 
 - The layout of the group, within `DESIGN.md`. It must be usable on a phone and without a script.
