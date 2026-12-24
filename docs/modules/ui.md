@@ -975,6 +975,7 @@ That is a played movie, a show the record judges done, or a show the user has wa
 The next list maintenance therefore leaves a title the user has finished and adds again to watch it again.
 A title already on the list changes nothing: the entry keeps its first `added_at`, its mark and its `counts_from`, and the title's fetch misses stay.
 A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) and wakes the reconcile job and the episode monitor through `AppState::reconcile_nudge`, so the fetch starts without waiting for the next interval.
+Once the write has begun, both are done even when the browser goes away (`watchlist::write_adds`).
 A collection's button adds several films in one write, with the same entries (`watchlist::add_films`, under "A collection's page" below).
 
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
@@ -1593,19 +1594,20 @@ A `films` that is missing or empty, names more than 500 films or holds anything 
 `watchlist::add_films` puts them on the signed-in user's own list:
 
 - It reads each film's title record.
-  A film whose record is gone, as after the daily maintenance deleted it, is read from TMDB (`titles::ensure_title_within`); those reads run together, so a press waits for no longer than one `Ctx::tmdb_wait`.
+  A film whose record is gone, as after the daily maintenance deleted it, is read from TMDB (`titles::ensure_title_within`), four films at a time within one `Ctx::tmdb_wait` for all of them, and the first film with no record ends the reads (`a_press_reads_missing_films_a_few_at_a_time`).
   When one gives no record, the press answers as an add does, 404 with "That title could not be found, or its details could not be read. Try again.", and adds none of the films (`a_press_that_cannot_read_a_film_adds_none`).
 - Under `users::user_changes_guard` it reads the lists and leaves out the films already on the list, whose entries stay as they are.
-  It then reads the watch states in one transaction (`Store::try_watch_of_titles`); a read that fails answers 503 and adds nothing.
-- It makes each entry as an add does (`watchlist::ui_entry`), so a film watched since the page was drawn counts watching from now, and writes them all with one `Store::apply_list_changes`.
-- What follows an add follows once for all of them (`watchlist::after_adding`): a line in the log and the fetch misses cleared for each film, and one wake of the reconcile job and the episode monitor.
+  It then reads the user's watch state as the page does (`Store::watch_of_user`); a read that fails, or a row that does not decode, answers 503 and adds nothing (`a_press_that_cannot_read_the_watch_state_adds_none`).
+- It makes each entry as an add does (`watchlist::ui_entry`), so a film watched since the page was drawn counts watching from now, and writes them all with one `Store::apply_list_changes` (`a_press_makes_one_commit_for_all_its_films`).
+- What follows an add follows once for all of them (`watchlist::write_adds`, which an add of one title goes through too): a line in the log for each film, their fetch misses cleared in one write, and one wake of the reconcile job and the episode monitor.
+  The write and what follows it run in a task of their own, so they are finished when the browser goes away in the middle (`a_press_whose_browser_goes_away_is_finished`).
 
-A watch state row that does not decode reads as no watch state here, where an add of one title refuses with 503.
-The entry then has no `counts_from`, which does a film no harm: only a play at or after an entry the user made here takes the film off the list (`watchlist::movie_entry_finished`).
+There is no button for more than 500 films, since its press would be refused (`there_is_no_button_for_more_films_than_a_press_adds`).
 
-The press leads back to the page with the films it added in `added`, and the page says "Added 2 films to your list." in the good colour under its name, while every film the address names is on the viewer's list (`the_notice_counts_only_films_that_are_on_the_list`).
-An empty `added` says "Those films were already on your list, so nothing changed.", while the viewer lists any film at all.
-The page TMDB gives no answer for draws this notice too, and "Try again." keeps it (`a_press_is_still_said_when_tmdb_gives_no_answer`).
+The press leads back to the page with the films it added in `added`, and the page says "Added 2 films to your list." in the good colour under its name.
+It says so only while every film the address names is on the viewer's list and all were added at one time, as the films of one press are, so an address made by hand cannot name films added on other days (`the_notice_counts_only_films_that_are_on_the_list`, `the_notice_names_only_films_added_together`).
+An empty `added` says "Those films were already on your list, so nothing changed.", while the viewer lists a film of this collection (`the_notice_that_nothing_changed_needs_a_film_of_the_collection_on_the_list`).
+The page TMDB gives no answer for draws the first of these notices and not the second, since it does not know the collection's films; "Try again." keeps both (`a_press_is_still_said_when_tmdb_gives_no_answer`).
 
 ## About page
 

@@ -6466,20 +6466,21 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// Forget the misses of every slot of a title: `m|<id>` for a movie, every `e|<id>|...` for a show.
+    /// Forget the misses of every slot of each of `titles`, in one transaction: `m|<id>` for a
+    /// movie, every `e|<id>|...` for a show.
     pub async fn clear_fetch_misses_for(
         &self,
-        media_type: crate::vfs::MediaType,
-        tmdb_id: u64,
+        titles: Vec<(crate::vfs::MediaType, u64)>,
     ) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
-            clear_title_fetch_misses(
-                &mut txn.open_table(FETCH_MISSES_TABLE)?,
-                &media_type,
-                tmdb_id,
-            )?;
+            {
+                let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
+                for (media_type, tmdb_id) in &titles {
+                    clear_title_fetch_misses(&mut table, media_type, *tmdb_id)?;
+                }
+            }
             txn.commit()?;
             Ok(())
         })
@@ -15442,7 +15443,9 @@ mod tests {
                 no_imdb_id: false
             }
         );
-        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        st.clear_fetch_misses_for(vec![(MediaType::Show, 7)])
+            .await
+            .unwrap();
         assert_eq!(
             st.all_fetch_misses().await.len(),
             1,
@@ -15461,11 +15464,13 @@ mod tests {
             .unwrap();
         st.record_fetch_miss(movie_slot(7), 1).await.unwrap();
         st.record_fetch_miss(movie_slot(70), 1).await.unwrap();
-        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        st.clear_fetch_misses_for(vec![(MediaType::Show, 7)])
+            .await
+            .unwrap();
         let left = st.all_fetch_misses().await;
         assert!(left.contains_key(&episode_slot(70, 1, 1)));
         assert!(left.contains_key(&movie_slot(7)));
-        st.clear_fetch_misses_for(MediaType::Movie, 7)
+        st.clear_fetch_misses_for(vec![(MediaType::Movie, 7)])
             .await
             .unwrap();
         let left = st.all_fetch_misses().await;

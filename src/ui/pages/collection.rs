@@ -26,7 +26,7 @@ use crate::vfs::MediaType;
 use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::html;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use tracing::warn;
 
 const COLLECTION_PREFIX: &str = "/ui/collection/";
@@ -137,8 +137,9 @@ struct Rest {
 
 /// The button for the films of `cards` the viewer neither lists nor has watched to the end, which
 /// counts them. A film they watched and no longer list is left out, since adding it starts a
-/// rewatch, and the words then say that some are (rule 6 of the design). `None` with no film left.
-/// Asked only when the library holds the viewer's progress ([`Library::progress_read`]).
+/// rewatch, and the words then say that some are (rule 6 of the design). `None` with no film left,
+/// or with more than a press adds ([`MAX_FILMS`]), which would be refused. Asked only when the
+/// library holds the viewer's progress ([`Library::progress_read`]).
 fn rest_of(hits: &[Hit], cards: &[Card], library: &Library) -> Option<Rest> {
     let not_listed = hits.iter().zip(cards).filter(|(_, card)| !card.on_my_list);
     let (watched, rest): (Vec<_>, Vec<_>) = not_listed.partition(|(hit, _)| {
@@ -149,6 +150,7 @@ fn rest_of(hits: &[Hit], cards: &[Card], library: &Library) -> Option<Rest> {
     let count = match rest.len() {
         0 => return None,
         1 => "film".to_string(),
+        n if n > MAX_FILMS => return None,
         n => format!("{} films", thousands(n)),
     };
     let which = if watched.is_empty() {
@@ -194,30 +196,39 @@ where
     }
 }
 
-/// What the page says of a press that led to it, from the films [`ADDED`] names in its address:
-/// how many were added, while each is on the viewer's list, or that nothing changed when it names
-/// none, while the viewer lists any film. An address made by hand can so not say that a film is
-/// on a list it is not on.
-fn rest_notice(ctx: &Ctx, query: Option<&str>, library: &Library) -> Option<Notice> {
+/// What the page says of a press that led to it, from the films [`ADDED`] names in its address, so
+/// that an address made by hand says nothing the viewer's list does not bear out.
+///
+/// It says how many were added while each is on the list and all were added at one time, as one
+/// press adds them. When the address names none it says that nothing changed, while the list holds
+/// one of `drawn`, the collection's films. With `drawn` unknown, on the page TMDB gave no answer
+/// for, it does not say that.
+fn rest_notice(
+    ctx: &Ctx,
+    query: Option<&str>,
+    library: &Library,
+    drawn: Option<&[Hit]>,
+) -> Option<Notice> {
     let fields = Form::parse(query?.as_bytes()).ok()?;
     let added = fields.get(ADDED)?;
-    let listed: HashSet<u64> = library
+    let added_at: HashMap<u64, u64> = library
         .lists()
         .entries
         .iter()
         .filter(|e| e.user_id == ctx.user.id && e.media_type == MediaType::Movie)
-        .map(|e| e.tmdb_id)
+        .map(|e| (e.tmdb_id, e.added_at))
         .collect();
     if added.is_empty() {
+        let any_listed = drawn?.iter().any(|hit| added_at.contains_key(&hit.key.1));
         let says = "Those films were already on your list, so nothing changed.";
-        return (!listed.is_empty()).then(|| Notice::plain(says));
+        return any_listed.then(|| Notice::plain(says));
     }
     let films = film_ids(added)?;
-    let count = films_count(films.len());
+    let at = added_at.get(films.first()?)?;
     films
         .iter()
-        .all(|id| listed.contains(id))
-        .then(|| Notice::worked(format!("Added {count} to your list.")))
+        .all(|id| added_at.get(id) == Some(at))
+        .then(|| Notice::worked(format!("Added {} to your list.", films_count(films.len()))))
 }
 
 /// The page of collection `id`, whose address holds `query`.
@@ -258,7 +269,7 @@ async fn show(ctx: Ctx, id: u64, query: Option<&str>) -> Response<Body> {
         Err(e) => return library_unreadable(&ctx, ASKER, &e),
     };
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
-    let (notice, in_card) = match rest_notice(&ctx, query, &library) {
+    let (notice, in_card) = match rest_notice(&ctx, query, &library, Some(&hits)) {
         Some(notice) => (Some(notice), None),
         None => place_notice(list_notice(&ctx, query, &library).await, &cards),
     };
@@ -327,7 +338,7 @@ async fn no_answer(ctx: &Ctx, id: u64, query: Option<&str>, library: &Library) -
     if let Some(notice) = &of_a_film {
         again = format!("{again}#{}", card_id(&notice.title));
     }
-    let notice = rest_notice(ctx, query, library).or(of_a_film.map(|n| n.notice));
+    let notice = rest_notice(ctx, query, library, None).or(of_a_film.map(|n| n.notice));
     page(
         StatusCode::SERVICE_UNAVAILABLE,
         layout(
@@ -353,6 +364,7 @@ mod tests {
     use super::*;
     use crate::app_state::AppState;
     use crate::auth::new_token;
+    use crate::store::fail_writes::{fail_after_arm_store, syncs_per_commit};
     use crate::store::{movie_slot, Store};
     use crate::test_loopback::{serve_fn, serve_fn_or_hold, Loopback, Reply};
     use crate::titles::TitleRecord;
@@ -377,7 +389,12 @@ mod tests {
 
     /// A UI after setup with Sam signed in and TMDB at `tmdb`, for which a page waits `wait`.
     async fn fixture_waiting(tmdb: Loopback, wait: Duration) -> Fixture {
-        let f = before_setup(None).await;
+        fixture_on(Store::in_memory(), tmdb, wait).await
+    }
+
+    /// [`fixture_waiting`] over `store`.
+    async fn fixture_on(store: Store, tmdb: Loopback, wait: Duration) -> Fixture {
+        let f = before_setup_on(store, None).await;
         crate::tasks::test_support::finish_setup(&f.store).await;
         let mut app = f.app.clone();
         app.tmdb_client =
@@ -857,6 +874,21 @@ mod tests {
         assert_eq!(films, "428495,788977,1220566");
     }
 
+    /// A press adds [`MAX_FILMS`] at most, so there is no button that would be refused.
+    #[tokio::test]
+    async fn there_is_no_button_for_more_films_than_a_press_adds() {
+        for (films, button) in [(MAX_FILMS, true), (MAX_FILMS + 1, false)] {
+            let parts: Vec<serde_json::Value> = (1..=films)
+                .map(|id| serde_json::json!({"id": id, "title": format!("F{id}")}))
+                .collect();
+            let answer = serde_json::json!({"id": 1729197, "name": "Films", "parts": parts});
+            let f = fixture(200, answer.to_string()).await;
+            let (_, body) = f.get(PAGE).await;
+            assert_eq!(cards(&body).len(), films);
+            assert_eq!(button_of(&body).is_some(), button, "{films} films");
+        }
+    }
+
     #[tokio::test]
     async fn with_the_watch_state_unread_there_is_no_button() {
         let f = fixture(200, CAIRO).await;
@@ -966,24 +998,56 @@ mod tests {
         assert_page_wording(&body, "The Cairo Trilogy");
     }
 
+    /// Films a person lists that are not in the collection say nothing of a press on its page.
+    #[tokio::test]
+    async fn the_notice_that_nothing_changed_needs_a_film_of_the_collection_on_the_list() {
+        let f = fixture(200, CAIRO).await;
+        let nothing_added = format!("{PAGE}?added=");
+        list(&f.store, &f.sam, MediaType::Movie, 9, false).await;
+        let (_, body) = f.get(&nothing_added).await;
+        assert_eq!(notices(&body), []);
+        list(&f.store, &f.sam, MediaType::Movie, 1220566, false).await;
+        let (_, body) = f.get(&nothing_added).await;
+        let says = "Those films were already on your list, so nothing changed.";
+        assert_eq!(notices(&body), [(false, says.to_string())]);
+    }
+
+    /// One press gives its films one time, so an address that names films added at two times is
+    /// not that of a press. A press's own address keeps its notice when it is loaded again.
+    #[tokio::test]
+    async fn the_notice_names_only_films_added_together() {
+        let f = fixture(200, CAIRO).await;
+        list(&f.store, &f.sam, MediaType::Movie, 428495, false).await;
+        let leads_to = f.press("films=788977,1220566").await;
+        for _ in 0..2 {
+            let (_, body) = f.get(&leads_to).await;
+            let says = "Added 2 films to your list.".to_string();
+            assert_eq!(notices(&body), [(true, says)]);
+        }
+        let (_, body) = f.get(&format!("{PAGE}?added=428495,788977")).await;
+        assert_eq!(notices(&body), []);
+    }
+
+    /// Without TMDB's answer the page does not know which films are in the collection, so it does
+    /// not say that they were on the list already. Its link asks again, and that page says it.
     #[tokio::test]
     async fn a_press_is_still_said_when_tmdb_gives_no_answer() {
         let f = fixture(401, "{}").await;
         for id in [428495, 788977] {
             list(&f.store, &f.sam, MediaType::Movie, id, false).await;
         }
-        for (added, good, says) in [
-            ("428495%2C788977", true, "Added 2 films to your list."),
-            (
-                "",
-                false,
-                "Those films were already on your list, so nothing changed.",
-            ),
+        for (added, says) in [
+            ("428495%2C788977", Some("Added 2 films to your list.")),
+            ("", None),
         ] {
             let path = format!("{PAGE}?added={added}");
             let (status, body) = f.get(&path).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(notices(&body), [(good, says.to_string())]);
+            let drawn: Vec<(bool, String)> = says
+                .map(|says| (true, says.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(notices(&body), drawn, "{added}");
             let again = format!(r#"<a href="{path}">Try again.</a>"#);
             assert!(body.contains(&again), "{body}");
             assert_wording_naming(&body, COLLECTION_WORDS);
@@ -1046,11 +1110,85 @@ mod tests {
         assert_wording(&body);
     }
 
+    /// Of many films whose records are gone, TMDB is asked for a few at a time, so a press it never
+    /// answers holds few places in the client's pacing, and it still ends at the page's bound.
+    #[tokio::test]
+    async fn a_press_reads_missing_films_a_few_at_a_time() {
+        let silent = serve_fn_or_hold(|_| None).await;
+        let f = fixture_waiting(silent, Duration::from_secs(2)).await;
+        let ids: Vec<String> = (1..=30).map(|id| id.to_string()).collect();
+        let form = format!("films={}", ids.join(","));
+        let pressed = tokio::time::timeout(Duration::from_secs(4), f.post(ADD, &form)).await;
+        let (status, _, _) = pressed.expect("the press ends at the page's bound");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(f.asked().len(), 4, "{:?}", f.asked());
+        assert!(f.listed().await.is_empty());
+    }
+
+    /// The films go on the list in one commit: when only one more can be made they are all there,
+    /// and when none can, none is.
+    #[tokio::test]
+    async fn a_press_makes_one_commit_for_all_its_films() {
+        for commits in [0, 1] {
+            let (store, switch) = fail_after_arm_store();
+            let tmdb = serve_fn(|_| Reply::json(200, CAIRO)).await;
+            let f = fixture_on(store, tmdb, Duration::from_secs(5)).await;
+            f.get(PAGE).await;
+            let per_commit = syncs_per_commit(&f.store, &switch).await;
+            switch.arm_after(commits, per_commit);
+            let (status, _, _) = f.post(ADD, "films=428495,788977,1220566").await;
+            switch.disarm();
+            let stored = switch.reopen().all_list_entries().await.len();
+            let (expected, films) = match commits {
+                0 => (StatusCode::INTERNAL_SERVER_ERROR, 0),
+                _ => (StatusCode::SEE_OTHER, 3),
+            };
+            assert_eq!((status, stored), (expected, films), "{commits} commits");
+        }
+    }
+
+    /// A browser that goes away while the films are being written drops the request. The films
+    /// are on the list then, so DMM still forgets their misses and looks for them at once.
+    #[tokio::test]
+    async fn a_press_whose_browser_goes_away_is_finished() {
+        let (store, switch) = fail_after_arm_store();
+        let tmdb = serve_fn(|_| Reply::json(200, CAIRO)).await;
+        let f = fixture_on(store, tmdb, Duration::from_secs(5)).await;
+        f.get(PAGE).await;
+        for id in [428495, 788977] {
+            let missed = f.store.record_fetch_miss(movie_slot(id), 50).await;
+            missed.unwrap();
+        }
+        let mut woken = f.app.reconcile_nudge.subscribe();
+        switch.hold_commits();
+        let writing = async {
+            while !switch.commit_held() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = f.post(ADD, "films=428495,788977") => panic!("the write is held"),
+            reached = tokio::time::timeout(Duration::from_secs(10), writing) => {
+                reached.expect("the press writes the films");
+            }
+        }
+        switch.release_commits();
+        tokio::time::timeout(Duration::from_secs(5), woken.changed())
+            .await
+            .expect("the reconcile job is woken")
+            .unwrap();
+        assert_eq!(f.listed().await.len(), 2);
+        assert!(f.store.all_fetch_misses().await.is_empty());
+    }
+
+    /// The page was drawn before the row went bad, since it draws no button beside one it cannot
+    /// read.
     #[tokio::test]
     async fn a_press_that_cannot_read_the_watch_state_adds_none() {
         let f = fixture(200, CAIRO).await;
         f.get(PAGE).await;
-        f.store.fail_watch_reads(1);
+        f.store
+            .put_raw_watch_row(&f.sam.id, MediaType::Movie, 788977, b"from a later build");
         let (status, _, body) = f.post(ADD, "films=428495,788977").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let says = "The library could not be read. Try again.";

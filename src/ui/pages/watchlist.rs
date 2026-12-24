@@ -32,10 +32,11 @@ use crate::watchlist::{
     counts_as_finished, new_entry, EntryOrigin, LeftReason, LeftRecord, ListChange, ListEntry,
 };
 use dav_server::body::Body;
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::borrow::Cow;
+use std::time::Instant;
 use tracing::{info, warn};
 
 /// The page.
@@ -476,6 +477,52 @@ async fn apply(ctx: &Ctx, changes: Vec<ListChange>) -> Result<(), Refused> {
         .map_err(|e| unsaved(&e))
 }
 
+/// Put `entries` on their users' lists in one write, all or none, while `guard`, the user-changes
+/// lock they were decided under, is held. Then do what follows an add: the log says each, the
+/// titles' fetch misses are cleared, and the reconcile job and the episode monitor wake once, so
+/// the fetches start at once.
+///
+/// All of it runs in a task of its own. A browser that goes away drops its request, and without
+/// the task the titles could be on the list with their misses kept and nobody looking for them.
+async fn write_adds(
+    ctx: &Ctx,
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    entries: Vec<ListEntry>,
+) -> Result<(), Refused> {
+    let (app, now, by) = (ctx.app.clone(), ctx.now, ctx.user.id.clone());
+    let written = tokio::spawn(async move {
+        let changes = entries.iter().cloned().map(ListChange::Add).collect();
+        app.store.apply_list_changes(changes, now).await?;
+        drop(guard);
+        for entry in &entries {
+            info!(
+                "User {by} added {} {} to the list of {}{}",
+                kind(&entry.media_type),
+                entry.tmdb_id,
+                entry.user_id,
+                if entry.counts_from.is_some() {
+                    ", counting watching from now"
+                } else {
+                    ""
+                }
+            );
+        }
+        let titles = entries
+            .into_iter()
+            .map(|e| (e.media_type, e.tmdb_id))
+            .collect();
+        if let Err(e) = app.store.clear_fetch_misses_for(titles).await {
+            warn!("The fetch misses of the titles just added could not be cleared: {e}");
+        }
+        app.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(())
+    });
+    written
+        .await
+        .unwrap_or_else(|e| Err(AppError::Task(e.to_string())))
+        .map_err(|e| unsaved(&e))
+}
+
 /// Put a title on `user`'s list, as added in the UI.
 ///
 /// The title's details come first, from `ensure_title_within`, which waits for TMDB no longer than
@@ -509,93 +556,94 @@ async fn add(
     else {
         return Err(Refused::NoTitle);
     };
-    let (entry, done) = {
-        let _guard = user_changes_guard().await;
-        let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
-        if entry_in(&lists, &user.id, &media_type, tmdb_id).is_some() {
-            return Ok(ListDone::Had);
-        }
-        let came_back = lists
-            .left
-            .iter()
-            .any(|l| l.user_id == user.id && l.media_type == media_type && l.tmdb_id == tmdb_id);
-        let done = if came_back {
-            ListDone::Back
-        } else {
-            ListDone::Added
-        };
-        let watch = store
-            .try_get_watch(user.id.clone(), media_type.clone(), tmdb_id)
-            .await
-            .map_err(|e| watch_unread(&e))?;
-        let entry = ui_entry(ctx, user, (media_type, tmdb_id), watch.as_ref(), &record);
-        apply(ctx, vec![ListChange::Add(entry.clone())]).await?;
-        (entry, done)
+    let guard = user_changes_guard().await;
+    let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
+    if entry_in(&lists, &user.id, &media_type, tmdb_id).is_some() {
+        return Ok(ListDone::Had);
+    }
+    let came_back = lists
+        .left
+        .iter()
+        .any(|l| l.user_id == user.id && l.media_type == media_type && l.tmdb_id == tmdb_id);
+    let done = if came_back {
+        ListDone::Back
+    } else {
+        ListDone::Added
     };
-    after_adding(ctx, &[entry]).await;
+    let watch = store
+        .try_get_watch(user.id.clone(), media_type.clone(), tmdb_id)
+        .await
+        .map_err(|e| watch_unread(&e))?;
+    let entry = ui_entry(ctx, user, (media_type, tmdb_id), watch.as_ref(), &record);
+    write_adds(ctx, guard, vec![entry]).await?;
     Ok(done)
 }
+
+/// How many films' missing details a press of a collection's button reads from TMDB at once.
+const READS_AT_ONCE: usize = 4;
 
 /// Put `films` on the signed-in user's own list in one write, leaving out those already on it.
 /// Returns the films it added, in the order given.
 ///
-/// `films` names each film once. A film with no title record is read from TMDB first; those reads
-/// run together, each for no longer than `Ctx::tmdb_wait`, and a film none is found for refuses
-/// the whole press. The rest is as [`add`] does it for one title: under the user-changes lock the
-/// lists and the user's watch states are read and the entries written, all of them or none, and a
-/// read that fails refuses the press. A stored record is taken as it is, however old, since a film's
-/// entry depends on nothing in it.
+/// `films` names each film once. A film with no title record is read from TMDB first
+/// ([`film_records`]), and a film none is found for refuses the whole press. The rest is as
+/// [`add`] does it for one title: under the user-changes lock the lists and the user's watch
+/// states are read and the entries written, all of them or none, and a read that fails, or a
+/// watch state that does not decode, refuses the press. A stored record is taken as it is, however
+/// old, since a film's entry depends on nothing in it.
 pub(super) async fn add_films(ctx: &Ctx, films: &[u64]) -> Result<Vec<u64>, Refused> {
     let user = &ctx.user;
     let store = &ctx.app.store;
     let records = film_records(ctx, films).await.ok_or(Refused::NoTitle)?;
-    let entries = {
-        let _guard = user_changes_guard().await;
-        let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
-        let new: Vec<((MediaType, u64), &TitleRecord)> = films
-            .iter()
-            .zip(&records)
-            .filter(|(id, _)| entry_in(&lists, &user.id, &MediaType::Movie, **id).is_none())
-            .map(|(id, record)| ((MediaType::Movie, *id), record))
-            .collect();
-        if new.is_empty() {
-            return Ok(Vec::new());
-        }
-        let titles = new.iter().map(|(title, _)| title.clone()).collect();
-        let watch = store
-            .try_watch_of_titles(user.id.clone(), titles)
-            .await
-            .map_err(|e| watch_unread(&e))?;
-        let entries: Vec<ListEntry> = new
-            .into_iter()
-            .map(|(title, record)| {
-                let watched = watch.get(&title);
-                ui_entry(ctx, user, title, watched, record)
-            })
-            .collect();
-        apply(ctx, entries.iter().cloned().map(ListChange::Add).collect()).await?;
-        entries
-    };
-    after_adding(ctx, &entries).await;
-    Ok(entries.iter().map(|e| e.tmdb_id).collect())
+    let guard = user_changes_guard().await;
+    let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
+    let new: Vec<((MediaType, u64), &TitleRecord)> = films
+        .iter()
+        .zip(&records)
+        .filter(|(id, _)| entry_in(&lists, &user.id, &MediaType::Movie, **id).is_none())
+        .map(|(id, record)| ((MediaType::Movie, *id), record))
+        .collect();
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    let watch = store
+        .watch_of_user(user.id.clone())
+        .await
+        .map_err(|e| watch_unread(&e))?;
+    let added = new.iter().map(|((_, id), _)| *id).collect();
+    let entries = new
+        .into_iter()
+        .map(|(title, record)| {
+            let watched = watch.get(&title);
+            ui_entry(ctx, user, title, watched, record)
+        })
+        .collect();
+    write_adds(ctx, guard, entries).await?;
+    Ok(added)
 }
 
 /// The title record of each of `films`, in their order: the stored one, or for a film that has
-/// none the one TMDB gives. `None` when a film has neither.
+/// none the one TMDB gives. `None` as soon as a film has neither.
+///
+/// [`READS_AT_ONCE`] films are read at a time, all within one `Ctx::tmdb_wait`, so that a press
+/// TMDB does not answer leaves few reads holding places in the client's pacing.
 async fn film_records(ctx: &Ctx, films: &[u64]) -> Option<Vec<TitleRecord>> {
-    let store = &ctx.app.store;
-    let mut records = Vec::with_capacity(films.len());
-    for id in films {
-        records.push(store.get_title(MediaType::Movie, *id).await);
-    }
-    let reads = films.iter().zip(records).map(|(id, stored)| async move {
+    let (store, tmdb) = (&ctx.app.store, &ctx.app.tmdb_client);
+    let deadline = Instant::now() + ctx.tmdb_wait;
+    let reads = films.iter().copied().map(|id| async move {
+        let stored = store.get_title(MediaType::Movie, id).await;
         if stored.is_some() {
             return stored;
         }
-        let tmdb = &ctx.app.tmdb_client;
-        ensure_title_within(store, tmdb, MediaType::Movie, *id, ctx.now, ctx.tmdb_wait).await
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure_title_within(store, tmdb, MediaType::Movie, id, ctx.now, left).await
     });
-    join_all(reads).await.into_iter().collect()
+    let mut reads = stream::iter(reads).buffered(READS_AT_ONCE);
+    let mut records = Vec::with_capacity(films.len());
+    while let Some(record) = reads.next().await {
+        records.push(record?);
+    }
+    Some(records)
 }
 
 /// The entry an add on these pages makes for `title` on `user`'s list, from their watch state of
@@ -617,34 +665,6 @@ fn ui_entry(
 fn watch_unread(e: &AppError) -> Refused {
     warn!("A list add could not read the user's watch state: {e}");
     Refused::Unreadable
-}
-
-/// What follows an add of `entries`, which are written: the log says each, each title's fetch
-/// misses are cleared, and the reconcile job and the episode monitor wake once, so the fetches
-/// start at once.
-async fn after_adding(ctx: &Ctx, entries: &[ListEntry]) {
-    for entry in entries {
-        info!(
-            "User {} added {} {} to the list of {}{}",
-            ctx.user.id,
-            kind(&entry.media_type),
-            entry.tmdb_id,
-            entry.user_id,
-            if entry.counts_from.is_some() {
-                ", counting watching from now"
-            } else {
-                ""
-            }
-        );
-        let store = &ctx.app.store;
-        let cleared = store.clear_fetch_misses_for(entry.media_type.clone(), entry.tmdb_id);
-        if let Err(e) = cleared.await {
-            warn!("The fetch misses of a title just added could not be cleared: {e}");
-        }
-    }
-    ctx.app
-        .reconcile_nudge
-        .send_modify(|n| *n = n.wrapping_add(1));
 }
 
 // ── the page ─────────────────────────────────────────────────────────────────
