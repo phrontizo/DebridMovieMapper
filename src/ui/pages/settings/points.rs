@@ -1669,12 +1669,9 @@ mod tests {
             put_film(&f, 1, uhd).await;
             serve(&f, 1, uhd).await;
             if picked {
-                let mark = crate::picking::SlotPick {
-                    over_the_cap: true,
-                    ..crate::selection::fixtures::mark("a1")
-                };
-                let marks = vec![(movie_slot(1), mark)];
-                f.store.put_slot_picks(marks).await.unwrap();
+                let mark = crate::selection::fixtures::mark("a1");
+                let row = crate::picking::fixtures::above_the_limit(&mark);
+                f.store.put_raw_row("slot_picks", &movie_slot(1), &row);
             }
             let line = first(asked(&f, &never_uhd).await);
             assert_eq!(line, format!("{RULED_OUT}{REPLACED}"), "{picked}");

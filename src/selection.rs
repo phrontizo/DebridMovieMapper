@@ -105,10 +105,6 @@ pub(crate) struct DecidedTables {
     pub picks: HashMap<String, crate::picking::SlotPick>,
     /// The slots whose live mark is not in `picks`, because the picked file has the wrong sound.
     pub void_picks: HashSet<String>,
-    /// The release each sleeping mark names whose slot does not exist, by slot
-    /// ([`crate::store::SlotPicks::without_a_slot`]). Only [`plan_slots_of_sleeping_picks`] asks for
-    /// them: a mark that is not live holds nothing.
-    pub picks_without_a_slot: HashMap<String, String>,
     pub open_picks: HashSet<String>,
     pub judged: Judged,
     /// The day after a language setting or the points changed is still running, in which no slot
@@ -162,10 +158,7 @@ impl DecidedTables {
         now: u64,
     ) -> Result<Self, crate::error::AppError> {
         let turned_away = store.try_turned_away().await?;
-        let crate::store::SlotPicks {
-            live: mut picks,
-            without_a_slot: picks_without_a_slot,
-        } = store.try_slot_picks().await?;
+        let mut picks = store.try_live_slot_picks().await?;
         let keeps = store.try_all_keeps().await?;
         let changes = store.setting_changes().await?;
         let judged =
@@ -189,7 +182,6 @@ impl DecidedTables {
             turned_away,
             picks,
             void_picks,
-            picks_without_a_slot,
             open_picks: HashSet::new(),
             judged: judged.with_corrections(records, &corrections),
             settling: changes.settling(now),
@@ -2357,93 +2349,11 @@ pub(crate) fn parse_slot(slot: &str) -> Option<SlotKey> {
     }
 }
 
-/// PURE planner for the films and episodes no slot covers but which were picked: the pick's mark
-/// names a release, and its slot went with another release (`tables.picks_without_a_slot`, ruling 141
-/// of the points plan). `made` are the slots the planners before it make. Plan a slot on the picked
-/// copy where the library plays the film or the episode from it, so that it is a pick again. A film
-/// plays from the copy that holds the most bytes of it ([`largest_holder`]), and with none in
-/// `made` no other copy outranks that. An episode plays from the best of the files that carry it, the
-/// first episode they carry before any other, ranked as [`plan_missing_episode_slots`] ranks them,
-/// though it may be the only one or a dub by its name. A copy turned away for the slot or of an open
-/// pick gets none, and a kept file of another copy goes before the picked one.
-fn plan_slots_of_sleeping_picks(
-    records: &[(String, TorrentRecord)],
-    selection: &[(String, SelectionEntry)],
-    present: &[&TorrentInfo],
-    prefs: &crate::config::QualityPrefs,
-    tables: &DecidedTables,
-    made: &[SlotCreation],
-) -> Vec<SlotCreation> {
-    let has_one = |slot: &str| {
-        selection.iter().any(|(s, _)| s == slot) || made.iter().any(|c| c.slot == slot)
-    };
-    let picks: Vec<(&String, &String)> = (tables.picks_without_a_slot.iter())
-        .filter(|(slot, _)| !has_one(slot))
-        .collect();
-    if picks.is_empty() {
-        return Vec::new();
-    }
-    let decided = tables.decided();
-    let present_by_hash: HashMap<String, &TorrentInfo> = present
-        .iter()
-        .map(|t| (t.hash.to_ascii_lowercase(), *t))
-        .collect();
-    let records = &decided.judged.all_as_judged(records);
-    let by_title = servable_copies(records, &present_by_hash, decided.judged);
-    let holders = film_holders(records, &present_by_hash);
-    let mut out = Vec::new();
-    for (slot, hash) in picks {
-        let Some(key) = parse_slot(slot) else {
-            continue;
-        };
-        let Some(copies) = by_title.get(&(key.is_movie, key.tmdb)) else {
-            continue;
-        };
-        let may_have_it = |c: &&ServableCopy| {
-            !decided.open(&c.hash) && !decided.refuses(&c.hash, key.tmdb, key.episode)
-        };
-        let candidates: Vec<Candidate> = if let Some(episode) = key.episode {
-            let carries_it = |first: bool| {
-                let may_serve = copies.iter().filter(may_have_it);
-                may_serve
-                    .filter(|c| !first || c.files().by_episode.contains_key(&episode))
-                    .filter_map(|c| {
-                        let file = c.serving(Some(episode), prefs)?.file;
-                        Some(Candidate::of(c, file, slot, prefs))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let first = carries_it(true);
-            if first.is_empty() {
-                carries_it(false)
-            } else {
-                first
-            }
-        } else {
-            let shown = (holders.get(&key.tmdb)).and_then(|held| largest_holder(held, key.tmdb));
-            let plays =
-                |c: &&ServableCopy| shown.as_ref().is_some_and(|(of_it, _)| c.hash == *of_it);
-            (copies.iter().filter(may_have_it).filter(plays))
-                .filter_map(|c| Some(Candidate::of(c, c.files().film?, slot, prefs)))
-                .collect()
-        };
-        if let Some(best) = best_of(candidates).filter(|best| best.copy.hash == *hash) {
-            out.push(SlotCreation {
-                slot: slot.clone(),
-                to: best.entry(),
-            });
-        }
-    }
-    out.sort_by(|a, b| a.slot.cmp(&b.slot));
-    out
-}
-
 /// What [`repoint_to_better_copies`] plans over `records`, `selection` and `present`: the slots
-/// [`plan_missing_episode_slots`], [`plan_missing_film_slots`] and
-/// [`plan_slots_of_sleeping_picks`] make, and the moves of [`plan_selection_repoints`]. In the day
-/// after a language setting or the points changed no slot moves, and only an episode several copies
-/// hold is given one, so a mistaken setting can be put back (rule 14 of the unread-files design,
-/// rule 27 of the points design).
+/// [`plan_missing_episode_slots`] and [`plan_missing_film_slots`] make, and the moves of
+/// [`plan_selection_repoints`]. In the day after a language setting or the points changed no slot
+/// moves, and only an episode several copies hold is given one, so a mistaken setting can be put
+/// back (rule 14 of the unread-files design, rule 27 of the points design).
 pub(crate) fn plan_slots(
     records: &[(String, TorrentRecord)],
     selection: &[(String, SelectionEntry)],
@@ -2459,9 +2369,6 @@ pub(crate) fn plan_slots(
     creations.extend(plan_missing_film_slots(
         records, selection, present, prefs, decided,
     ));
-    let of_picks =
-        plan_slots_of_sleeping_picks(records, selection, present, prefs, tables, &creations);
-    creations.extend(of_picks);
     let repoints = plan_selection_repoints(records, selection, present, prefs, decided);
     (creations, repoints)
 }
@@ -2659,7 +2566,6 @@ pub(crate) mod fixtures {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
-            over_the_cap: false,
         }
     }
 
@@ -5121,16 +5027,8 @@ mod tests {
     #[tokio::test]
     async fn the_repoint_keeps_a_pick_of_the_build_before_in_its_slot() {
         let (store, current) = better_copy_fixture().await;
-        store
-            .put_slot_picks(vec![(
-                episode_slot(7, 1, 1),
-                crate::picking::SlotPick {
-                    over_the_cap: true,
-                    ..mark("pack")
-                },
-            )])
-            .await
-            .unwrap();
+        let row = crate::picking::fixtures::above_the_limit(&mark("pack"));
+        store.put_raw_row("slot_picks", &episode_slot(7, 1, 1), &row);
         let idle = ReadActivity::without_startup_grace();
         let moved = repoint_to_better_copies(
             &store,
@@ -5742,134 +5640,6 @@ mod tests {
         let big = kept(&[("big", &path_of("big"))]);
         let on = film_slot_on(&copies, rows(), &big, DecidedTables::default());
         assert_eq!(on, None, "the tree shows it as it is");
-    }
-
-    /// Ruling 141 of the points plan: a film without a slot whose sleeping pick names a release gets
-    /// one on that copy where the library plays the film from it, so also as the only copy of the
-    /// film, a dub by its name or beside a lesser copy. Where another copy plays or takes the slot, a
-    /// kept one too, or the picked one is turned away for the film or of an open pick, it gets
-    /// none for its pick. With no pick a film held once gets none at all.
-    #[test]
-    fn a_film_whose_pick_sleeps_gets_a_slot_where_the_library_plays_the_picked_copy() {
-        let slot = movie_slot(FILM);
-        let alone = [("pick", 1080)];
-        let above_another = [("pick", 1080), ("low", 720)];
-        let below_another = [("pick", 720), ("good", 1080)];
-        let nothing = DecidedTables::default;
-        let refused = || decided(vec![whole("pick")], vec![], &[]);
-        let open = || decided(vec![], vec![], &["pick"]);
-        let low = &["low"][..];
-        for (case, copies, tables, keeps, picked, on) in [
-            ("alone", &alone[..], nothing(), &[][..], "pick", "pick"),
-            ("no pick", &alone, nothing(), &[], "", ""),
-            ("a pick that is gone", &alone, nothing(), &[], "gone", ""),
-            ("a lesser", &above_another, nothing(), &[], "pick", "pick"),
-            ("of the lesser", &above_another, nothing(), &[], "low", ""),
-            ("another plays", &below_another, nothing(), &[], "pick", ""),
-            ("turned away", &alone, refused(), &[], "pick", ""),
-            ("an open pick", &alone, open(), &[], "pick", ""),
-            (
-                "another is kept",
-                &above_another,
-                nothing(),
-                low,
-                "pick",
-                "low",
-            ),
-        ] {
-            let named = |hash: &'static str| (!hash.is_empty()).then_some(hash);
-            let (picked, on) = (named(picked), named(on));
-            let (records, listing) = film_held(copies);
-            let present: Vec<&TorrentInfo> = listing.iter().collect();
-            let rows = copies.iter().map(|(hash, _)| (*hash, english())).collect();
-            let paths: Vec<String> = keeps.iter().map(|hash| path_of(hash)).collect();
-            let keeps: Vec<(&str, &str)> = (keeps.iter().copied())
-                .zip(paths.iter().map(String::as_str))
-                .collect();
-            let mut tables = judged_in(tables, &records, &film_readings(rows), &kept(&keeps));
-            tables.picks_without_a_slot = (picked.iter())
-                .map(|hash| (slot.clone(), hash.to_string()))
-                .collect();
-            let prefs = crate::languages::fixtures::prefs();
-            let made = |tables: &DecidedTables, slots: &[_]| {
-                let (made, moved) = plan_slots(&records, slots, &present, &prefs, tables);
-                assert!(moved.is_empty(), "{case}");
-                made
-            };
-            let first = made(&tables, &[]);
-            let named: Vec<&str> = first.iter().map(|c| c.to.hash.as_str()).collect();
-            assert_eq!(named, Vec::from_iter(on), "{case}");
-            assert!(
-                first.iter().all(|c| c.to.file_path == path_of(&c.to.hash)),
-                "{case}"
-            );
-            // A slot that is there is left alone, and in the day after a changed setting none is made.
-            let there = [(slot.clone(), sel("elsewhere", "Film.mkv"))];
-            assert!(made(&tables, &there).is_empty(), "{case}");
-            tables.settling = true;
-            assert!(made(&tables, &[]).is_empty(), "{case}");
-        }
-    }
-
-    /// Ruling 141 for the episodes of a show: the picked pack gets the slot of an episode it alone
-    /// holds, and of one another copy holds too when its file is the best. The better single keeps
-    /// it from the pack where the pick was of the lesser. Turned away for one episode, the pack gets
-    /// the slot of the other.
-    #[test]
-    fn an_episode_whose_pick_sleeps_gets_a_slot_where_the_picked_file_is_the_best() {
-        let (records, listing) = single_and_pack();
-        let present: Vec<&TorrentInfo> = listing.iter().collect();
-        let alone = [present[1]];
-        let rows = vec![
-            ("single", "S01E01.mkv", english()),
-            ("pack", "P/S01E01.mkv", english()),
-            ("pack", "P/S01E02.mkv", english()),
-        ];
-        let of_one = |tables: &mut DecidedTables, hash: &str| {
-            let slots = [1, 2].map(|e| (episode_slot(7, 1, e), hash.to_string()));
-            tables.picks_without_a_slot = slots.into();
-        };
-        let made = |present: &[&TorrentInfo], tables: &DecidedTables| {
-            let prefs = crate::languages::fixtures::prefs();
-            let (made, moved) = plan_slots(&records, &[], present, &prefs, tables);
-            assert!(moved.is_empty());
-            let on = made
-                .into_iter()
-                .map(|c| (c.slot, c.to.hash, c.to.file_path));
-            on.collect::<Vec<_>>()
-        };
-        let on_the_pack = |e: u32| {
-            let path = format!("P/S01E0{e}.mkv");
-            (episode_slot(7, 1, e), "pack".to_string(), path)
-        };
-        let read = readings(rows);
-        let mut tables = judged_in(DecidedTables::default(), &records, &read, &Keeps::new());
-        assert!(made(&alone, &tables).is_empty(), "no pick, one copy");
-        assert_eq!(
-            made(&present, &tables),
-            [on_the_pack(1)],
-            "no pick, two copies"
-        );
-        of_one(&mut tables, "pack");
-        assert_eq!(made(&alone, &tables), [on_the_pack(1), on_the_pack(2)]);
-        assert_eq!(made(&present, &tables), [on_the_pack(1), on_the_pack(2)]);
-        of_one(&mut tables, "single");
-        assert_eq!(made(&present, &tables), [on_the_pack(1)]);
-
-        let second = crate::turned_away::Scope::Episode {
-            show: 7,
-            season: 1,
-            episode: 2,
-        };
-        let row = crate::turned_away::fixtures::row("pack", second, vec![], 1);
-        tables = judged_in(
-            decided(vec![row], vec![], &[]),
-            &records,
-            &read,
-            &Keeps::new(),
-        );
-        of_one(&mut tables, "pack");
-        assert_eq!(made(&alone, &tables), [on_the_pack(1)]);
     }
 
     /// An episode without a slot gets one on a copy with the wrong sound only when no other

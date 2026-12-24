@@ -4780,11 +4780,8 @@ mod tests {
         let (store, app, _) = moving(&[], &[("refused", 404), ("busy", 503)], &items).await;
         let here = owned(MediaKind::Movie, 2, None, &[]);
         store.put_owned("here".into(), here).await.unwrap();
-        let above = |hash: &str| crate::picking::SlotPick {
-            over_the_cap: true,
-            ..crate::selection::fixtures::mark(hash)
-        };
-        let marks = items.map(|(hash, id)| (crate::store::movie_slot(id), above(hash)));
+        let mark = crate::selection::fixtures::mark;
+        let marks = items.map(|(hash, id)| (crate::store::movie_slot(id), mark(hash)));
         store.put_slot_picks(marks.to_vec()).await.unwrap();
         run_once(&app).await;
         let state = load_state(&store).await.unwrap().unwrap();

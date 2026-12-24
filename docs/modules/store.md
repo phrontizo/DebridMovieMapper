@@ -212,7 +212,6 @@ It stores the request's hash and its `passed_over` hashes in lower case, and `pu
 A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
 `put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
 `put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
-`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`; no job calls it any more, since a request with that field set is taken like any other (`picking.md`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
@@ -220,21 +219,18 @@ So a job that read a request, and then finds that a new pick replaced it, neithe
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
 `put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
-A mark with `over_the_cap`, which only a build with a highest resolution made, whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, rulings 141 and 158 of the points plan).
-Any other mark goes when its slot is given another release (`only_the_mark_of_a_pick_above_the_limit_sleeps`).
-Every write of a slot settles the slot's mark in its own transaction:
+A mark ends with its slot, or when the slot is given another release, in the transaction that writes that, and it does not come back with the hash (rule 20 of the releases design, `keep_mark_only_for`, `a_mark_ends_when_its_slot_is_given_another_release`, `a_slot_written_with_another_hash_drops_its_mark`):
 
-- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` leave such a mark of another release asleep while that release has a record or a move to another debrid account waits for it, and remove any other (`settle_the_mark_of_a_written_slot`, `a_mark_sleeps_while_its_release_has_a_record`, `a_slot_written_with_another_hash_drops_the_mark_of_a_release_with_no_record`).
-- `forget_torrent` and `mark_removed_and_forget` remove every mark of the release they forget, and leave the marks of other releases that can sleep asleep on the slots that go with it (`settle_the_mark_of_a_removed_slot`, `forgetting_a_release_drops_every_mark_that_names_it`).
-  While a move waits for the release and its record was not `Verified`, its own marks stay, since the add was taken back and is made again.
-- `apply_correction` removes the mark of the release it corrects from each slot it clears, and from each slot whose film or episode it takes that release's files off, though the slot names another release by then (`is_taken_off`, `a_correction_of_the_picked_release_s_own_file_ends_a_sleeping_pick`).
-- `begin_account_move` removes the mark of a release the library holds whose slot names another one (`a_move_drops_the_marks_whose_slot_names_another_release`). In the new account the release could reach its empty slot first, and the woken pick would cost the copy that had the slot its place.
-  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_beside_a_copy_that_reaches_the_new_account_first`, rulings 153 and 159 of the points plan).
+- `put_selection`, `repoint_selection_if`, `create_selection_if_absent`, `put_selection_unless_picked` and `repoint_selections_unless_picked` remove the slot's mark when they write another hash.
+- `forget_torrent` and `mark_removed_and_forget` remove the mark of each slot they remove, and every other mark of the release they forget, whatever its slot holds (`a_mark_goes_with_the_slot_of_another_release`, `forgetting_a_release_drops_every_mark_that_names_it`).
+  While a move waits for the release and its record was not `Verified`, its marks stay, since the add was taken back and is made again.
+- `apply_correction` removes the mark of each slot it clears, and so does the test-only `remove_selection`.
+- `begin_account_move` removes the mark of a release the library holds whose slot names another one (`a_move_drops_the_marks_whose_slot_names_another_release`).
+  The mark of a release that has not arrived from a move before this one stays while the new move waits for it too (`a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for`, `a_mark_waits_for_its_release_until_another_copy_takes_the_slot`, rulings 153 and 159 of the points plan).
 - `put_move_state` stores how far a move has got and removes every mark of the releases it gave up (`the_pick_of_a_release_the_move_gives_up_ends`).
 
-`try_slot_picks` gives the live marks with the release each mark names whose slot is gone.
-Only the selection repoint asks for the second, to make that slot again (`selection.md`).
 A write of the mark's own hash keeps it, and one that does not decode goes with the next write or removal of its slot.
+A mark or a request a build with a highest resolution stored has a field `over_the_cap`, which is read past (`a_mark_and_a_request_of_a_build_with_a_limit_read_like_any_other`).
 `put_selection_unless_picked(slot, entry, unless)` and `repoint_selections_unless_picked(moves)`, which writes every `SlotMove` (a slot, the entry it must hold, the new entry and `unless`) in one transaction or none, are the guarded writes: in the write's own transaction they give way to a live mark on the slot of a release other than the one written, unless that release is `unless`, and answer whether they wrote (`a_guarded_slot_write_gives_way_to_a_live_pick`).
 `observe` and the selection repoint write through them, so neither takes a slot from a live pick, as `put_selection` would.
 `swap_in_pick_slots(writes, ends)` is the pick job's swap: one transaction that writes every `PickSlotWrite` (a slot, the entry it held when read, the new entry and the mark), and writes nothing, answering `false`, when any slot no longer holds what was read, so a swap that does not land leaves no mark behind (`a_pick_is_swapped_into_its_slots_with_its_marks_or_not_at_all`).

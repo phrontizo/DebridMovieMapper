@@ -180,13 +180,10 @@ const TURNED_AWAY_TABLE: BytesTable = TableDefinition::new("turned_away");
 /// by a move to another debrid account. Added without a schema bump, as `turned_away` is.
 const PICK_REQUESTS_TABLE: BytesTable = TableDefinition::new("pick_requests");
 /// The mark of a pick on each slot it filled: the slot key (`movie_slot` / `episode_slot`) ->
-/// serde_json(`SlotPick`). A mark is live while the slot's `selection` row names its hash. One of a
-/// pick made above the highest resolution sleeps while the slot names another release or is gone;
-/// any other goes then. Each goes with the release's record, with another pick for the slot, or with
-/// a correction that takes the release's file off it, in the transaction that writes that
-/// ([`settle_the_mark_of_a_written_slot`] and the functions after it). A move to another debrid
-/// account keeps those of the releases it waits for ([`Store::begin_account_move`]). Added without a
-/// schema bump, as `turned_away` is.
+/// serde_json(`SlotPick`). A mark is live while the slot's `selection` row names its hash; every
+/// write that puts another hash in the slot, or removes the slot, removes its mark in the same
+/// transaction ([`keep_mark_only_for`]). A move to another debrid account keeps those of the releases
+/// it waits for ([`Store::begin_account_move`]). Added without a schema bump, as `turned_away` is.
 const SLOT_PICKS_TABLE: BytesTable = TableDefinition::new("slot_picks");
 /// Each show's translation between the search's episode numbers and TMDB's ([`crate::numbering`]):
 /// the show's TMDB id in decimal -> serde_json(`NumberingRow`). Rebuildable: the reconcile job reads
@@ -515,14 +512,10 @@ fn held_by_another_pick(
     }))
 }
 
-/// The stored mark `raw`, if it decodes.
-fn mark_in(raw: &[u8]) -> Option<crate::picking::SlotPick> {
-    serde_json::from_slice(raw).ok()
-}
-
 /// The release the stored mark `raw` names, if it decodes.
 fn marked_release(raw: &[u8]) -> Option<String> {
-    mark_in(raw).map(|mark| mark.hash)
+    let mark = serde_json::from_slice::<crate::picking::SlotPick>(raw);
+    mark.ok().map(|mark| mark.hash)
 }
 
 /// Whether the record of the release `hash` is stored in `txn`.
@@ -547,43 +540,21 @@ fn a_move_waits_for(txn: &redb::WriteTransaction, hash: &str) -> Result<bool, re
     }))
 }
 
-/// Settle the mark of `slot` in `txn` as the slot is written with `hash`. A mark that names another
-/// release sleeps, and is live again once the slot names that one, only when the pick was made above
-/// the highest resolution (rule 20 of the releases design, ruling 158 of the points plan) and its
-/// release has a record or a move to another account still waits for it. Any other mark of another
-/// release is removed, and so is one that does not decode.
-fn settle_the_mark_of_a_written_slot(
+/// Remove the mark of `slot` in `txn` unless it decodes and names `hash`: the slot is written with
+/// `hash`, or removed (`None`). So a pick ends when its slot is given another release or goes
+/// (rule 20 of the releases design), and the mark does not come back with its hash.
+fn keep_mark_only_for(
     txn: &redb::WriteTransaction,
     slot: &str,
-    hash: &str,
+    hash: Option<&str>,
 ) -> Result<(), redb::Error> {
     let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
-    let mark = marks.get(slot)?.and_then(|raw| mark_in(raw.value()));
-    let stays = match mark {
-        Some(mark) => {
-            mark.hash.eq_ignore_ascii_case(hash)
-                || (mark.over_the_cap
-                    && (is_recorded(txn, &mark.hash)? || a_move_waits_for(txn, &mark.hash)?))
-        }
-        None => false,
+    let named = marks.get(slot)?.and_then(|raw| marked_release(raw.value()));
+    let keep = match (named, hash) {
+        (Some(named), Some(hash)) => named.eq_ignore_ascii_case(hash),
+        _ => false,
     };
-    if !stays {
-        marks.remove(slot)?;
-    }
-    Ok(())
-}
-
-/// Settle the mark of `slot` in `txn` as the slot, which named the release `hash`, is removed: a
-/// pick of that release ends with it (rule 20 of the releases design). A mark that names another
-/// release sleeps on when the pick was made above the highest resolution, and any other is removed.
-fn settle_the_mark_of_a_removed_slot(
-    txn: &redb::WriteTransaction,
-    slot: &str,
-    hash: &str,
-) -> Result<(), redb::Error> {
-    let mut marks = txn.open_table(SLOT_PICKS_TABLE)?;
-    let mark = marks.get(slot)?.and_then(|raw| mark_in(raw.value()));
-    if !mark.is_some_and(|mark| mark.over_the_cap && !mark.hash.eq_ignore_ascii_case(hash)) {
+    if !keep {
         marks.remove(slot)?;
     }
     Ok(())
@@ -602,37 +573,6 @@ fn slots_marked_for(
         }
     }
     Ok(slots)
-}
-
-/// Whether a correction takes the release's files off the film or the episode of `slot`: `before`
-/// places files on it, and `after` none of those. Another file it moves onto the slot was no part
-/// of a pick made for the slot.
-fn is_taken_off(before: &TorrentRecord, after: &TorrentRecord, slot: &str) -> bool {
-    let on_it = |rec: &TorrentRecord| -> std::collections::HashSet<String> {
-        let files = rec.read_files().iter();
-        files
-            .filter(|f| {
-                crate::languages::slots_of(&f.placement)
-                    .iter()
-                    .any(|s| s == slot)
-            })
-            .map(|f| f.path.clone())
-            .collect()
-    };
-    let before = on_it(before);
-    !before.is_empty() && before.is_disjoint(&on_it(after))
-}
-
-/// The marks of the slots, as one read gives them ([`Store::try_slot_picks`]).
-#[derive(Debug, Clone, Default)]
-pub struct SlotPicks {
-    /// The live ones, by slot: the slot names their release.
-    pub live: HashMap<String, crate::picking::SlotPick>,
-    /// The release each sleeping mark names whose slot does not exist, by slot. The repoint alone
-    /// asks for them, to make the slot where that release would serve it
-    /// (`selection::plan_slots_of_sleeping_picks`). A mark whose slot names another release is in
-    /// neither, since it holds nothing.
-    pub without_a_slot: HashMap<String, String>,
 }
 
 /// The three list tables, read together by [`Store::list_snapshot`].
@@ -4451,7 +4391,7 @@ impl Store {
         for slot in &slots {
             selection.remove(slot.as_str())?;
             if !marked.contains(slot) {
-                settle_the_mark_of_a_removed_slot(txn, slot, hash)?;
+                keep_mark_only_for(txn, slot, None)?;
             }
         }
         // Every pick of the release ends with it (rule 20 of the releases design), the marks of
@@ -4874,14 +4814,7 @@ impl Store {
                             });
                         if names_it {
                             selection.remove(slot.as_str()).map_err(db_err)?;
-                            settle_the_mark_of_a_removed_slot(&txn, slot, &key).map_err(db_err)?;
-                        }
-                    }
-                    // A pick of the release also ends where another release has its slot now.
-                    let mut marks = txn.open_table(SLOT_PICKS_TABLE).map_err(db_err)?;
-                    for slot in slots_marked_for(&marks, &key).map_err(db_err)? {
-                        if is_taken_off(&copy.before, &copy.after, &slot) {
-                            marks.remove(slot.as_str()).map_err(db_err)?;
+                            keep_mark_only_for(&txn, slot, None).map_err(db_err)?;
                         }
                     }
                 }
@@ -7369,8 +7302,8 @@ impl Store {
 
     // ── selection accessors (SP3) ─────────────────────────────────────────────
 
-    /// Write `entry` to `slot`. A pick mark that names another release than `entry`'s sleeps from
-    /// then on or goes ([`settle_the_mark_of_a_written_slot`]).
+    /// Write `entry` to `slot`. The slot's pick mark is removed in the same transaction unless it
+    /// names `entry`'s hash ([`keep_mark_only_for`]).
     pub async fn put_selection(&self, slot: String, entry: SelectionEntry) -> Result<(), AppError> {
         let bytes = serde_json::to_vec(&entry)
             .map_err(|e| AppError::Task(format!("serialise SelectionEntry for {slot}: {e}")))?;
@@ -7379,7 +7312,7 @@ impl Store {
             let txn = db.begin_write()?;
             txn.open_table(SELECTION_TABLE)?
                 .insert(slot.as_str(), bytes.as_slice())?;
-            settle_the_mark_of_a_written_slot(&txn, &slot, &entry.hash)?;
+            keep_mark_only_for(&txn, &slot, Some(&entry.hash))?;
             txn.commit()?;
             Ok(())
         })
@@ -7424,10 +7357,10 @@ impl Store {
     /// Write `entry` to `slot` unless the slot holds a live pick of another release (rule 18 of the
     /// releases design): its entry names a hash other than `entry`'s, and the slot's mark names
     /// that hash. A pick of the release `unless`, which the caller found it may replace (a copy
-    /// turned away for the slot), does not hold the slot. Returns whether it wrote; the mark of
-    /// another release then sleeps or goes ([`settle_the_mark_of_a_written_slot`]). `observe` writes
-    /// the slots of a copy it has checked with it, so a pick swapped in while the copy was checked
-    /// keeps its slot.
+    /// turned away for the slot), does not hold the slot. Returns whether it wrote; a write removes
+    /// the slot's mark unless it names `entry`'s hash ([`keep_mark_only_for`]). `observe` writes the
+    /// slots of a copy it has checked with it, so a pick swapped in while the copy was checked keeps
+    /// its slot.
     pub async fn put_selection_unless_picked(
         &self,
         slot: String,
@@ -7462,8 +7395,8 @@ impl Store {
 
     /// The compare-and-set behind [`Store::repoint_selection_if`] and
     /// [`Store::create_selection_if_absent`]: write `new` to `slot` only while its current entry is
-    /// `expected` (`None`: no entry). A write settles the slot's pick mark
-    /// ([`settle_the_mark_of_a_written_slot`]).
+    /// `expected` (`None`: no entry). A write removes the slot's pick mark unless it names `new`'s
+    /// hash ([`keep_mark_only_for`]).
     async fn write_selection_if(
         &self,
         slot: String,
@@ -7525,7 +7458,7 @@ impl Store {
                 }
             }
             for (write, _) in &rows {
-                settle_the_mark_of_a_written_slot(&txn, &write.slot, &write.new.hash)
+                keep_mark_only_for(&txn, &write.slot, Some(&write.new.hash))
                     .map_err(AppError::Db)?;
             }
             txn.commit().map_err(|e| AppError::Db(e.into()))?;
@@ -7771,18 +7704,6 @@ impl Store {
         .await
     }
 
-    /// Note on the request `expected`, made above the resolution cap, that the search no longer
-    /// drops its release for the cap, so it is taken as a plain pick and its copy is no stopgap
-    /// (rule 19 of the numbering design), under the same compare-and-set as
-    /// [`Self::set_pick_state`]. Answers whether it wrote.
-    pub async fn take_pick_as_plain(
-        &self,
-        expected: &crate::picking::PickRequest,
-    ) -> Result<bool, AppError> {
-        self.change_pick(expected, |req| req.over_the_cap = false)
-            .await
-    }
-
     /// Put the request `expected` back to `Waiting` and count the time in its `fetch_retakes`
     /// (ruling 21), under the same compare-and-set as [`Self::set_pick_state`]. It is then fetched
     /// as a new copy, so the time the check of the copy it had was first put off goes (ruling 29).
@@ -8003,18 +7924,12 @@ impl Store {
     pub async fn try_live_slot_picks(
         &self,
     ) -> Result<HashMap<String, crate::picking::SlotPick>, AppError> {
-        Ok(self.try_slot_picks().await?.live)
-    }
-
-    /// The live marks, as [`Self::try_live_slot_picks`] gives them, and the sleeping ones whose slot
-    /// does not exist ([`SlotPicks`]). A slot that does not decode exists.
-    pub async fn try_slot_picks(&self) -> Result<SlotPicks, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let txn = db.begin_read().map_err(db_err)?;
             let marks = txn.open_table(SLOT_PICKS_TABLE).map_err(db_err)?;
             let selection = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
-            let mut out = SlotPicks::default();
+            let mut out = HashMap::new();
             for row in marks.iter().map_err(db_err)? {
                 let (k, v) = row.map_err(db_err)?;
                 let slot = k.value();
@@ -8022,15 +7937,13 @@ impl Store {
                     error!("the pick of slot {slot} does not decode; it is not live");
                     continue;
                 };
-                let Some(row) = selection.get(slot).map_err(db_err)? else {
-                    let named = mark.hash.to_ascii_lowercase();
-                    out.without_a_slot.insert(slot.to_string(), named);
-                    continue;
-                };
-                let live = serde_json::from_slice::<SelectionEntry>(row.value())
-                    .is_ok_and(|entry| entry.hash.eq_ignore_ascii_case(&mark.hash));
+                let live = selection
+                    .get(slot)
+                    .map_err(db_err)?
+                    .and_then(|raw| serde_json::from_slice::<SelectionEntry>(raw.value()).ok())
+                    .is_some_and(|entry| entry.hash.eq_ignore_ascii_case(&mark.hash));
                 if live {
-                    out.live.insert(slot.to_string(), mark);
+                    out.insert(slot.to_string(), mark);
                 }
             }
             Ok(out)
@@ -8457,12 +8370,8 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
-            let named = (txn.open_table(SELECTION_TABLE)?)
-                .remove(slot.as_str())?
-                .and_then(|raw| serde_json::from_slice::<SelectionEntry>(raw.value()).ok());
-            if let Some(named) = named {
-                settle_the_mark_of_a_removed_slot(&txn, &slot, &named.hash)?;
-            }
+            txn.open_table(SELECTION_TABLE)?.remove(slot.as_str())?;
+            keep_mark_only_for(&txn, &slot, None)?;
             txn.commit()?;
             Ok(())
         })
@@ -8892,11 +8801,10 @@ impl Store {
     /// stuck times its listings counted (`stuck_since`). The users and their sessions, lists and
     /// watch state, the leaving times, the title records, the blacklist, the upgrade
     /// cursor, the corrections, the turned-away releases, the pick requests, the marks of picks, the
-    /// episode numberings, the readings and the kept files are kept, but for two kinds of mark. One
-    /// goes whose slot names another release, though its own is in the library: that release could
-    /// reach the empty slot first in the new account, and the woken pick would cost the copy that has
-    /// the slot now its place (rulings 143 and 153 of the points plan). And one goes whose release a
-    /// move before this one waited for and `state` does not. On `Err` nothing changed.
+    /// episode numberings, the readings and the kept files are kept, but for two kinds of mark (rule 20
+    /// of the releases design). One goes whose slot names another release, so that it holds nothing
+    /// when its own release reaches the empty slot first in the new account. And one goes whose
+    /// release a move before this one waited for and `state` does not. On `Err` nothing changed.
     pub async fn begin_account_move(
         &self,
         state: crate::account_move::MoveState,
@@ -18020,16 +17928,15 @@ mod tests {
             passed_over: vec!["pppp".into()],
             by: "a1".into(),
             at: 10,
-            over_the_cap: false,
         }
     }
 
-    /// The mark of a pick of `hash` made above the highest resolution.
-    fn mark_above(hash: &str) -> SlotPick {
-        SlotPick {
-            over_the_cap: true,
-            ..mark(hash)
-        }
+    /// [`mark`] of `hash`, in lower case, as the build of commit a9f0de3 stored it for a pick above
+    /// the highest resolution it had.
+    fn older_mark(hash: &str) -> String {
+        format!(
+            r#"{{"hash":"{hash}","passed_over":["pppp"],"by":"a1","at":10,"over_the_cap":true}}"#
+        )
     }
 
     fn serving(hash: &str) -> SelectionEntry {
@@ -18061,7 +17968,6 @@ mod tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         }
     }
 
@@ -18563,11 +18469,40 @@ mod tests {
         assert!(st.try_live_slot_picks().await.is_err());
     }
 
-    /// Ruling 141 of the points plan (rule 20): while the picked release has a record, its mark
-    /// sleeps when its slot is given another release, by whichever write, and when that release is
-    /// forgotten with the slot. It is live again once the slot names it.
+    /// The build of commit a9f0de3 stored these rows for a pick above the highest resolution it had.
+    /// They read as a mark and a request like any other, and a request written again loses the field.
     #[tokio::test]
-    async fn a_mark_sleeps_while_its_release_has_a_record() {
+    async fn a_mark_and_a_request_of_a_build_with_a_limit_read_like_any_other() {
+        let st = Store::in_memory();
+        st.put_raw_row("slot_picks", "m|7", older_mark("aaaa").as_bytes());
+        st.put_selection(movie_slot(7), serving("aaaa"))
+            .await
+            .unwrap();
+        let request = r#"{"scope":{"title":{"kind":"Movie","tmdb_id":7},"episode":null},"hash":"aaaa","holds":"Film","passed_over":["pppp"],"by":"a1","by_name":"Admin","at":10,"state":"Waiting","fetch_retakes":0,"check_put_off_at":null,"over_the_cap":true}"#;
+        st.put_raw_row("pick_requests", "m|7", request.as_bytes());
+
+        let live = st.try_live_slot_picks().await.unwrap();
+        assert_eq!(live, HashMap::from([(movie_slot(7), mark("aaaa"))]));
+        let waiting = pick_of(film_scope(7), "aaaa", PickState::Waiting);
+        assert_eq!(st.try_pick_requests().await.unwrap(), vec![waiting.clone()]);
+        assert!(st
+            .set_pick_state(&waiting, PickState::Checking)
+            .await
+            .unwrap());
+        let checking = pick_of(film_scope(7), "aaaa", PickState::Checking);
+        assert_eq!(
+            st.try_pick_requests().await.unwrap(),
+            vec![checking.clone()]
+        );
+        let written = serde_json::to_string(&checking).unwrap();
+        assert!(!written.contains("over_the_cap"), "{written}");
+    }
+
+    /// Rule 20 of the releases design: a pick is over once its slot is given another release, by
+    /// whichever write, though the picked release stays in the library. The mark does not come back
+    /// when the slot does. A mark a build with a limit made for a pick above it ends the same way.
+    #[tokio::test]
+    async fn a_mark_ends_when_its_slot_is_given_another_release() {
         let slot = || movie_slot(7);
         let to = |from: &str, hash: &str, unless: Option<&str>| SlotMove {
             slot: movie_slot(7),
@@ -18575,13 +18510,17 @@ mod tests {
             new: serving(hash),
             unless: unless.map(str::to_string),
         };
-        for write in 0..4 {
+        for (write, older) in (0..4).flat_map(|write| [(write, false), (write, true)]) {
             let st = Store::in_memory();
             seed_forget_fixture(&st, "pick", &[("m|7", "pick")]).await;
             seed_forget_fixture(&st, "found", &[]).await;
-            st.put_slot_picks(vec![(slot(), mark_above("PICK"))])
-                .await
-                .unwrap();
+            if older {
+                st.put_raw_row("slot_picks", "m|7", older_mark("pick").as_bytes());
+            } else {
+                st.put_slot_picks(vec![(slot(), mark("PICK"))])
+                    .await
+                    .unwrap();
+            }
             let live = async || !st.try_live_slot_picks().await.unwrap().is_empty();
             assert!(live().await, "write {write}");
             match write {
@@ -18599,187 +18538,40 @@ mod tests {
                     .await
                     .unwrap()),
             }
-            let asleep = [("m|7".to_string(), "pick".to_string())];
-            assert_eq!(stored_marks(&st).await, asleep, "write {write}");
-            assert!(!live().await, "write {write}");
-            let held = st
-                .put_selection_unless_picked(slot(), serving("other"), None)
-                .await;
-            assert!(
-                held.unwrap(),
-                "write {write}: a sleeping mark holds no slot"
-            );
-            st.put_selection(slot(), serving("found")).await.unwrap();
-
-            let of_both = |picks: SlotPicks| {
-                let live: Vec<String> = picks.live.into_values().map(|mark| mark.hash).collect();
-                let none: Vec<_> = picks.without_a_slot.into_iter().collect();
-                (live, none)
-            };
-            assert_eq!(
-                of_both(st.try_slot_picks().await.unwrap()),
-                (vec![], vec![]),
-                "write {write}: its slot names another release"
-            );
+            let case = format!("write {write}, older {older}");
+            assert!(stored_marks(&st).await.is_empty(), "{case}");
             if write % 2 == 0 {
                 st.forget_torrent("found".into()).await.unwrap();
             } else {
                 st.mark_removed_and_forget("found".into(), 5).await.unwrap();
             }
-            assert_eq!(stored_marks(&st).await, asleep, "write {write}");
-            assert_eq!(
-                of_both(st.try_slot_picks().await.unwrap()),
-                (vec![], asleep.to_vec()),
-                "write {write}: it has no slot"
-            );
             assert!(st
-                .create_selection_if_absent(slot(), serving("Pick"))
+                .create_selection_if_absent(slot(), serving("pick"))
                 .await
                 .unwrap());
-            assert!(live().await, "write {write}: it is a pick again");
-            assert!(st.try_slot_picks().await.unwrap().without_a_slot.is_empty());
-
-            // Another pick for the slot, or the release's own end.
-            st.put_selection(slot(), serving("found")).await.unwrap();
-            if write < 2 {
-                let of_the_new = vec![PickSlotWrite {
-                    slot: slot(),
-                    expected: Some(serving("found")),
-                    new: serving("new"),
-                    mark: mark("new"),
-                }];
-                let swapped = st.swap_in_pick_slots(of_the_new, vec![]).await;
-                assert!(swapped.unwrap().is_some());
-                let new = [("m|7".to_string(), "new".to_string())];
-                assert_eq!(stored_marks(&st).await, new, "write {write}");
-            } else {
-                st.forget_torrent("pick".into()).await.unwrap();
-                assert!(stored_marks(&st).await.is_empty(), "write {write}");
-            }
+            assert!(!live().await, "{case}: the slot comes back without it");
         }
     }
 
-    /// Ruling 141: a correction ends the pick of a release whose own file it takes off the picked
-    /// episode, though another release has the slot now. One that takes the file of that other
-    /// release off it, or a clip of the picked release beside its episode, leaves the mark asleep.
+    /// Rule 20: a slot that goes with the release it names takes whatever mark it has with it.
     #[tokio::test]
-    async fn a_correction_of_the_picked_release_s_own_file_ends_a_sleeping_pick() {
-        use crate::torrents::fixtures::{added_directly, episode_file, show};
-        let slot = episode_slot(9, 1, 1);
-        let holding = |files: &[(&str, (u32, u32))]| {
-            let files = files
-                .iter()
-                .map(|(path, ep)| episode_file(path, 9_000, 9, &[*ep]));
-            added_directly(vec![show(9, "S", "2020")], files.collect())
-        };
-        let pack = holding(&[
-            ("one.mkv", (1, 1)),
-            ("clip.mkv", (1, 1)),
-            ("two.mkv", (1, 2)),
-        ]);
-        let found = holding(&[("f.mkv", (1, 1))]);
-        for (case, hash, after, sleeps) in [
-            (
-                "its files",
-                "pick",
-                holding(&[
-                    ("one.mkv", (1, 3)),
-                    ("clip.mkv", (1, 3)),
-                    ("two.mkv", (1, 1)),
-                ]),
-                false,
-            ),
-            (
-                "its clip",
-                "pick",
-                holding(&[
-                    ("one.mkv", (1, 1)),
-                    ("clip.mkv", (1, 3)),
-                    ("two.mkv", (1, 2)),
-                ]),
-                true,
-            ),
-            (
-                "the other release's",
-                "found",
-                holding(&[("f.mkv", (1, 5))]),
-                true,
-            ),
-        ] {
+    async fn a_mark_goes_with_the_slot_of_another_release() {
+        for older in [older_mark("pick"), older_mark("found")] {
             let st = Store::in_memory();
-            for (hash, record) in [("pick", &pack), ("found", &found)] {
-                st.put_torrent(hash.into(), record.clone()).await.unwrap();
-            }
-            st.put_slot_picks(vec![(slot.clone(), mark_above("pick"))])
-                .await
-                .unwrap();
-            st.put_selection(slot.clone(), serving("found"))
-                .await
-                .unwrap();
-            let (before, slots) = match hash {
-                "pick" => (pack.clone(), vec![]),
-                _ => (found.clone(), vec![(slot.clone(), serving("found"))]),
-            };
-            let write = CorrectionWrite {
-                copies: vec![crate::correcting::CopyChange {
-                    hash: hash.into(),
-                    before,
-                    after,
-                    corrections: vec![],
-                    corrections_before: vec![],
-                    slots,
-                }],
-                lists: vec![],
-                plays: vec![],
-                now: 5000,
-                numbering: None,
-            };
-            assert!(st.apply_correction(write).await.unwrap(), "{case}");
-            assert_eq!(stored_marks(&st).await.len(), usize::from(sleeps), "{case}");
-            let has_a_slot = st.get_selection(slot.clone()).await.is_some();
-            assert_eq!(has_a_slot, hash == "pick", "{case}");
-        }
-    }
-
-    /// Ruling 158 of the points plan: a pick within the limit ends as its slot is given another
-    /// release, though its own has a record, and with the slot of that release. One made above the
-    /// limit sleeps through both.
-    #[tokio::test]
-    async fn only_the_mark_of_a_pick_above_the_limit_sleeps() {
-        for above in [false, true] {
-            let of_it = || {
-                if above {
-                    mark_above("pick")
-                } else {
-                    mark("pick")
-                }
-            };
-            let st = Store::in_memory();
-            seed_forget_fixture(&st, "pick", &[("m|7", "pick")]).await;
+            seed_forget_fixture(&st, "pick", &[]).await;
             seed_forget_fixture(&st, "found", &[("m|8", "found")]).await;
-            let marks = [7, 8].map(|film| (movie_slot(film), of_it()));
-            st.put_slot_picks(marks.to_vec()).await.unwrap();
-            st.put_selection(movie_slot(7), serving("found"))
-                .await
-                .unwrap();
-            let stored = async || {
-                let marks = stored_marks(&st).await.into_iter();
-                marks.map(|(slot, _)| slot).collect::<Vec<_>>()
-            };
-            let written: &[&str] = if above { &["m|7", "m|8"] } else { &["m|8"] };
-            assert_eq!(stored().await, written, "above {above}");
+            st.put_raw_row("slot_picks", "m|8", older.as_bytes());
             st.forget_torrent("found".into()).await.unwrap();
-            let left: &[&str] = if above { &["m|7", "m|8"] } else { &[] };
-            assert_eq!(stored().await, left, "above {above}");
+            assert!(stored_marks(&st).await.is_empty(), "{older}");
         }
     }
 
-    /// Decision 2: where the picked release has no record, every write that puts another hash in its
-    /// slot drops the slot's mark in the same transaction, as the removal of the slot does whose
-    /// entry names it (rule 20). A write of the mark's own hash keeps it, and a compare-and-set that
-    /// does not write leaves it.
+    /// Decision 2: every write that puts another hash in a slot, or removes the slot, drops the
+    /// slot's mark in the same transaction, so a pick ends when it is replaced or its copy goes
+    /// and cannot come back with the hash (rule 20). A write of the mark's own hash keeps it, and
+    /// a compare-and-set that does not write leaves it.
     #[tokio::test]
-    async fn a_slot_written_with_another_hash_drops_the_mark_of_a_release_with_no_record() {
+    async fn a_slot_written_with_another_hash_drops_its_mark() {
         // put_selection.
         let st = Store::in_memory();
         st.put_selection(movie_slot(7), serving("aaaa"))
@@ -18870,9 +18662,8 @@ mod tests {
         );
     }
 
-    /// Rule 20: forgetting a release ends every pick of it, a sleeping one too, whose slot names
-    /// another release, so it cannot come alive when the release reaches that slot again some other
-    /// way.
+    /// Rule 20: forgetting a release ends every pick of it, so a mark whose slot names another
+    /// release cannot come alive when the release reaches that slot again some other way.
     #[tokio::test]
     async fn forgetting_a_release_drops_every_mark_that_names_it() {
         for removed in [false, true] {
@@ -20505,14 +20296,6 @@ mod account_move_tests {
         }
     }
 
-    /// The mark of a pick of `hash`, made above the highest resolution or within it.
-    fn mark_of(hash: &str, above: bool) -> crate::picking::SlotPick {
-        crate::picking::SlotPick {
-            over_the_cap: above,
-            ..crate::selection::fixtures::mark(hash)
-        }
-    }
-
     /// The slots with a stored mark, in order.
     async fn marked(store: &Store) -> Vec<String> {
         let mut slots: Vec<String> = store.stored_slot_picks().await.into_keys().collect();
@@ -20545,35 +20328,33 @@ mod account_move_tests {
     /// move does not.
     #[tokio::test]
     async fn a_second_move_keeps_the_mark_of_a_release_the_first_still_waits_for() {
-        for above in [false, true] {
-            let store = Store::in_memory();
-            library(&store).await;
-            store
-                .put_selection(movie_slot(2), entry("bbbb"))
-                .await
-                .unwrap();
-            store
-                .put_slot_picks(vec![(movie_slot(2), mark_of("bbbb", above))])
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                moves(&store, &["aaaa", "BBBB"]).await;
-                assert_eq!(marked(&store).await, [movie_slot(2)], "above {above}");
-                assert!(store.try_live_slot_picks().await.unwrap().is_empty());
-            }
-            moves(&store, &["aaaa"]).await;
-            assert!(marked(&store).await.is_empty(), "above {above}");
+        let store = Store::in_memory();
+        library(&store).await;
+        store
+            .put_selection(movie_slot(2), entry("bbbb"))
+            .await
+            .unwrap();
+        let mark = crate::selection::fixtures::mark("bbbb");
+        store
+            .put_slot_picks(vec![(movie_slot(2), mark)])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            moves(&store, &["aaaa", "BBBB"]).await;
+            assert_eq!(marked(&store).await, [movie_slot(2)]);
+            assert!(store.try_live_slot_picks().await.unwrap().is_empty());
         }
+        moves(&store, &["aaaa"]).await;
+        assert!(marked(&store).await.is_empty());
     }
 
-    /// Ruling 159: another copy of the film reaches the new account before the picked release, and
-    /// takes the slot. A pick above the limit is kept while the move waits for its release, also
-    /// through a second move and an add that is taken back, and is live once the release has the
-    /// slot. With no move that waits it goes, and so does a pick within the limit.
+    /// Ruling 159: while a move waits for a picked release, its mark stays through an add that is
+    /// taken back and through a second move, and is live once the release has the slot. When
+    /// another copy of the film reaches the new account first and takes the slot, the pick is over
+    /// (rule 20 of the releases design).
     #[tokio::test]
-    async fn a_mark_waits_beside_a_copy_that_reaches_the_new_account_first() {
-        for (above, waits) in [(true, true), (true, false), (false, true)] {
-            let case = format!("above {above}, waits {waits}");
+    async fn a_mark_waits_for_its_release_until_another_copy_takes_the_slot() {
+        for another_first in [false, true] {
             let store = Store::in_memory();
             library(&store).await;
             let slot = movie_slot(2);
@@ -20581,20 +20362,18 @@ mod account_move_tests {
                 .put_selection(slot.clone(), entry("bbbb"))
                 .await
                 .unwrap();
-            store
-                .put_slot_picks(vec![(slot.clone(), mark_of("bbbb", above))])
-                .await
-                .unwrap();
-            let waiting: &[&str] = if waits { &["bbbb"] } else { &[] };
-            moves(&store, waiting).await;
-            store.put_owned("first".into(), film(2)).await.unwrap();
-            let taken = store.create_selection_if_absent(slot.clone(), entry("first"));
-            assert!(taken.await.unwrap(), "{case}");
-            let kept = Vec::from_iter((above && waits).then(|| slot.clone()));
-            assert_eq!(marked(&store).await, kept, "{case}");
-            if kept.is_empty() {
+            // As the build of commit a9f0de3 marked a pick above the highest resolution it had.
+            let older = r#"{"hash":"bbbb","passed_over":[],"by":"a1","at":1,"over_the_cap":true}"#;
+            store.put_raw_row("slot_picks", &slot, older.as_bytes());
+            moves(&store, &["bbbb"]).await;
+            if another_first {
+                store.put_owned("first".into(), film(2)).await.unwrap();
+                let taken = store.create_selection_if_absent(slot.clone(), entry("first"));
+                assert!(taken.await.unwrap());
+                assert!(marked(&store).await.is_empty(), "another copy has the slot");
                 continue;
             }
+            let kept = [slot.clone()];
             // Its add was recorded and taken back, as when its record could not stand.
             let pending = TitleCopy {
                 status: OwnedStatus::Pending,
@@ -20605,19 +20384,19 @@ mod account_move_tests {
                 .mark_removed_and_forget("bbbb".into(), 7)
                 .await
                 .unwrap();
-            assert_eq!(marked(&store).await, kept, "{case}, taken back");
-            moves(&store, waiting).await;
-            assert_eq!(marked(&store).await, kept, "{case}, a second move");
+            assert_eq!(marked(&store).await, kept, "taken back");
+            moves(&store, &["bbbb"]).await;
+            assert_eq!(marked(&store).await, kept, "a second move");
             store.put_owned("bbbb".into(), film(2)).await.unwrap();
             store
                 .put_selection(slot.clone(), entry("bbbb"))
                 .await
                 .unwrap();
             let live = store.try_live_slot_picks().await.unwrap();
-            assert!(live.contains_key(&slot), "{case}");
+            assert!(live.contains_key(&slot));
             // Once it has arrived it is forgotten with its picks, though the move has not noted it.
             store.forget_torrent("bbbb".into()).await.unwrap();
-            assert!(marked(&store).await.is_empty(), "{case}");
+            assert!(marked(&store).await.is_empty());
         }
     }
 
@@ -20675,7 +20454,6 @@ mod account_move_tests {
             state: PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         store.put_pick_request(request.clone()).await.unwrap();
         let mark = SlotPick {
@@ -20683,7 +20461,6 @@ mod account_move_tests {
             passed_over: vec![],
             by: "a1".into(),
             at: 1,
-            over_the_cap: false,
         };
         let picked = SelectionEntry {
             hash: "bbbb".into(),

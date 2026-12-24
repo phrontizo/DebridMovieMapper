@@ -1768,7 +1768,6 @@ async fn hold_releases(app: &AppState, alex: &UserRecord, james: &UserRecord, no
             },
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         })
         .await
         .unwrap();

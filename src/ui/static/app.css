@@ -1780,8 +1780,8 @@ ol.releases {
 }
 
 /* A release a hard filter dropped is greyed: it can be read, and nothing on it can be pressed but
-   for one the resolution limit or a kind marked "Never" alone drops, whose "Pick anyway" and "Never
-   fetch this" are buttons as on any line. */
+   for one a kind marked "Never" alone drops, whose "Pick anyway" and "Never fetch this" are buttons
+   as on any line. */
 .release.filtered {
   color: var(--text-dim);
 }

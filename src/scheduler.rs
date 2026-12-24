@@ -1887,7 +1887,6 @@ mod tests {
             },
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         let gone = || async {
             tokio::time::timeout(Duration::from_secs(5), async {

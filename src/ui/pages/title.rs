@@ -7260,7 +7260,6 @@ mod tests {
                 state,
                 fetch_retakes: 0,
                 check_put_off_at: None,
-                over_the_cap: false,
             }
         }
 
@@ -7760,7 +7759,6 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
-                        over_the_cap: false,
                     },
                 )])
                 .await
@@ -8643,9 +8641,7 @@ mod tests {
             let requests = r.store.try_pick_requests().await.unwrap();
             let of = |n: u64| requests.iter().find(|q| q.hash == hash(n)).unwrap();
             assert_eq!(of(54).passed_over, [51, 53, 52].map(hash));
-            for n in [54, 61] {
-                assert!(!of(n).over_the_cap, "{n}");
-            }
+            assert!(of(61).passed_over.is_empty());
         }
 
         /// Rule 22: the list of an episode the search numbers differently says once, above the
@@ -9778,7 +9774,6 @@ mod tests {
                         passed_over: vec![],
                         by: "ada".into(),
                         at: 1,
-                        over_the_cap: false,
                     },
                 )])
                 .await

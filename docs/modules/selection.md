@@ -104,13 +104,7 @@ Otherwise the points decide as they do for a slot: the best copy that `points::t
 So a film served from its largest copy moves to a smaller one with more points, and off a copy of a ruled-out kind (`a_ruled_out_copy_serves_only_when_no_other_can`), and the next repoint leaves the new slot where it is.
 It takes only a copy the repoint may move a slot onto (`Candidate::may_serve`).
 A copy of a resolution on "Never" gets no slot beside an allowed copy and gives its own up to one, and an allowed 2160p copy does both by its points (rules 22 and 26 of the points design, `a_film_with_no_slot_gets_one_on_no_copy_of_a_resolution_on_never`, `a_2160p_copy_takes_and_gives_a_slot_by_its_points_unless_2160p_is_on_never`).
-`plan_slots_of_sleeping_picks` then looks at each film and episode that still has no slot and whose pick's mark names a release (`DecidedTables::picks_without_a_slot`, ruling 141 of the points plan).
-Its slot went with another release that had it, as when the delete of the picked copy failed at a swap and dedup then deleted the release found.
-Where the library plays the film or the episode from the picked copy, that copy gets the slot, also when it is the only one, and it is a pick again (`a_film_whose_pick_sleeps_gets_a_slot_where_the_library_plays_the_picked_copy`, `an_episode_whose_pick_sleeps_gets_a_slot_where_the_picked_file_is_the_best`).
-A film plays from the copy that holds the most bytes of it, and an episode from the best of the files that carry it.
-A copy turned away for the slot, or of an open pick, gets none, and a kept file of another copy goes first.
-This is the only place that asks for a mark that is not live.
-For a day after a language setting or the points changed (`DecidedTables::settling`) the executor moves no slot and makes none for a film or for a sleeping pick, so a mistaken setting can be put back (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
+For a day after a language setting or the points changed (`DecidedTables::settling`) the executor moves no slot and makes none for a film, so a mistaken setting can be put back (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
 After a change of language a pick's mark also holds for that day whatever its file's sound; a change of the points leaves a mark on a file with the wrong sound void (`a_change_of_the_points_is_no_change_of_a_language`).
 It still gives an episode that several copies hold its missing slot meanwhile, but not one that a single torrent holds twice, which the tree shows once already.
 Where the languages, a pick and a turned-away copy decide nothing, the points do, once both files were read for their picture (rules 19 and 20 of the points design).

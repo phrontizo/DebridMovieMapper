@@ -439,14 +439,12 @@ pub struct AcquisitionEngine {
     /// nothing in the account mirror, and the set may well be added by hand for its other films.
     sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
     /// The releases an upgrade dropped before its swap because dedup would have deleted them again,
-    /// or a pack an admin picked would have stayed beside them, and those whose swap left the picked
-    /// copy it replaced, since that could not be deleted ([`Self::upgrade_was_undone`]). In memory,
-    /// like `known_sets`, and not on the title's blacklist: nothing is wrong with the release, and a
-    /// title with no copy left may take it.
+    /// and the packs that would have gathered too few episodes ([`Self::upgrade_was_undone`]). In
+    /// memory, like `known_sets`, and not on the title's blacklist: nothing is wrong with the
+    /// release, and a title with no copy left may take it.
     /// With each the points it was judged by, since a change of them may change the answer, and
-    /// until when it holds: for a week, as what the upgrade pass remembers of other releases does
-    /// (ruling 78 of the points plan), or for a day where the reason passes by then (ruling 133).
-    /// Those past that are dropped at each note.
+    /// when that was: it holds for a week, as what the upgrade pass remembers of other releases does
+    /// (ruling 78 of the points plan). Older ones are dropped at each note.
     undone_upgrades: std::sync::Mutex<HashMap<UndoneKey, (Points, u64)>>,
     /// What the file of each release is that an upgrade dropped because it was not worth the swap,
     /// by the title and the release's lowercased hash ([`Self::found_to_be`]). In memory, like
@@ -1178,8 +1176,8 @@ impl AcquisitionEngine {
     }
 
     /// Whether an upgrade of `title` noted the release `hash`, found for `found_for`, as one whose
-    /// swap would not last or did not ([`Self::note_undone_upgrade`]), and the note still holds: its
-    /// time is not over, and it was made under the points still in force.
+    /// swap would not last ([`Self::note_undone_upgrade`]), within the last week and under the points
+    /// still in force.
     pub(crate) fn upgrade_was_undone(
         &self,
         title: &TitleKey,
@@ -1187,38 +1185,28 @@ impl AcquisitionEngine {
         hash: &str,
     ) -> bool {
         let key = (title.clone(), found_for.clone(), hash.to_ascii_lowercase());
-        (self.undone().get(&key)).is_some_and(|(points, until)| {
-            now_secs() < *until && *points == self.config.get().acquisition.prefs.points
+        (self.undone().get(&key)).is_some_and(|(points, at)| {
+            crate::languages::within_the_week(*at, now_secs())
+                && *points == self.config.get().acquisition.prefs.points
         })
     }
 
-    /// Note for `secs` seconds that a swap to the release `hash`, found for `found_for` of `title`,
-    /// would not last, or did not: dedup would delete the release again (ruling V of the unread-files
-    /// plan), a pack an admin picked would stay beside it, or the picked copy it replaced could not
-    /// be deleted (ruling 142 of the points plan). It can still be taken for anything else. A note
-    /// that holds longer stays.
-    pub(crate) fn note_undone_upgrade(
-        &self,
-        title: &TitleKey,
-        found_for: FoundFor,
-        hash: &str,
-        secs: u64,
-    ) {
+    /// Note that a swap to the release `hash`, found for `found_for` of `title`, would not last: dedup
+    /// would delete the release again (ruling V of the unread-files plan), or it would gather too few
+    /// episodes of its season. It can still be taken for anything else.
+    pub(crate) fn note_undone_upgrade(&self, title: &TitleKey, found_for: FoundFor, hash: &str) {
         let points = self.config.get().acquisition.prefs.points.clone();
         let now = now_secs();
-        let until = now.saturating_add(secs);
         let mut undone = self.undone();
-        undone.retain(|_, (of_it, until)| now < *until && *of_it == points);
+        undone.retain(|_, (_, at)| crate::languages::within_the_week(*at, now));
         let key = (title.clone(), found_for, hash.to_ascii_lowercase());
-        let note = undone.entry(key).or_insert((points, until));
-        note.1 = note.1.max(until);
+        undone.insert(key, (points, now));
     }
 
     /// Test only: make every note of [`Self::note_undone_upgrade`] `secs` older.
     #[cfg(test)]
     pub(crate) fn age_undone_upgrades(&self, secs: u64) {
-        let mut undone = self.undone();
-        undone.values_mut().for_each(|(_, until)| *until -= secs);
+        self.undone().values_mut().for_each(|(_, at)| *at -= secs);
     }
 
     /// What the file of the release `hash` is that would serve `title`, when an upgrade of the title
@@ -13853,7 +13841,6 @@ mod tests {
             state: crate::picking::PickState::Fetching { since: 1 },
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         st.put_pick_request(pick).await.unwrap();
         eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
@@ -17902,7 +17889,6 @@ mod tests {
             state: crate::picking::PickState::Waiting,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         };
         st.put_pick_request(open.clone()).await.unwrap();
         reap(&["hnew", "hold"]).await;

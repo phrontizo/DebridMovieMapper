@@ -104,7 +104,6 @@ A copy of a pick still open, requested and not failed, is left alone: the repoin
 The upgrade engine defers a title with such a copy, as it defers a film with a `Pending` copy.
 The upgrade engine still upgrades a pick, judged against the picked copy's own quality, and never moves a slot to a release the admin passed over for it while the mark is live: the film path, the per-episode phases, pack correction and consolidation all leave such a release out.
 A release that is new, or that was ranked below the pick and is better now, replaces it, and the swap's write to the slot ends the pick.
-A mark an older build made for a pick above its highest resolution sleeps then (`docs/modules/store.md`), and when the slot went with the release that had it, the repoint makes it again on the picked copy where the library plays that one (`docs/modules/selection.md`).
 It is not staged when a copy above the pick stays beside it and dedup would rank that copy at least as high once the pick ended, since the new copy would then be removed and the film would end on a copy nobody picked.
 Consolidation takes a pack over a season with a picked episode only when the pack beats each pick.
 A pick made while the pass runs holds its slot: before a swap writes a slot, it reads the marks afresh and defers when the slot holds one the pass did not read or one that passes over the staged release.

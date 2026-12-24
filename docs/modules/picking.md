@@ -10,7 +10,7 @@ A `PickRequest` is the pick as the title page records it (rule 10).
 It holds the `PickScope`, the release's hash in lower case, what the release holds (`release::Holds`), the hashes ranked above it in the list it was picked from, the admin's id and name, the time, its `PickState`, and `fetch_retakes`, the times the job fetched it again after its copy went (below).
 `fetch_retakes` is `#[serde(default)]`, so a request stored before it existed reads with none (`a_request_stored_without_a_count_reads_with_none`).
 `check_put_off_at`, also `#[serde(default)]`, is when the request was first put off (below).
-`over_the_cap`, also `#[serde(default)]`, was set by a build that had a highest resolution, for a release picked above it; this build writes `false` and does not ask it (rule 12 of the points design).
+A build that had a highest resolution also stored `over_the_cap`, in a request and in a mark, for a release picked above it; this build reads past the field and does not write it (rule 12 of the points design, `store.md`).
 A pick of a release of a ruled-out kind is stored like any other, since whether a kind is ruled out is asked each time it matters.
 A `PickScope` is the title (`torrents::TitleRef`) and, for a show, the episode searched.
 `key` gives its key in `pick_requests`: `m|<id>` for a film, and `s|<id>|<season>|<episode>` for an episode.
@@ -26,14 +26,11 @@ There is one request per key.
 
 ## A slot's mark
 
-A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id, the time, and `over_the_cap` (`#[serde(default)]`), which only a build with a highest resolution set.
+A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id and the time.
 The upgrade engine replaces a picked copy whose file is of a ruled-out kind, a resolution on "Never" among them, with any allowed release that the pick did not pass over, whichever build made the mark (`upgrade.md`).
 Until then dedup and the repoint keep the copy in its slot as any pick (`dedup_keeps_a_pick_of_the_build_before_in_its_slot`, `the_repoint_keeps_a_pick_of_the_build_before_in_its_slot`).
 `slot_picks` keeps the mark under the slot's key.
-It is live while the slot's `selection` row names its hash.
-A mark without `over_the_cap` goes when DMM gives the slot another release.
-One with it, left by the older build, sleeps when that happens and the picked copy stays in the account: it holds nothing, and it is live again if the slot comes back to the copy (`store.md`).
-Either goes when its release's record goes, when another release is picked for the slot, or when a correction takes the release's own file off the film or episode.
+It is live while the slot's `selection` row names its hash, and the store removes it with any write that puts another hash in the slot or removes the slot, so a pick ends when it is replaced or its copy goes (rule 20).
 What a move to another debrid account does to it is in `store.md`.
 
 ## Asking for a pick

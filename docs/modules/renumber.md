@@ -112,7 +112,6 @@ A release whose corrections row does not decode is left as it is, and the show s
 
 All the records that change are written in one `Store::apply_correction`, with their corrections rows, the lists and the plays as they were.
 The same write clears each slot of the show that names a file no longer placed on its episode, and the mark of a pick of that release goes with its slot (`a_pick_ends_when_its_slot_is_cleared`).
-A sleeping mark goes too when none of its release's files is on the episode any more.
 The repoint and the episode monitor fill a cleared slot as they fill any empty one.
 Plays, turned-away rows and the marks of searches that found nothing stay on their episode (rule 11, `watch_state_turned_away_rows_and_fetch_marks_stay`).
 Nothing is deleted.

@@ -91,14 +91,11 @@ pub struct PickRequest {
     /// check goes on being put off, so the job can fail it once that has lasted a day (ruling 22).
     #[serde(default)]
     pub check_put_off_at: Option<u64>,
-    /// Set on a request that an older build stored for a release above the highest resolution there
-    /// was then. It is taken like any other (rule 32 of the points design), and no new one sets it.
-    #[serde(default)]
-    pub over_the_cap: bool,
 }
 
 /// The mark of a pick on one slot it filled, the `slot_picks` value (rule 16). Live while the
-/// slot's `selection` row names `hash`.
+/// slot's `selection` row names `hash`. A mark or a request stored by a build that had a highest
+/// resolution holds a field `over_the_cap` too, which no reader asks for: serde passes over it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotPick {
     /// The picked release's hash, in lower case.
@@ -109,10 +106,19 @@ pub struct SlotPick {
     pub by: String,
     /// When it was picked (unix seconds).
     pub at: u64,
-    /// Set on a mark that an older build made for a release above the highest resolution there was
-    /// then. Only the store asks for it, and no new mark sets it.
-    #[serde(default)]
-    pub over_the_cap: bool,
+}
+
+/// The rows a build with a highest resolution stored for a pick, for the tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// `pick`, a request or a mark, as the build of commit a9f0de3 stored it when its release was
+    /// above that resolution: with the field `over_the_cap` after the others.
+    pub(crate) fn above_the_limit(pick: &impl serde::Serialize) -> Vec<u8> {
+        let mut json = serde_json::to_string(pick).unwrap();
+        assert_eq!(json.pop(), Some('}'));
+        json.push_str(r#","over_the_cap":true}"#);
+        json.into_bytes()
+    }
 }
 
 /// What [`request`] did with a pick.
@@ -919,7 +925,6 @@ async fn swap_held(
                     passed_over: req.passed_over.clone(),
                     by: req.by.clone(),
                     at: req.at,
-                    over_the_cap: false,
                 },
             )
         })
@@ -1292,7 +1297,6 @@ mod job_tests {
             state,
             fetch_retakes: 0,
             check_put_off_at: None,
-            over_the_cap: false,
         }
     }
 
@@ -3721,11 +3725,15 @@ mod job_tests {
         }
     }
 
-    /// [`film_pick`] as an older build stored it for a release above its highest resolution.
-    fn over_the_cap_pick() -> PickRequest {
-        PickRequest {
-            over_the_cap: true,
-            ..film_pick()
+    /// Store [`film_pick`], and when `older` as a build with a highest resolution stored it for a
+    /// release above that ([`fixtures::above_the_limit`]).
+    async fn put_film_pick(store: &Store, older: bool) {
+        let pick = film_pick();
+        if older {
+            let row = fixtures::above_the_limit(&pick);
+            store.put_raw_row("pick_requests", &pick.scope.key(), &row);
+        } else {
+            store.put_pick_request(pick).await.unwrap();
         }
     }
 
@@ -3743,13 +3751,12 @@ mod job_tests {
 
     /// Rules 26 and 32 of the points design: a pick of a release that "Never" on its resolution
     /// alone drops is taken, and so is one an older build stored as above its highest resolution.
-    /// The mark is that of any pick.
     #[tokio::test]
     async fn the_job_takes_a_release_that_never_alone_drops() {
-        for pick in [film_pick(), over_the_cap_pick()] {
+        for older in [false, true] {
             let release = uhd_release(true, 50);
             let (app, store, _, _) = film_app(release, "downloaded", audio("eng")).await;
-            store.put_pick_request(pick).await.unwrap();
+            put_film_pick(&store, older).await;
 
             run_once(&app).await;
 
@@ -3758,7 +3765,7 @@ mod job_tests {
                 Some("hpick")
             );
             let marks = store.try_live_slot_picks().await.unwrap();
-            assert!(!marks[&movie_slot(FILM)].over_the_cap);
+            assert_eq!(marks[&movie_slot(FILM)].hash, "hpick");
             assert!(requests(&store).await.is_empty());
         }
     }
@@ -3769,7 +3776,7 @@ mod job_tests {
     async fn the_job_refuses_one_now_dropped_for_something_else() {
         let (app, store, _, added) =
             film_app(uhd_release(false, 0), "downloaded", audio("eng")).await;
-        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        put_film_pick(&store, true).await;
 
         run_once(&app).await;
 
@@ -3785,9 +3792,9 @@ mod job_tests {
             description: "M.2020.2160p.HDCAM.x265\n👤 50 RD+".into(),
             ..uhd_release(true, 50)
         };
-        for pick in [film_pick(), over_the_cap_pick()] {
+        for older in [false, true] {
             let (app, store, _, added) = film_app(camera.clone(), "downloaded", audio("eng")).await;
-            store.put_pick_request(pick).await.unwrap();
+            put_film_pick(&store, older).await;
 
             run_once(&app).await;
 
@@ -3797,37 +3804,36 @@ mod job_tests {
     }
 
     /// A request an older build stored for a release above its highest resolution is taken when
-    /// nothing rules the release out any more, and its mark is that of any pick.
+    /// nothing rules the release out any more.
     #[tokio::test]
     async fn an_older_builds_pick_that_nothing_rules_out_is_taken_as_any_other() {
         let (app, store, _, _) = film_app(film_release(true), "downloaded", audio("eng")).await;
-        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        put_film_pick(&store, true).await;
 
         run_once(&app).await;
 
         let marks = store.try_live_slot_picks().await.unwrap();
         assert_eq!(marks[&movie_slot(FILM)].hash, "hpick");
-        assert!(!marks[&movie_slot(FILM)].over_the_cap);
     }
 
     /// Rule 32 of the points design: a release of a ruled-out kind that an admin picked is taken,
-    /// whether the debrid service holds it ready or not, and its mark says nothing of the kind. So
-    /// is one of two such kinds, and one an older build stored a request for.
+    /// whether the debrid service holds it ready or not. So is one of two such kinds, and one an
+    /// older build stored a request for.
     #[tokio::test]
     async fn the_job_takes_a_picked_release_of_a_ruled_out_kind() {
-        for (release, pick) in [
-            (film_release(true), film_pick()),
-            (film_release(false), film_pick()),
-            (uhd_release(true, 50), film_pick()),
-            (uhd_release(true, 50), over_the_cap_pick()),
-            (film_release(true), over_the_cap_pick()),
+        for (release, older) in [
+            (film_release(true), false),
+            (film_release(false), false),
+            (uhd_release(true, 50), false),
+            (uhd_release(true, 50), true),
+            (film_release(true), true),
         ] {
-            let case = format!("{}, {}", release.description, pick.over_the_cap);
+            let case = format!("{}, {older}", release.description);
             let (mut app, store, deleted, _) = film_app(release, "downloaded", audio("eng")).await;
             let mut config = (*app.config.get()).clone();
             config.acquisition.prefs.points.web.never = true;
             app.config.set(config);
-            store.put_pick_request(pick).await.unwrap();
+            put_film_pick(&store, older).await;
             run_once(&app).await;
             app.engine
                 .observe(&[listed("told", "hold"), listed("tpick", "hpick")])
@@ -3837,7 +3843,7 @@ mod job_tests {
             let serves = served(&store, movie_slot(FILM)).await;
             assert_eq!(serves.as_deref(), Some("hpick"), "{case}");
             let marks = store.try_live_slot_picks().await.unwrap();
-            assert!(!marks[&movie_slot(FILM)].over_the_cap, "{case}");
+            assert_eq!(marks[&movie_slot(FILM)].hash, "hpick", "{case}");
         }
     }
 
@@ -3896,7 +3902,7 @@ mod job_tests {
         let fetched = uhd_release(false, 50);
         let (mut app, store, deleted, _) =
             film_app(fetched.clone(), "downloaded", audio("eng")).await;
-        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        put_film_pick(&store, true).await;
         run_once(&app).await;
         let rec = store.get_torrent("hpick".into()).await.expect("recorded");
         assert_eq!(rec.status, OwnedStatus::Pending);
@@ -3922,24 +3928,6 @@ mod job_tests {
             Some("hpick")
         );
         let marks = store.try_live_slot_picks().await.unwrap();
-        assert!(!marks[&movie_slot(FILM)].over_the_cap);
-    }
-
-    /// A request and a mark stored before "Pick anyway" existed read as plain picks.
-    #[test]
-    fn a_stored_pick_without_the_field_is_plain() {
-        let mut json = serde_json::to_value(over_the_cap_pick()).unwrap();
-        json.as_object_mut().unwrap().remove("over_the_cap");
-        let read: PickRequest = serde_json::from_value(json).unwrap();
-        assert!(!read.over_the_cap);
-
-        let mark = SlotPick {
-            over_the_cap: true,
-            ..crate::selection::fixtures::mark("hpick")
-        };
-        let mut json = serde_json::to_value(mark).unwrap();
-        json.as_object_mut().unwrap().remove("over_the_cap");
-        let read: SlotPick = serde_json::from_value(json).unwrap();
-        assert!(!read.over_the_cap);
+        assert_eq!(marks[&movie_slot(FILM)].hash, "hpick");
     }
 }

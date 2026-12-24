@@ -1406,7 +1406,6 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         state: PickState::Waiting,
         fetch_retakes: 0,
         check_put_off_at: None,
-        over_the_cap: false,
     };
     match picking::request(&ctx.app, req).await {
         Ok(Requested::Recorded) => {
