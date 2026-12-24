@@ -101,6 +101,10 @@ A ruling named by a number was made while the plan (`docs/superpowers/plans/2026
 12. A pick is replaced as today: only by a release that was not passed over when it was picked, and then under rule 18.
     A pick of a kind ruled out is replaced by any such release that is not ruled out, whatever the points.
     The owner chose that for picks above the highest resolution, and I have applied it to every ruled-out kind (my call).
+    A pick costs no better copy its place in the library once it has been swapped in (24 December 2026; the owner asked for the fault to be fixed, and the way is my call).
+    The swap that brings a pick in removes the copies it replaces, as before.
+    Afterwards neither dedup nor an upgrade deletes, on the ground that the pick holds the film or episode, a copy that would serve before the pick if there were no pick.
+    When a release turns up that may replace the pick, and such a better copy is there already, DMM fetches nothing: the better copy takes the slot, the pick ends, and the picked copy can go as its duplicate.
 
 ### Finding out the kind
 
