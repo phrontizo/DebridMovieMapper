@@ -3,16 +3,17 @@
 //!
 //! TMDB is asked each time the page is drawn, for no longer than `Ctx::tmdb_wait`, and DMM keeps
 //! no copy of the collection. A film with no stored title record gets one as a search result does
-//! (`title_search::store_stubs`). Each card's buttons post to the list routes and come back to
+//! (`search::with_records`). Each card's buttons post to the list routes and come back to
 //! the card.
 
-use super::search::{card_for, library_unreadable};
+use super::search::{card_for, library_unreadable, with_records};
+use super::watchlist::{list_notice, NOTICE_FIELDS};
 use super::{not_found, thousands};
 use crate::tmdb_client::{error_is_permanent, Collection, TmdbSearchResult};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav};
-use crate::ui::http::page;
-use crate::ui::model::{load_library, Card};
-use crate::ui::title_search::{store_stubs, year_of, Hit};
+use crate::ui::http::{card_id, page, with_fields, Form};
+use crate::ui::model::{load_library, Card, Library};
+use crate::ui::title_search::{year_of, Hit};
 use crate::ui::Ctx;
 use crate::vfs::MediaType;
 use dav_server::body::Body;
@@ -70,7 +71,8 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     let (Some(id), &Method::GET) = (collection_of(req.uri().path()), req.method()) else {
         return not_found(Some(&ctx.user));
     };
-    let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
+    let query = req.uri().query();
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, ASKER, &e),
     };
@@ -80,11 +82,11 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         Ok(Err(e)) if error_is_permanent(&e) => return not_found(Some(&ctx.user)),
         Ok(Err(e)) => {
             warn!("{ASKER} got no answer from TMDB: {e}");
-            return no_answer(&ctx, id);
+            return no_answer(&ctx, id, query, &library).await;
         }
         Err(_) => {
             warn!("{ASKER} got no answer from TMDB within {:?}", ctx.tmdb_wait);
-            return no_answer(&ctx, id);
+            return no_answer(&ctx, id, query, &library).await;
         }
     };
     let Collection {
@@ -101,15 +103,12 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
             result,
         })
         .collect();
-    if store_stubs(&ctx.app.store, &hits).await {
-        // The library names a title it knows from the records, so read it again.
-        library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
-            Ok(library) => library,
-            Err(e) => return library_unreadable(&ctx, ASKER, &e),
-        };
-    }
+    let library = match with_records(&ctx, library, &hits).await {
+        Ok(library) => library,
+        Err(e) => return library_unreadable(&ctx, ASKER, &e),
+    };
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
-    let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+    let notice = list_notice(&ctx, query, &library).await;
     let (notice, in_card) = place_notice(notice, &cards);
     let name = if name.is_empty() { NAMELESS } else { &name };
     page(
@@ -142,8 +141,20 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     )
 }
 
-/// The page when TMDB gave no answer for collection `id`, with a link that asks again.
-fn no_answer(ctx: &Ctx, id: u64) -> Response<Body> {
+/// The page when TMDB gave no answer for collection `id`, with a link that asks again. A change
+/// that led here was made all the same, so the page still draws its notice, and the link keeps the
+/// fields of `query` the notice is read from and leads to the card it is about.
+async fn no_answer(ctx: &Ctx, id: u64, query: Option<&str>, library: &Library) -> Response<Body> {
+    let notice = list_notice(ctx, query, library).await;
+    let fields = query.and_then(|q| Form::parse(q.as_bytes()).ok());
+    let kept: Vec<(&str, &str)> = NOTICE_FIELDS
+        .iter()
+        .filter_map(|name| Some((*name, fields.as_ref()?.get(name)?)))
+        .collect();
+    let mut again = with_fields(&collection_path(id), &[], &kept);
+    if let Some(notice) = &notice {
+        again = format!("{again}#{}", card_id(&notice.title));
+    }
     page(
         StatusCode::SERVICE_UNAVAILABLE,
         layout(
@@ -152,9 +163,12 @@ fn no_answer(ctx: &Ctx, id: u64) -> Response<Body> {
             Nav::None,
             html! {
                 h1 { "Not read" }
+                @if let Some(notice) = &notice {
+                    (notice.notice)
+                }
                 p.problem {
                     "TMDB gave no answer, so this collection could not be read. "
-                    a href=(collection_path(id)) { "Try again." }
+                    a href=(again) { "Try again." }
                 }
             },
         ),
@@ -424,8 +438,37 @@ mod tests {
         assert_eq!(f.asked().len(), 1, "no other address asks TMDB");
     }
 
+    /// The page TMDB gives no answer for says what the change that led to it did, under its
+    /// heading, as the Search page does, and its link keeps the notice and leads to the card.
+    #[tokio::test]
+    async fn an_add_is_still_said_when_tmdb_gives_no_answer() {
+        let f = fixture(401, "{}").await;
+        let nile = "The Nile Hilton Incident";
+        title(&f.store, MediaType::Movie, 428495, nile, None).await;
+        let added = format!("{PAGE}?did=added&title=m.428495");
+        // An address that says what the lists do not hold is no notice.
+        let (status, body) = f.get(&added).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains(r#"role="status""#), "{body}");
+
+        list(&f.store, &f.sam, MediaType::Movie, 428495, false).await;
+        let (status, body) = f.get(&format!("{added}&other=1")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let says = concat!(
+            r#"<h1>Not read</h1><p class="notice good" role="status">"#,
+            "The Nile Hilton Incident is on your list.</p>",
+        );
+        assert!(body.contains(says), "{body}");
+        let again = format!(
+            r#"<a href="{PAGE}?did=added&amp;title=m.428495#card-m-428495">Try again.</a>"#
+        );
+        assert!(body.contains(&again), "{body}");
+        assert_wording_naming(&body, COLLECTION_WORDS);
+    }
+
     /// TMDB failing, refusing DMM's key, answering with no list of films, and not answering at all
-    /// each end in the same page, whose link asks again.
+    /// each end in the same page, whose link asks again. The client waits a second or more before
+    /// it asks again after a 500, so that case ends at the page's bound, as "held" does.
     #[tokio::test]
     async fn a_collection_tmdb_gives_no_answer_for_says_so() {
         let soon = Duration::from_millis(200);

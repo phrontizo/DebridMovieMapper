@@ -2,7 +2,8 @@
 // to that card with the notice of the change in it, the Grid and Rows switch, and the page when TMDB
 // gives no answer. The first two are checked without the pages' script too. The page is also kept as
 // a phone's width shows it, in every project, as shots/<project>/<light|dark>/collection-390.png and
-// collection-rows-390.png, and the page without an answer as collection-failing-390.png.
+// collection-rows-390.png, and the page without an answer as collection-failing-390.png, and with the
+// notice of a change as collection-failing-notice-390.png.
 import { test, expect } from '@playwright/test';
 import { shotPath } from '../lib/measure.js';
 import { at, end, scenario, signIn, start } from '../lib/scenario.js';
@@ -95,4 +96,12 @@ test("a collection fits a phone's width in both views, and so does the page TMDB
     page.getByRole('link', { name: 'Try again.' }).click(),
   ]);
   expect(again.status()).toBe(503);
+
+  // The page after a change says what the change did, and its link keeps saying it.
+  const changed = `${s.collection.failing}?did=added&title=m.101`;
+  await page.goto(at(s, changed));
+  await expect(page.locator('h1 + .notice')).toHaveText('The Quiet Harbour is on your list.');
+  await expect(page.getByRole('link', { name: 'Try again.' })).toHaveAttribute('href', `${changed}#card-m-101`);
+  expect(await fits(page)).toBe(true);
+  await shots(page, testInfo, 'collection-failing-notice');
 });

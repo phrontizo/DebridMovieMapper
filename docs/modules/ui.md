@@ -1540,12 +1540,13 @@ The page reads the library first, as the Search page does, so a failed read answ
 It then asks TMDB once, `TmdbClient::collection`, for no longer than `Ctx::tmdb_wait`, on every load: DMM keeps no copy of a collection.
 An error `tmdb_client::error_is_permanent` holds for, such as the 404 for a number TMDB does not know, gives the "Not found" page.
 Any other error, an answer with no list of films among them, and no answer in time give a 503 headed "Not read" that says "TMDB gave no answer, so this collection could not be read." with the link "Try again." to the same page (`a_collection_tmdb_gives_no_answer_for_says_so`).
+When a list change led there, that page draws its notice under the heading, from the library it has read, and "Try again." keeps the notice's fields and leads to the title's card (`an_add_is_still_said_when_tmdb_gives_no_answer`).
 
 The heading is TMDB's name, or "Collection" when it gives none.
 Under it stand `films_line`, such as "3 films, 2017 to 2025", and TMDB's summary when there is one, then the view switch and the films as `TmdbClient::collection` orders them, in order of release (`tmdb_client.md`).
 `films_line` counts every film and takes the years from those with a date: "2 films, 2019" when all are of one year and "3 films" when none has a date (`films_line_counts_the_films_and_gives_their_years`).
 A collection with no film left says "TMDB lists no films in this collection." and draws neither the line, the view switch nor a list.
-Each film's card is the one the Search page draws (`search::card_for`), and a film with no title record gets one from TMDB's answer, by the same `title_search::store_stubs`, which never writes over a record (`a_film_with_no_record_gets_one_and_a_stored_record_stays`).
+Each film's card is the one the Search page draws (`search::card_for`), and a film with no title record gets one from TMDB's answer, by the same `search::with_records`, which never writes over a record (`a_film_with_no_record_gets_one_and_a_stored_record_stays`).
 The daily maintenance deletes such a record when nothing names it, as it deletes a search's.
 Each card's buttons come back to `/ui/collection/{id}` at the card, and the notice of the change is drawn as on the other pages with cards (under "Watchlist page and list routes" above).
 The page belongs to no entry of the navigation.
@@ -1750,6 +1751,7 @@ The library, watchlist, title, finished titles and setup library pages say "acco
 It refuses "provider" and "download" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
 It lets a page use no name that is, or holds, one of the words it refuses.
 `assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page, and `COLLECTION_WORDS`, with the names of the collections drawn, for a page that shows a TMDB collection.
+A name is matched whole, so leave to say "1 collection" is none to say "21 collections" (`a_name_passes_only_on_a_page_given_leave_to_use_it`).
 Every other page is refused "collection", since a torrent of several titles is "a set".
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
 

@@ -219,6 +219,20 @@ pub(super) fn library_unreadable(
     )
 }
 
+/// `library` for a page that draws `hits`, each with a title record: a hit that has none gets one
+/// ([`store_stubs`]), and the library, which names a title from its record, is then read again.
+pub(super) async fn with_records(
+    ctx: &Ctx,
+    library: Library,
+    hits: &[Hit],
+) -> Result<Library, crate::error::AppError> {
+    if store_stubs(&ctx.app.store, hits).await {
+        load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await
+    } else {
+        Ok(library)
+    }
+}
+
 /// Answer `GET /ui/search`.
 pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     let form = req
@@ -246,7 +260,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         }
         return search_page(&ctx, notice.as_ref(), &query, focus, None, html! {});
     }
-    let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, "The search page", &e),
     };
@@ -291,13 +305,10 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
         (found.hits, more, nothing)
     };
-    if store_stubs(&ctx.app.store, &hits).await {
-        // The library names a title it knows from the records, so read it again.
-        library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
-            Ok(library) => library,
-            Err(e) => return library_unreadable(&ctx, "The search page", &e),
-        };
-    }
+    let library = match with_records(&ctx, library, &hits).await {
+        Ok(library) => library,
+        Err(e) => return library_unreadable(&ctx, "The search page", &e),
+    };
     if hits.is_empty() {
         return without_results(notice, nothing, html! { p.dim { (nothing) } });
     }

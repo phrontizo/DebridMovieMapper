@@ -73,7 +73,7 @@ fn action_of(path: &str) -> Option<Action> {
 /// The fields of the address a list change leads back to that its notice travels in: what was
 /// done (`did`), the title (`title`, as [`title_value`] writes it), and, for another user's list,
 /// whose (`user`, their id) (finding 33).
-const NOTICE_FIELDS: [&str; 3] = ["did", "title", "user"];
+pub(super) const NOTICE_FIELDS: [&str; 3] = ["did", "title", "user"];
 
 /// What a change of a list did, which the page it leads back to says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
