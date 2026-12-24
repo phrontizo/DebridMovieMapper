@@ -1623,6 +1623,13 @@ table.points .under p {
   font-size: var(--size-small);
 }
 
+/* The button that adds the rest of the films, and what stands in its place when the viewer's
+   progress cannot be read: as far under the line above as a title's add button. */
+.collection > .buttons,
+.collection > .problem {
+  margin: var(--space-3) 0 0;
+}
+
 .collection .overview {
   max-width: 44rem;
   margin: var(--space-3) 0 0;

@@ -38,7 +38,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below), and `GET` and `POST /ui/title/{m|s}/{id}/change` and `GET /ui/title/s/{id}/started` to the change of a title on one's own list (below).
    `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo`, `/ui/copy/{id}/bad`, `/ui/copy/{id}/keep` and `/ui/copy/{id}/unkeep` go to a copy's page (below).
-   `GET /ui/collection/{id}` goes to a collection's page (below).
+   `GET /ui/collection/{id}` and `POST /ui/collection/{id}/add` go to a collection's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
    The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
@@ -975,6 +975,7 @@ That is a played movie, a show the record judges done, or a show the user has wa
 The next list maintenance therefore leaves a title the user has finished and adds again to watch it again.
 A title already on the list changes nothing: the entry keeps its first `added_at`, its mark and its `counts_from`, and the title's fetch misses stay.
 A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) and wakes the reconcile job and the episode monitor through `AppState::reconcile_nudge`, so the fetch starts without waiting for the next interval.
+A collection's button adds several films in one write, with the same entries (`watchlist::add_films`, under "A collection's page" below).
 
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
 The entry is then under the normal rules again.
@@ -1551,6 +1552,32 @@ The daily maintenance deletes such a record when nothing names it, as it deletes
 Each card's buttons come back to `/ui/collection/{id}` at the card, and the notice of the change is drawn as on the other pages with cards (under "Watchlist page and list routes" above).
 The page belongs to no entry of the navigation.
 
+Between the line of years and the summary stands the page's one filled button, which adds the films the viewer neither lists nor has watched (rules 5 to 9 of the design).
+It counts them: "Add the 3 films not on your list", or "Add the film not on your list" for one (`the_button_counts_the_films_it_adds`).
+When it leaves out a film the viewer has watched and does not list, it says "Add the 2 films you have not watched or listed"; that film keeps "Add to my list" on its card, since adding it starts a rewatch.
+A film is watched when `Library::viewer_progress` gives `Stage::Watched`, so one stopped partway is counted.
+With no film left there is no button.
+When the viewer's watch state cannot be read, "Your progress could not be read just now." stands in its place in the problem colour, since the page cannot tell which films to leave out (`with_the_watch_state_unread_there_is_no_button`).
+
+The form posts the ids it counted, joined by commas in `films`, to `POST /ui/collection/{id}/add`, so a press adds those films whatever TMDB lists by then, and asks TMDB nothing about the collection (rule 7).
+A `films` that is missing or empty, names more than 500 films or holds anything that is no id answers 400 and adds nothing.
+`watchlist::add_films` puts them on the signed-in user's own list:
+
+- It reads each film's title record.
+  A film whose record is gone, as after the daily maintenance deleted it, is read from TMDB (`titles::ensure_title_within`); those reads run together, so a press waits for no longer than one `Ctx::tmdb_wait`.
+  When one gives no record, the press answers as an add does, 404 with "That title could not be found, or its details could not be read. Try again.", and adds none of the films (`a_press_that_cannot_read_a_film_adds_none`).
+- Under `users::user_changes_guard` it reads the lists and leaves out the films already on the list, whose entries stay as they are.
+  It then reads the watch states in one transaction (`Store::try_watch_of_titles`); a read that fails answers 503 and adds nothing.
+- It makes each entry as an add does (`watchlist::ui_entry`), so a film watched since the page was drawn counts watching from now, and writes them all with one `Store::apply_list_changes`.
+- What follows an add follows once for all of them (`watchlist::after_adding`): a line in the log and the fetch misses cleared for each film, and one wake of the reconcile job and the episode monitor.
+
+A watch state row that does not decode reads as no watch state here, where an add of one title refuses with 503.
+The entry then has no `counts_from`, which does a film no harm: only a play at or after an entry the user made here takes the film off the list (`watchlist::movie_entry_finished`).
+
+The press leads back to the page with the films it added in `added`, and the page says "Added 2 films to your list." in the good colour under its name, while every film the address names is on the viewer's list (`the_notice_counts_only_films_that_are_on_the_list`).
+An empty `added` says "Those films were already on your list, so nothing changed.", while the viewer lists any film at all.
+The page TMDB gives no answer for draws this notice too, and "Try again." keeps it (`a_press_is_still_said_when_tmdb_gives_no_answer`).
+
 ## About page
 
 `pages/about.rs` serves `GET /ui/about` to a signed-in user; anyone else is sent to sign-in first, as for any other page.
@@ -1603,6 +1630,7 @@ These forms carry them:
 | Sign in | Jellyfin, for a linked user's password | "Signing in…" |
 | "Add to my list", on a card or a title's page, and an admin's "Add" to another user's list | TMDB, for the title's details | "Adding…" |
 | "Put back", on My watchlist | TMDB, for the title's details | "Putting back…" |
+| A collection's "Add the 3 films not on your list" (`POST /ui/collection/{id}/add`) | TMDB, for each film whose record is gone | "Adding…" |
 | The Settings page's debrid service and release search, TMDB and Jellyfin saves | the test of the connection (rule 12), when the save makes one | "Saving…" |
 | The confirmation of a move to another account or server | the library, for up to 45 seconds, or Jellyfin | "Moving…" |
 | The users page's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts and the new user's watch state | "Adding…" |
@@ -1622,7 +1650,7 @@ No other form carries them, since none of these waits on anything outside DMM: s
 
 A waiting button waits for a minute at most (the small fault the follow-up files under finding 6): after 60 seconds with no new page, as when the person stopped the request in the browser, `app.js` puts the form back as a restore from the back-forward cache does, and it can be pressed again.
 The request can still be running then, and a second press sends a second request.
-Each timed form's handler answers a second request without harm: a search shows its results again; a second sign-in makes a second session; a second "Add to my list", admin's "Add" or "Put back" finds the title on the list and says that nothing changed (`ListDone::Had`); a Settings save of values already stored saves nothing and says so, and one that names another account or server asks for a confirmation again; a confirmation of a move can be used once, so a second says it can no longer be used; a second "Add user" is refused as a name already in use, under the lock every user change holds; a second "Link" finds the user changed meanwhile and writes nothing, or, once the first has finished, finds the account already linked; and setup's admin step, users step and connections screen run one after another under the draft lock, so a second admin keeps the admin's id, a second user is refused for the name, and a second save of the same connections tests them again and changes nothing.
+Each timed form's handler answers a second request without harm: a search shows its results again; a second sign-in makes a second session; a second "Add to my list", admin's "Add" or "Put back" finds the title on the list and says that nothing changed (`ListDone::Had`), and so does a second press of a collection's button; a Settings save of values already stored saves nothing and says so, and one that names another account or server asks for a confirmation again; a confirmation of a move can be used once, so a second says it can no longer be used; a second "Add user" is refused as a name already in use, under the lock every user change holds; a second "Link" finds the user changed meanwhile and writes nothing, or, once the first has finished, finds the account already linked; and setup's admin step, users step and connections screen run one after another under the draft lock, so a second admin keeps the admin's id, a second user is refused for the name, and a second save of the same connections tests them again and changes nothing.
 Setup's library step (both buttons), its finished titles screen and "Finish setup" carry `data-busy-long` beside `data-busy` and get no timer: they read Jellyfin's watch state and TMDB for every title, which can rightly take minutes, and a button back at rest meanwhile would read as a failure.
 A stopped request on one of them still needs the page loaded again.
 A search, "More results", an add, "Put back", a title's page, its check of what can be fetched and a collection's page wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, and then answer as when TMDB fails (under "Search", "A title's page" and "A collection's page" above); setup's library step, its finished titles screen and "Finish setup" read TMDB with no such bound.
@@ -1809,7 +1837,7 @@ The `setup` scenario is a database in which setup has not started: the settings 
 Its Jellyfin stub is the household's stub serving other data (`SETUP_JELLYFIN`): it lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
 The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
 Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
-With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-nine kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
+With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all thirty kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
@@ -1849,7 +1877,7 @@ The specs check, in each of the four projects, that:
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, "More results" leads to one page more as a plain link, My watchlist's filters work as plain links and "Remove" under "Waiting" comes back to that filter with its notice, a count one lower and the line of what left, whose link leads to the whole list with the film under "Left your list in the last 7 days", and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms; a copy's search for the right title, its "Change it", which lands on the copy's page with "Changed: …", and its "Remove the correction", which lands there with "Correction removed: …"; and a member's change of her own film, from "This is not Zuni Mesa?" on its page through the search to "Change it", which lands on the film's page with "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018).";
-- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its Grid and Rows switch works; and at 390 pixels the page, in both views, and the page TMDB gave no answer for are no wider than the window (`collection.spec.js`);
+- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its button adds the three films the admin does not list, says so under the name and is gone, with the script and without (`no-script.spec.js`); its Grid and Rows switch works; and at 390 pixels the page, in both views and after that press, and the page TMDB gave no answer for, with a notice and without, are no wider than the window (`collection.spec.js`);
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - "How it scored" opens from the keyboard under each release that has one, and its rows, like the line of each file's kinds and points on a copy's page, fit a window of 320 pixels (`title.spec.js` and `copy.spec.js`, which keep screenshots of both as `title-releases-scored-*.png` and `copy-pack-scores-*.png`);
 - a Settings save the page refuses marks the refused field and says why beside it;

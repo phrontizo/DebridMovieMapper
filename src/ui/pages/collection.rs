@@ -5,26 +5,43 @@
 //! no copy of the collection. A film with no stored title record gets one as a search result does
 //! (`search::with_records`). Each card's buttons post to the list routes and come back to
 //! the card.
+//!
+//! One button adds the films the viewer neither lists nor has watched. Its form names the films it
+//! counted, so a press adds those, and the page it leads back to says how many it added.
 
 use super::search::{card_for, library_unreadable, with_records};
-use super::watchlist::{list_notice, NOTICE_FIELDS};
-use super::{not_found, thousands};
+use super::watchlist::{
+    add_films, list_notice, refused, NOTICE_FIELDS, PROGRESS_UNREAD, TO_PAGE_BEFORE,
+};
+use super::{form_error, not_found, thousands};
 use crate::tmdb_client::{error_is_permanent, Collection, TmdbSearchResult};
-use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav};
-use crate::ui::http::{card_id, page, with_fields, Form};
-use crate::ui::model::{load_library, Card, Library};
+use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice, ADDING};
+use crate::ui::http::{
+    card_id, page, read_form, redirect, with_fields, Form, FormError, MAX_FORM_BYTES,
+};
+use crate::ui::model::{load_library, Card, Library, Stage};
 use crate::ui::title_search::{year_of, Hit};
 use crate::ui::Ctx;
 use crate::vfs::MediaType;
 use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::html;
+use std::collections::HashSet;
 use tracing::warn;
 
 const COLLECTION_PREFIX: &str = "/ui/collection/";
 
 /// The heading of a collection TMDB gives no name for.
 const NAMELESS: &str = "Collection";
+
+/// What the address of the page's button ends with, after the page's own.
+const ADD_SUFFIX: &str = "/add";
+
+/// The field of the page's address that names the films a press of its button added.
+const ADDED: &str = "added";
+
+/// The most films one press adds.
+const MAX_FILMS: usize = 500;
 
 /// What the log calls this page.
 const ASKER: &str = "A collection's page";
@@ -38,22 +55,49 @@ pub(crate) fn collection_path(id: u64) -> String {
     format!("{COLLECTION_PREFIX}{id}")
 }
 
-/// The collection a path names: digits only that fit a `u64`, as a title's id is read.
-fn collection_of(path: &str) -> Option<u64> {
-    let id = path.strip_prefix(COLLECTION_PREFIX)?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+/// A TMDB id: digits only that fit a `u64`, as a title's id is read.
+fn tmdb_id(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    id.parse().ok()
+    text.parse().ok()
+}
+
+/// The collection a path names.
+fn collection_of(path: &str) -> Option<u64> {
+    tmdb_id(path.strip_prefix(COLLECTION_PREFIX)?)
+}
+
+/// The films a form's `films` or an address's `added` names: TMDB ids joined by commas, each kept
+/// once in the order given. `None` when one is no id, as with an empty text, or when there are
+/// more than [`MAX_FILMS`].
+fn film_ids(text: &str) -> Option<Vec<u64>> {
+    let named: Vec<u64> = text
+        .split(',')
+        .take(MAX_FILMS + 1)
+        .map(tmdb_id)
+        .collect::<Option<_>>()?;
+    if named.len() > MAX_FILMS {
+        return None;
+    }
+    let mut films = Vec::with_capacity(named.len());
+    for id in named {
+        if !films.contains(&id) {
+            films.push(id);
+        }
+    }
+    Some(films)
+}
+
+/// "1 film", "3 films".
+fn films_count(n: usize) -> String {
+    format!("{} film{}", thousands(n), if n == 1 { "" } else { "s" })
 }
 
 /// How many films there are and the years they came out in: "3 films, 2017 to 2025", or "2 films,
 /// 2019" when all are of one year. A film with no date is counted and gives no year.
 pub(crate) fn films_line(films: &[TmdbSearchResult]) -> String {
-    let count = match films.len() {
-        1 => "1 film".to_string(),
-        n => format!("{} films", thousands(n)),
-    };
+    let count = films_count(films.len());
     let years = || {
         films
             .iter()
@@ -66,12 +110,118 @@ pub(crate) fn films_line(films: &[TmdbSearchResult]) -> String {
     }
 }
 
-/// Answer `GET /ui/collection/{id}`.
-pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
-    let (Some(id), &Method::GET) = (collection_of(req.uri().path()), req.method()) else {
-        return not_found(Some(&ctx.user));
+/// Answer `GET /ui/collection/{id}` and `POST /ui/collection/{id}/add`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let path = req.uri().path();
+    let named = match *req.method() {
+        Method::GET => collection_of(path),
+        Method::POST => path.strip_suffix(ADD_SUFFIX).and_then(collection_of),
+        _ => None,
     };
-    let query = req.uri().query();
+    match named {
+        None => not_found(Some(&ctx.user)),
+        Some(id) if req.method() == Method::POST => add_rest(ctx, id, req).await,
+        Some(id) => show(ctx, id, req.uri().query()).await,
+    }
+}
+
+/// The page's button: the films it adds, in the page's order, and its words.
+struct Rest {
+    films: Vec<u64>,
+    words: String,
+}
+
+/// The button for the films of `cards` the viewer neither lists nor has watched to the end, which
+/// counts them. A film they watched and no longer list is left out, since adding it starts a
+/// rewatch, and the words then say that some are (rule 6 of the design). `None` with no film left.
+/// Asked only when the library holds the viewer's progress ([`Library::progress_read`]).
+fn rest_of(hits: &[Hit], cards: &[Card], library: &Library) -> Option<Rest> {
+    let not_listed = hits.iter().zip(cards).filter(|(_, card)| !card.on_my_list);
+    let (watched, rest): (Vec<_>, Vec<_>) = not_listed.partition(|(hit, _)| {
+        library
+            .viewer_progress(&hit.key, None)
+            .is_some_and(|p| p.stage == Stage::Watched)
+    });
+    let count = match rest.len() {
+        0 => return None,
+        1 => "film".to_string(),
+        n => format!("{} films", thousands(n)),
+    };
+    let which = if watched.is_empty() {
+        "not on your list"
+    } else {
+        "you have not watched or listed"
+    };
+    Some(Rest {
+        films: rest.iter().map(|(hit, _)| hit.key.1).collect(),
+        words: format!("Add the {count} {which}"),
+    })
+}
+
+/// `films` as a form's `films` and an address's `added` carry them ([`film_ids`]).
+fn joined(films: &[u64]) -> String {
+    let ids: Vec<String> = films.iter().map(u64::to_string).collect();
+    ids.join(",")
+}
+
+/// Answer a press of the page's button: put the films its form names on the viewer's own list, all
+/// or none, and lead back to the page, whose address then carries those it added. The form names
+/// the films the button counted, so TMDB is not asked for the collection again (rule 7).
+async fn add_rest<B>(ctx: Ctx, id: u64, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let back = collection_path(id);
+    let films = match read_form(req.into_body(), MAX_FORM_BYTES).await {
+        Ok(form) => form
+            .get("films")
+            .and_then(film_ids)
+            .ok_or(FormError::Malformed),
+        Err(e) => Err(e),
+    };
+    let films = match films {
+        Ok(films) => films,
+        Err(e) => return form_error(e, Some(&ctx.user), &back, TO_PAGE_BEFORE),
+    };
+    match add_films(&ctx, &films).await {
+        Ok(added) => redirect(&with_fields(&back, &[], &[(ADDED, &joined(&added))])),
+        Err(why) => refused(&ctx, why, (back.into(), TO_PAGE_BEFORE)),
+    }
+}
+
+/// What the page says of a press that led to it, from the films [`ADDED`] names in its address:
+/// how many were added, while each is on the viewer's list, or that nothing changed when it names
+/// none, while the viewer lists any film. An address made by hand can so not say that a film is
+/// on a list it is not on.
+fn rest_notice(ctx: &Ctx, query: Option<&str>, library: &Library) -> Option<Notice> {
+    let fields = Form::parse(query?.as_bytes()).ok()?;
+    let added = fields.get(ADDED)?;
+    let listed: HashSet<u64> = library
+        .lists()
+        .entries
+        .iter()
+        .filter(|e| e.user_id == ctx.user.id && e.media_type == MediaType::Movie)
+        .map(|e| e.tmdb_id)
+        .collect();
+    if added.is_empty() {
+        let says = "Those films were already on your list, so nothing changed.";
+        return (!listed.is_empty()).then(|| Notice::plain(says));
+    }
+    let films = film_ids(added)?;
+    let count = films_count(films.len());
+    films
+        .iter()
+        .all(|id| listed.contains(id))
+        .then(|| Notice::worked(format!("Added {count} to your list.")))
+}
+
+/// The page of collection `id`, whose address holds `query`.
+async fn show(ctx: Ctx, id: u64, query: Option<&str>) -> Response<Body> {
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, ASKER, &e),
@@ -108,8 +258,16 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         Err(e) => return library_unreadable(&ctx, ASKER, &e),
     };
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
-    let notice = list_notice(&ctx, query, &library).await;
-    let (notice, in_card) = place_notice(notice, &cards);
+    let (notice, in_card) = match rest_notice(&ctx, query, &library) {
+        Some(notice) => (Some(notice), None),
+        None => place_notice(list_notice(&ctx, query, &library).await, &cards),
+    };
+    // Without the viewer's progress nothing says which films they have watched, so there is no
+    // button, and the page says why.
+    let progress_read = library.progress_read();
+    let rest = progress_read
+        .then(|| rest_of(&hits, &cards, &library))
+        .flatten();
     let name = if name.is_empty() { NAMELESS } else { &name };
     page(
         StatusCode::OK,
@@ -125,6 +283,19 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                     }
                     @if !cards.is_empty() {
                         p.count { (counted) }
+                        @if !progress_read {
+                            p.problem { (PROGRESS_UNREAD) }
+                        }
+                    }
+                    // Before the summary, as a title's add button stands before its overview, so
+                    // that a phone shows it on the first screen.
+                    @if let Some(rest) = &rest {
+                        div.buttons {
+                            form.inline method="post" action=(format!("{}{ADD_SUFFIX}", collection_path(id))) data-busy=(ADDING) {
+                                input type="hidden" name="films" value=(joined(&rest.films));
+                                button.primary type="submit" { (rest.words) }
+                            }
+                        }
                     }
                     @if !overview.is_empty() {
                         p.overview { (overview) }
@@ -145,16 +316,18 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
 /// that led here was made all the same, so the page still draws its notice, and the link keeps the
 /// fields of `query` the notice is read from and leads to the card it is about.
 async fn no_answer(ctx: &Ctx, id: u64, query: Option<&str>, library: &Library) -> Response<Body> {
-    let notice = list_notice(ctx, query, library).await;
+    let of_a_film = list_notice(ctx, query, library).await;
     let fields = query.and_then(|q| Form::parse(q.as_bytes()).ok());
     let kept: Vec<(&str, &str)> = NOTICE_FIELDS
         .iter()
+        .chain(&[ADDED])
         .filter_map(|name| Some((*name, fields.as_ref()?.get(name)?)))
         .collect();
     let mut again = with_fields(&collection_path(id), &[], &kept);
-    if let Some(notice) = &notice {
+    if let Some(notice) = &of_a_film {
         again = format!("{again}#{}", card_id(&notice.title));
     }
+    let notice = rest_notice(ctx, query, library).or(of_a_film.map(|n| n.notice));
     page(
         StatusCode::SERVICE_UNAVAILABLE,
         layout(
@@ -164,7 +337,7 @@ async fn no_answer(ctx: &Ctx, id: u64, query: Option<&str>, library: &Library) -
             html! {
                 h1 { "Not read" }
                 @if let Some(notice) = &notice {
-                    (notice.notice)
+                    (notice)
                 }
                 p.problem {
                     "TMDB gave no answer, so this collection could not be read. "
@@ -178,8 +351,9 @@ async fn no_answer(ctx: &Ctx, id: u64, query: Option<&str>, library: &Library) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_state::AppState;
     use crate::auth::new_token;
-    use crate::store::Store;
+    use crate::store::{movie_slot, Store};
     use crate::test_loopback::{serve_fn, serve_fn_or_hold, Loopback, Reply};
     use crate::titles::TitleRecord;
     use crate::tmdb_client::TmdbClient;
@@ -188,11 +362,13 @@ mod tests {
     use crate::ui::test_support::*;
     use crate::ui::{UiService, SESSION_COOKIE};
     use crate::users::{SessionRecord, UserRecord};
+    use crate::watchlist::{EntryOrigin, ListEntry};
     use std::sync::Arc;
     use std::time::Duration;
 
     struct Fixture {
         ui: UiService,
+        app: AppState,
         store: Store,
         sam: UserRecord,
         token: String,
@@ -215,7 +391,8 @@ mod tests {
         };
         f.store.put_session(token.clone(), session).await.unwrap();
         Fixture {
-            ui: UiService::new(app).with_tmdb_wait(wait),
+            ui: UiService::new(app.clone()).with_tmdb_wait(wait),
+            app,
             store: f.store,
             sam,
             token,
@@ -240,6 +417,31 @@ mod tests {
             (resp.status(), body_text(resp).await)
         }
 
+        /// Send `form` to `path` as Sam: the status, where it leads, and the page.
+        async fn post(&self, path: &str, form: &str) -> (StatusCode, Option<String>, String) {
+            let resp = self.ui.handle(signed(post(path, form), &self.token)).await;
+            let leads_to = resp
+                .headers()
+                .get("location")
+                .map(|to| to.to_str().unwrap().to_string());
+            (resp.status(), leads_to, body_text(resp).await)
+        }
+
+        /// Press the button of the collection with `form`, and return where the press leads.
+        async fn press(&self, form: &str) -> String {
+            let (status, leads_to, body) = self.post(ADD, form).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            leads_to.expect("a redirect leads somewhere")
+        }
+
+        /// Sam's entries, by TMDB id.
+        async fn listed(&self) -> Vec<ListEntry> {
+            let mut entries = self.store.all_list_entries().await;
+            entries.retain(|e| e.user_id == self.sam.id && e.media_type == MediaType::Movie);
+            entries.sort_by_key(|e| e.tmdb_id);
+            entries
+        }
+
         /// The addresses TMDB was asked for, without their queries.
         fn asked(&self) -> Vec<String> {
             self.tmdb
@@ -254,6 +456,10 @@ mod tests {
     }
 
     const PAGE: &str = "/ui/collection/1729197";
+    const ADD: &str = "/ui/collection/1729197/add";
+
+    /// The films of [`CAIRO`] in order of release.
+    const TRILOGY: [u64; 3] = [428495, 788977, 1220566];
 
     /// TMDB's answer for the collection of the design, its films out of order.
     const CAIRO: &str = r#"{"id":1729197,"name":"The Cairo Trilogy",
@@ -567,6 +773,349 @@ mod tests {
             "/ui/signin?next=%2Fui%2Fcollection%2F1729197"
         );
         assert!(f.asked().is_empty());
+    }
+
+    // ── the button that adds the rest ─────────────────────────────────────────
+
+    /// The page's button that adds the rest of the films: its words, and the ids its form sends.
+    /// `None` when the page draws no form to the route.
+    fn button_of(body: &str) -> Option<(String, String)> {
+        let form = concat!(
+            r#"<form class="inline" method="post" action="/ui/collection/1729197/add" "#,
+            r#"data-busy="Adding…"><input type="hidden" name="films" value=""#,
+        );
+        let Some((_, after)) = body.split_once(form) else {
+            assert!(!body.contains(ADD), "{body}");
+            return None;
+        };
+        let (films, after) = after.split_once(r#"">"#).unwrap();
+        let (button, _) = after.split_once("</button></form>").unwrap();
+        let words = button
+            .strip_prefix(r#"<button class="primary" type="submit">"#)
+            .unwrap_or_else(|| panic!("not the filled button: {button}"));
+        Some((words.to_string(), films.to_string()))
+    }
+
+    /// The notices of a page, each as whether it is in the good colour and what it says.
+    fn notices(body: &str) -> Vec<(bool, String)> {
+        let notice = regex::Regex::new(r#"<p class="notice( good)?"[^>]*>([^<]*)</p>"#).unwrap();
+        notice
+            .captures_iter(body)
+            .map(|c| (c.get(1).is_some(), c[2].to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_button_counts_the_films_it_adds() {
+        for (listed, watched, says) in [
+            (0, 0, Some("Add the 3 films not on your list")),
+            (1, 0, Some("Add the 2 films not on your list")),
+            (2, 0, Some("Add the film not on your list")),
+            (3, 0, None),
+            (0, 1, Some("Add the 2 films you have not watched or listed")),
+            (1, 1, Some("Add the film you have not watched or listed")),
+            (2, 1, None),
+        ] {
+            let case = format!("{listed} listed, {watched} watched");
+            let f = fixture(200, CAIRO).await;
+            for id in &TRILOGY[..listed] {
+                list(&f.store, &f.sam, MediaType::Movie, *id, false).await;
+            }
+            for id in &TRILOGY[listed..listed + watched] {
+                played(&f.store, &f.sam, MediaType::Movie, *id, &[(0, 0)], 1_000).await;
+            }
+            let (status, body) = f.get(PAGE).await;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            let sends = TRILOGY[listed + watched..]
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let drawn = says.map(|says| (says.to_string(), sends));
+            assert_eq!(button_of(&body), drawn, "{case}");
+            assert_eq!(
+                body.matches("button class=\"primary\"").count(),
+                usize::from(says.is_some()),
+                "{case}: at most one filled button"
+            );
+            assert_page_wording(&body, "The Cairo Trilogy");
+        }
+    }
+
+    /// A film stopped partway is not watched, nor is one only another user has watched, and one
+    /// only another user lists is not on the list of the person the page is drawn for.
+    #[tokio::test]
+    async fn the_button_counts_a_film_partway_and_one_only_another_user_watched_or_lists() {
+        let f = fixture(200, CAIRO).await;
+        let jo = person(&f.store, "Jo").await;
+        partway(&f.store, &f.sam, TRILOGY[0]).await;
+        played(&f.store, &jo, MediaType::Movie, TRILOGY[1], &[(0, 0)], 1).await;
+        list(&f.store, &jo, MediaType::Movie, TRILOGY[2], false).await;
+        let (_, body) = f.get(PAGE).await;
+        let (words, films) = button_of(&body).expect("the button");
+        assert_eq!(words, "Add the 3 films not on your list");
+        assert_eq!(films, "428495,788977,1220566");
+    }
+
+    #[tokio::test]
+    async fn with_the_watch_state_unread_there_is_no_button() {
+        let f = fixture(200, CAIRO).await;
+        f.store
+            .put_raw_watch_row(&f.sam.id, MediaType::Movie, 9, b"from a later build");
+        let (status, body) = f.get(PAGE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(button_of(&body), None);
+        let says = r#"<p class="problem">Your progress could not be read just now.</p>"#;
+        assert!(body.contains(says), "{body}");
+        assert_eq!(body.matches("Add to my list").count(), 3, "{body}");
+        assert_page_wording(&body, "The Cairo Trilogy");
+    }
+
+    #[tokio::test]
+    async fn a_press_adds_the_films_it_counted_in_one_write() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        let read = f.asked().len();
+        for id in [428495, 788977, 9] {
+            let missed = f.store.record_fetch_miss(movie_slot(id), 50).await;
+            missed.unwrap();
+        }
+        let mut woken = f.app.reconcile_nudge.subscribe();
+
+        let leads_to = f.press("films=428495,788977").await;
+
+        assert_eq!(leads_to, format!("{PAGE}?added=428495%2C788977"));
+        let entries = f.listed().await;
+        let ids: Vec<u64> = entries.iter().map(|e| e.tmdb_id).collect();
+        assert_eq!(ids, [428495, 788977]);
+        for e in &entries {
+            assert_eq!((e.origin, e.counts_from), (EntryOrigin::Ui, None));
+            assert!(!e.keep_forever);
+        }
+        assert_eq!(entries[0].added_at, entries[1].added_at);
+        tokio::time::timeout(Duration::from_secs(1), woken.changed())
+            .await
+            .expect("the reconcile job is woken")
+            .unwrap();
+        let misses: Vec<String> = f.store.all_fetch_misses().await.into_keys().collect();
+        assert_eq!(misses, [movie_slot(9)]);
+        assert_eq!(f.asked().len(), read, "the press asks TMDB nothing");
+    }
+
+    #[tokio::test]
+    async fn a_second_press_adds_nothing_and_says_so() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        f.press("films=428495,788977").await;
+        let first = f.listed().await;
+        let woken = f.app.reconcile_nudge.subscribe();
+        let leads_to = f.press("films=428495,788977").await;
+        assert_eq!(leads_to, format!("{PAGE}?added="));
+        assert_eq!(f.listed().await, first);
+        assert!(!woken.has_changed().unwrap());
+        let (_, body) = f.get(&leads_to).await;
+        let says = "Those films were already on your list, so nothing changed.";
+        assert_eq!(notices(&body), [(false, says.to_string())]);
+        assert_page_wording(&body, "The Cairo Trilogy");
+    }
+
+    #[tokio::test]
+    async fn a_film_listed_meanwhile_keeps_its_entry() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        list(&f.store, &f.sam, MediaType::Movie, 428495, true).await;
+        let kept = f.listed().await;
+        let leads_to = f.press("films=428495,788977").await;
+        assert_eq!(leads_to, format!("{PAGE}?added=788977"));
+        let after = f.listed().await;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], kept[0]);
+        let (_, body) = f.get(&leads_to).await;
+        let says = "Added 1 film to your list.";
+        assert_eq!(notices(&body), [(true, says.to_string())]);
+    }
+
+    #[tokio::test]
+    async fn the_notice_counts_only_films_that_are_on_the_list() {
+        let f = fixture(200, CAIRO).await;
+        // Nothing is on the list, so nothing was on it already.
+        let (_, body) = f.get(&format!("{PAGE}?added=")).await;
+        assert_eq!(notices(&body), []);
+        for id in [428495, 788977] {
+            list(&f.store, &f.sam, MediaType::Movie, id, false).await;
+        }
+        for (added, says) in [
+            ("428495,788977", Some("Added 2 films to your list.")),
+            ("428495", Some("Added 1 film to your list.")),
+            ("428495,1220566", None),
+            ("428495,x", None),
+            ("428495,", None),
+        ] {
+            let (status, body) = f.get(&format!("{PAGE}?added={added}")).await;
+            assert_eq!(status, StatusCode::OK, "{added}");
+            let drawn: Vec<(bool, String)> = says
+                .map(|says| (true, says.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(notices(&body), drawn, "{added}");
+        }
+        // It stands under the name.
+        let (_, body) = f.get(&format!("{PAGE}?added=428495")).await;
+        let heading = r#"<h1>The Cairo Trilogy</h1><p class="notice good" role="status">"#;
+        assert!(body.contains(heading), "{body}");
+        assert_page_wording(&body, "The Cairo Trilogy");
+    }
+
+    #[tokio::test]
+    async fn a_press_is_still_said_when_tmdb_gives_no_answer() {
+        let f = fixture(401, "{}").await;
+        for id in [428495, 788977] {
+            list(&f.store, &f.sam, MediaType::Movie, id, false).await;
+        }
+        for (added, good, says) in [
+            ("428495%2C788977", true, "Added 2 films to your list."),
+            (
+                "",
+                false,
+                "Those films were already on your list, so nothing changed.",
+            ),
+        ] {
+            let path = format!("{PAGE}?added={added}");
+            let (status, body) = f.get(&path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(notices(&body), [(good, says.to_string())]);
+            let again = format!(r#"<a href="{path}">Try again.</a>"#);
+            assert!(body.contains(&again), "{body}");
+            assert_wording_naming(&body, COLLECTION_WORDS);
+        }
+    }
+
+    /// A TMDB that knows [`CAIRO`], and answers a film's details with `status` and `details`.
+    async fn tmdb_with_details(status: u16, details: &'static str) -> Loopback {
+        serve_fn(move |request| {
+            if request.contains("/movie/") {
+                Reply::json(status, details)
+            } else {
+                Reply::json(200, CAIRO)
+            }
+        })
+        .await
+    }
+
+    /// The page was drawn, and the daily maintenance has since deleted the record of the second
+    /// film, which nothing names. The first film's record holds an IMDB id, so it stays.
+    async fn drawn_and_maintained(f: &Fixture) {
+        let nile = TitleRecord {
+            title: "The Nile Hilton Incident".into(),
+            imdb_id: Some("tt5540188".into()),
+            ..Default::default()
+        };
+        let put = f.store.put_title(MediaType::Movie, 428495, nile).await;
+        put.unwrap();
+        f.get(PAGE).await;
+        assert_eq!(f.store.prune_unnamed_titles().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_film_whose_record_is_gone_is_read_again() {
+        let details = r#"{"title":"Cairo Conspiracy","release_date":"2022-05-20",
+            "external_ids":{"imdb_id":"tt9680440"}}"#;
+        let tmdb = tmdb_with_details(200, details).await;
+        let f = fixture_waiting(tmdb, Duration::from_secs(5)).await;
+        drawn_and_maintained(&f).await;
+        let leads_to = f.press("films=428495,788977").await;
+        assert_eq!(leads_to, format!("{PAGE}?added=428495%2C788977"));
+        assert_eq!(f.asked(), ["/collection/1729197", "/movie/788977"]);
+        assert_eq!(f.listed().await.len(), 2);
+        let read = f.store.get_title(MediaType::Movie, 788977).await.unwrap();
+        assert_eq!(read.imdb_id.as_deref(), Some("tt9680440"));
+    }
+
+    #[tokio::test]
+    async fn a_press_that_cannot_read_a_film_adds_none() {
+        let tmdb = tmdb_with_details(500, "{}").await;
+        let f = fixture_waiting(tmdb, Duration::from_secs(1)).await;
+        drawn_and_maintained(&f).await;
+        let (status, _, body) = f.post(ADD, "films=428495,788977").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let says = "That title could not be found, or its details could not be read. Try again.";
+        assert!(body.contains(says), "{body}");
+        let back = format!(r#"<a href="{PAGE}">Back to the page you came from.</a>"#);
+        assert!(body.contains(&back), "{body}");
+        assert!(f.listed().await.is_empty());
+        assert_wording(&body);
+    }
+
+    #[tokio::test]
+    async fn a_press_that_cannot_read_the_watch_state_adds_none() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        f.store.fail_watch_reads(1);
+        let (status, _, body) = f.post(ADD, "films=428495,788977").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let says = "The library could not be read. Try again.";
+        assert!(body.contains(says), "{body}");
+        assert!(f.listed().await.is_empty());
+        assert_wording(&body);
+    }
+
+    #[tokio::test]
+    async fn a_film_watched_since_the_page_was_drawn_starts_a_rewatch() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        played(&f.store, &f.sam, MediaType::Movie, 428495, &[(0, 0)], 1_000).await;
+        f.press("films=428495,788977").await;
+        let entries = f.listed().await;
+        assert_eq!(entries[0].counts_from, Some(entries[0].added_at));
+        assert_eq!(entries[1].counts_from, None);
+    }
+
+    #[tokio::test]
+    async fn a_form_with_no_films_or_a_wrong_one_is_refused() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        let many = |n: u64| {
+            (1..=n)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for form in [
+            "",
+            "films=",
+            "films=1,x",
+            "films=428495,",
+            "films=%2B1",
+            &format!("films={}", many(501)),
+        ] {
+            let (status, _, body) = f.post(ADD, form).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+            assert!(body.contains("The form sent could not be read."), "{form}");
+            assert_wording(&body);
+        }
+        assert!(f.listed().await.is_empty());
+        assert_eq!(film_ids(&many(500)).map(|ids| ids.len()), Some(500));
+        // A film named twice is one film.
+        assert_eq!(film_ids("3,1,3"), Some(vec![3, 1]));
+    }
+
+    /// The button's address takes a form and nothing else, and the page's takes none.
+    #[tokio::test]
+    async fn the_page_is_read_and_the_buttons_address_is_posted_to() {
+        let f = fixture(200, CAIRO).await;
+        f.get(PAGE).await;
+        assert_eq!(f.get(ADD).await.0, StatusCode::NOT_FOUND);
+        let form = "films=428495";
+        for path in [
+            PAGE,
+            "/ui/collection/add",
+            "/ui/collection/abc/add",
+            "/ui/collection/1729197/add/",
+        ] {
+            let (status, _, _) = f.post(path, form).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert!(f.listed().await.is_empty());
     }
 
     #[test]

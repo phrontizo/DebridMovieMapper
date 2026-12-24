@@ -897,6 +897,8 @@ const WAITS = [
   ['POST', /^\/ui\/signin$/, null, 'Signing in…'],
   ['POST', /^\/ui\/list\/add$/, (f) => !f.labels.includes('Put back'), 'Adding…'],
   ['POST', /^\/ui\/list\/add$/, (f) => f.labels.includes('Put back'), 'Putting back…'],
+  // The rest of a collection's films, which reads from TMDB each film whose record is gone.
+  ['POST', /^\/ui\/collection\/\d+\/add$/, null, 'Adding…'],
   ['POST', /^\/ui\/settings\/(debrid|tmdb|jellyfin)$/, null, 'Saving…'],
   ['POST', /^\/ui\/settings\/confirm$/, null, 'Moving…'],
   // The screen that asks before the points are changed, whose save can count the library again.
@@ -979,16 +981,17 @@ function formKinds() {
 }
 
 /**
- * The twenty-nine kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * The thirty kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
  * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin, but a
  * member's search and season and episode forms, since the survey shows only her confirming screen,
- * that of her film, the household's film 120.
+ * that of her film, the household's film 120. The household's collection is 9001.
  */
 const WAITING_SEEN = [
   'GET /ui/search: Searching…',
   'POST /ui/signin: Signing in…',
   'POST /ui/list/add: Adding…',
   'POST /ui/list/add: Putting back…',
+  'POST /ui/collection/9001/add: Adding…',
   'POST /ui/settings/debrid: Saving…',
   'POST /ui/settings/tmdb: Saving…',
   'POST /ui/settings/jellyfin: Saving…',

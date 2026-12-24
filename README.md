@@ -415,6 +415,8 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   When TMDB gives no answer, the search asks you to try again in a minute; when it gives no answer for a later page, the list keeps the pages it read, says so above the count, and "More results" asks again.
 - A collection's page, at `/ui/collection/` followed by the collection's number on TMDB, lists the films TMDB groups together, such as the three of The Cairo Trilogy, in order of release.
   It shows TMDB's summary, how many films there are and their years, and you can add each film to your list from its card.
+  "Add the 2 films not on your list" adds the rest with one press, without asking you to confirm, and DMM looks for them at once.
+  It leaves out a film you have watched and no longer list, and then says "Add the 2 films you have not watched or listed"; to watch such a film again, add it from its card.
   DMM asks TMDB each time the page opens, so it always shows the films TMDB lists now; when TMDB gives no answer, the page says so and offers to try again.
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.

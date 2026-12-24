@@ -1,9 +1,11 @@
 // A collection's page: its films in order of release, a film added from its card, which comes back
-// to that card with the notice of the change in it, the Grid and Rows switch, and the page when TMDB
-// gives no answer. The first two are checked without the pages' script too. The page is also kept as
-// a phone's width shows it, in every project, as shots/<project>/<light|dark>/collection-390.png and
-// collection-rows-390.png, and the page without an answer as collection-failing-390.png, and with the
-// notice of a change as collection-failing-notice-390.png.
+// to that card with the notice of the change in it, the button that adds the rest of the films, the
+// Grid and Rows switch, and the page when TMDB gives no answer. The first two are checked without the
+// pages' script too, and no-script.spec.js presses the button without it. The page is also kept as a
+// phone's width shows it, in every project, as shots/<project>/<light|dark>/collection-390.png and
+// collection-rows-390.png, after a press of the button as collection-added-390.png, and at the
+// desktop's width as collection-added-1280.png, without an answer as collection-failing-390.png, and
+// then with the notice of a change as collection-failing-notice-390.png.
 import { test, expect } from '@playwright/test';
 import { shotPath } from '../lib/measure.js';
 import { at, end, scenario, signIn, start } from '../lib/scenario.js';
@@ -49,6 +51,24 @@ for (const script of [true, false]) {
   });
 }
 
+test("a collection's button adds the films not on the list", async ({ page, context }, testInfo) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, h.collection.path));
+  await page.getByRole('button', { name: 'Add the 3 films not on your list' }).click();
+  await expect(page).toHaveURL(at(h, `${h.collection.path}?added=303%2C304%2C301`));
+  await expect(page.locator('h1 + .notice')).toHaveText('Added 3 films to your list.');
+  await expect(page.getByRole('status')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /^Add/ })).toHaveCount(0);
+  await expect(page.locator('.titles .card').getByRole('button', { name: 'Remove' })).toHaveCount(4);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await shots(page, testInfo, 'collection-added', 1280);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await fits(page)).toBe(true);
+  await shots(page, testInfo, 'collection-added');
+  await end(h);
+});
+
 test("the Grid and Rows switch changes a collection's view", async ({ page, context }) => {
   await signIn(context, s, 'admin');
   await page.goto(at(s, s.collection.path));
@@ -62,12 +82,12 @@ test("the Grid and Rows switch changes a collection's view", async ({ page, cont
   await expect(titles).toHaveClass(/\bgrid\b/);
 });
 
-/** Keep the page as it is now, full length, in light and in dark, as <name>-390.png. */
-async function shots(page, testInfo, name) {
+/** Keep the page as it is now, full length, in light and in dark, as <name>-<width>.png. */
+async function shots(page, testInfo, name, width = 390) {
   await loadImages(page);
   for (const scheme of ['light', 'dark']) {
     await theme(page, scheme);
-    await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-390`), fullPage: true });
+    await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-${width}`), fullPage: true });
   }
   await theme(page, 'light');
 }

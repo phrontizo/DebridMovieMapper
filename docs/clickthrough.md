@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-73 pages, 1300 controls on them, 775 presses.
+73 pages, 1301 controls on them, 776 presses.
 
 ## signin
 
@@ -348,11 +348,12 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## collection
 
-In the `household` scenario, signed in as the admin: 24 controls, 15 controls pressed here.
+In the `household` scenario, signed in as the admin: 25 controls, 16 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Button "Add the 3 films not on your list" | POST /ui/collection/9001/add (films) | 303, 200 | /ui/collection/9001?added=303,304,301 | "Harbour Collection"; notice: "Added 3 films to your list." | Done: says how many films it added |
 | Button "Grid" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
 | Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |

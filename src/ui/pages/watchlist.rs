@@ -12,7 +12,7 @@ use super::users::is_user_id;
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
 use crate::store::ListSnapshot;
-use crate::titles::ensure_title_within;
+use crate::titles::{ensure_title_within, TitleRecord};
 use crate::ui::html::{
     filter_row, layout, list_form, place_notice, title_list, view_switch, Nav, Notice, TitleNotice,
 };
@@ -27,10 +27,12 @@ use crate::ui::model::{
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
 use crate::vfs::MediaType;
+use crate::watch_state::TitleWatch;
 use crate::watchlist::{
     counts_as_finished, new_entry, EntryOrigin, LeftReason, LeftRecord, ListChange, ListEntry,
 };
 use dav_server::body::Body;
+use futures_util::future::join_all;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::borrow::Cow;
@@ -41,6 +43,9 @@ const WATCHLIST: &str = "/ui/watchlist";
 
 /// The words of a link to the page.
 const TO_WATCHLIST: &str = "Go to your watchlist.";
+
+/// The words of a refusal's link to the page the change was made on.
+pub(super) const TO_PAGE_BEFORE: &str = "Back to the page you came from.";
 
 /// What the add says when it has no details for the title. `ensure_title_within` cannot tell a
 /// title TMDB does not know from a TMDB outage, or from a TMDB that did not answer within the
@@ -317,7 +322,7 @@ where
                     keep,
                 }
             };
-            let done = apply(&ctx, change).await;
+            let done = apply(&ctx, vec![change]).await;
             if done.is_ok() {
                 let changed = before.as_ref().and_then(Option::as_ref);
                 match (removal, changed) {
@@ -369,7 +374,7 @@ where
 fn way_back(form: &Form) -> (Cow<'_, str>, &'static str) {
     match safe_back(form.get("back"), "") {
         "" => (Cow::Borrowed(WATCHLIST), TO_WATCHLIST),
-        back => (at_card(back), "Back to the page you came from."),
+        back => (at_card(back), TO_PAGE_BEFORE),
     }
 }
 
@@ -381,7 +386,7 @@ fn kind(media_type: &MediaType) -> &'static str {
 }
 
 /// Why a list change was not made.
-enum Refused {
+pub(super) enum Refused {
     /// A user who is not an admin named another user's list.
     NotYours,
     /// An admin named a user who does not exist.
@@ -397,8 +402,8 @@ enum Refused {
     Unreadable,
 }
 
-/// The page that says why a list change was not made, with the link [`way_back`] gives.
-fn refused(ctx: &Ctx, why: Refused, (back, to): (Cow<'_, str>, &str)) -> Response<Body> {
+/// The page that says why a list change was not made, with a link back, as [`way_back`] gives one.
+pub(super) fn refused(ctx: &Ctx, why: Refused, (back, to): (Cow<'_, str>, &str)) -> Response<Body> {
     let (status, heading, text) = match why {
         Refused::NotYours => (
             StatusCode::FORBIDDEN,
@@ -462,10 +467,11 @@ fn unsaved(e: &AppError) -> Refused {
     Refused::Unsaved
 }
 
-async fn apply(ctx: &Ctx, change: ListChange) -> Result<(), Refused> {
+/// Make `changes` in one write.
+async fn apply(ctx: &Ctx, changes: Vec<ListChange>) -> Result<(), Refused> {
     ctx.app
         .store
-        .apply_list_changes(vec![change], ctx.now)
+        .apply_list_changes(changes, ctx.now)
         .await
         .map_err(|e| unsaved(&e))
 }
@@ -503,7 +509,7 @@ async fn add(
     else {
         return Err(Refused::NoTitle);
     };
-    let (counts_from, done) = {
+    let (entry, done) = {
         let _guard = user_changes_guard().await;
         let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
         if entry_in(&lists, &user.id, &media_type, tmdb_id).is_some() {
@@ -518,45 +524,127 @@ async fn add(
         } else {
             ListDone::Added
         };
-        // An unread watch state taken for none would make a finished title look unwatched.
         let watch = store
             .try_get_watch(user.id.clone(), media_type.clone(), tmdb_id)
             .await
-            .map_err(|e| {
-                warn!("A list add could not read the user's watch state: {e}");
-                Refused::Unreadable
-            })?;
-        let finished = counts_as_finished(watch.as_ref(), &media_type, Some(&record));
-        let entry = new_entry(
-            &user.id,
-            media_type.clone(),
-            tmdb_id,
-            EntryOrigin::Ui,
-            ctx.now,
-            finished,
-        );
-        let counts_from = entry.counts_from;
-        apply(ctx, ListChange::Add(entry)).await?;
-        (counts_from, done)
+            .map_err(|e| watch_unread(&e))?;
+        let entry = ui_entry(ctx, user, (media_type, tmdb_id), watch.as_ref(), &record);
+        apply(ctx, vec![ListChange::Add(entry.clone())]).await?;
+        (entry, done)
     };
-    info!(
-        "User {} added {} {tmdb_id} to the list of {}{}",
-        ctx.user.id,
-        kind(&media_type),
-        user.id,
-        if counts_from.is_some() {
-            ", counting watching from now"
-        } else {
-            ""
+    after_adding(ctx, &[entry]).await;
+    Ok(done)
+}
+
+/// Put `films` on the signed-in user's own list in one write, leaving out those already on it.
+/// Returns the films it added, in the order given.
+///
+/// `films` names each film once. A film with no title record is read from TMDB first; those reads
+/// run together, each for no longer than `Ctx::tmdb_wait`, and a film none is found for refuses
+/// the whole press. The rest is as [`add`] does it for one title: under the user-changes lock the
+/// lists and the user's watch states are read and the entries written, all of them or none, and a
+/// read that fails refuses the press. A stored record is taken as it is, however old, since a film's
+/// entry depends on nothing in it.
+pub(super) async fn add_films(ctx: &Ctx, films: &[u64]) -> Result<Vec<u64>, Refused> {
+    let user = &ctx.user;
+    let store = &ctx.app.store;
+    let records = film_records(ctx, films).await.ok_or(Refused::NoTitle)?;
+    let entries = {
+        let _guard = user_changes_guard().await;
+        let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
+        let new: Vec<((MediaType, u64), &TitleRecord)> = films
+            .iter()
+            .zip(&records)
+            .filter(|(id, _)| entry_in(&lists, &user.id, &MediaType::Movie, **id).is_none())
+            .map(|(id, record)| ((MediaType::Movie, *id), record))
+            .collect();
+        if new.is_empty() {
+            return Ok(Vec::new());
         }
-    );
-    if let Err(e) = store.clear_fetch_misses_for(media_type, tmdb_id).await {
-        warn!("The fetch misses of a title just added could not be cleared: {e}");
+        let titles = new.iter().map(|(title, _)| title.clone()).collect();
+        let watch = store
+            .try_watch_of_titles(user.id.clone(), titles)
+            .await
+            .map_err(|e| watch_unread(&e))?;
+        let entries: Vec<ListEntry> = new
+            .into_iter()
+            .map(|(title, record)| {
+                let watched = watch.get(&title);
+                ui_entry(ctx, user, title, watched, record)
+            })
+            .collect();
+        apply(ctx, entries.iter().cloned().map(ListChange::Add).collect()).await?;
+        entries
+    };
+    after_adding(ctx, &entries).await;
+    Ok(entries.iter().map(|e| e.tmdb_id).collect())
+}
+
+/// The title record of each of `films`, in their order: the stored one, or for a film that has
+/// none the one TMDB gives. `None` when a film has neither.
+async fn film_records(ctx: &Ctx, films: &[u64]) -> Option<Vec<TitleRecord>> {
+    let store = &ctx.app.store;
+    let mut records = Vec::with_capacity(films.len());
+    for id in films {
+        records.push(store.get_title(MediaType::Movie, *id).await);
+    }
+    let reads = films.iter().zip(records).map(|(id, stored)| async move {
+        if stored.is_some() {
+            return stored;
+        }
+        let tmdb = &ctx.app.tmdb_client;
+        ensure_title_within(store, tmdb, MediaType::Movie, *id, ctx.now, ctx.tmdb_wait).await
+    });
+    join_all(reads).await.into_iter().collect()
+}
+
+/// The entry an add on these pages makes for `title` on `user`'s list, from their watch state of
+/// it and its record: it counts watching from now when the title [`counts_as_finished`].
+fn ui_entry(
+    ctx: &Ctx,
+    user: &UserRecord,
+    (media_type, tmdb_id): (MediaType, u64),
+    watch: Option<&TitleWatch>,
+    record: &TitleRecord,
+) -> ListEntry {
+    let finished = counts_as_finished(watch, &media_type, Some(record));
+    let origin = EntryOrigin::Ui;
+    new_entry(&user.id, media_type, tmdb_id, origin, ctx.now, finished)
+}
+
+/// Log a failed read of the watch state an add is decided from at warn, and refuse the add: an
+/// unread state taken for none would make a finished title look unwatched.
+fn watch_unread(e: &AppError) -> Refused {
+    warn!("A list add could not read the user's watch state: {e}");
+    Refused::Unreadable
+}
+
+/// What follows an add of `entries`, which are written: the log says each, each title's fetch
+/// misses are cleared, and the reconcile job and the episode monitor wake once, so the fetches
+/// start at once.
+async fn after_adding(ctx: &Ctx, entries: &[ListEntry]) {
+    for entry in entries {
+        info!(
+            "User {} added {} {} to the list of {}{}",
+            ctx.user.id,
+            kind(&entry.media_type),
+            entry.tmdb_id,
+            entry.user_id,
+            if entry.counts_from.is_some() {
+                ", counting watching from now"
+            } else {
+                ""
+            }
+        );
+        let store = &ctx.app.store;
+        let cleared = store.clear_fetch_misses_for(entry.media_type.clone(), entry.tmdb_id);
+        if let Err(e) = cleared.await {
+            warn!("The fetch misses of a title just added could not be cleared: {e}");
+        }
     }
     ctx.app
         .reconcile_nudge
         .send_modify(|n| *n = n.wrapping_add(1));
-    Ok(done)
 }
 
 // ── the page ─────────────────────────────────────────────────────────────────
@@ -569,8 +657,9 @@ const LEFT_SHOWN_SECS: u64 = 7 * 86_400;
 /// at the next list maintenance or episode check, by their own count of what was watched.
 const KEPT: &str = "It stays because it is kept forever.";
 
-/// What the page says, above its one list, when the user's watch state could not be read.
-const PROGRESS_UNREAD: &str = "Your progress could not be read just now.";
+/// What the page says, above its one list, when the user's watch state could not be read, and what
+/// a collection's page says then in place of its button.
+pub(super) const PROGRESS_UNREAD: &str = "Your progress could not be read just now.";
 
 pub(crate) fn is_watchlist_path(path: &str) -> bool {
     path == WATCHLIST
