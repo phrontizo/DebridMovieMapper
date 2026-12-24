@@ -9,11 +9,12 @@ use super::pages::collection::{collection_path, films_line};
 use super::title_search::year_search;
 use crate::identification::normalize_title;
 use crate::tmdb_client::{CollectionFound, TmdbClient};
-use futures_util::future::join_all;
+use futures_util::future::{join_all, FutureExt};
 use maud::{html, Markup};
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{sleep, timeout_at, Instant};
 use tracing::{debug, warn};
 
 /// The most collections a search shows.
@@ -60,26 +61,54 @@ pub(crate) fn names_every_word(name: &str, typed: &str) -> bool {
         })
 }
 
-/// The collections to show for `query`, at most three, within `wait`. A failure gives none.
+/// How long a search waits for the collections once its films and shows are there. The client
+/// tries a request again for longer than the page waits, so with TMDB failing for collections
+/// alone every search would otherwise take the page's whole bound (rule 15).
+const AFTER_THE_TITLES: Duration = Duration::from_secs(2);
+
+/// Ends when the collections of a search have had their time: [`AFTER_THE_TITLES`] after
+/// `titles_ended`, and at `deadline`, the page's bound, at the latest.
+pub(crate) async fn out_of_time(deadline: Instant, titles_ended: impl Future<Output = ()>) {
+    let after_the_titles = async {
+        titles_ended.await;
+        sleep(AFTER_THE_TITLES).await;
+    };
+    let _ = timeout_at(deadline, after_the_titles).await;
+}
+
+/// What `answer` gives, or `None` when `out_of_time` ends first.
+async fn in_time<T>(
+    out_of_time: impl Future<Output = ()>,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = answer => Some(answer),
+        () = out_of_time => None,
+    }
+}
+
+/// The collections to show for `query`, at most three, that TMDB gave before `out_of_time` ended.
+/// A failure gives none.
 ///
 /// A year the query ends in is left out, since a collection's name holds none (rule 14).
 pub(crate) async fn find_collections(
     tmdb: &TmdbClient,
     query: &str,
     now: u64,
-    wait: Duration,
+    out_of_time: impl Future<Output = ()>,
 ) -> Vec<CollectionHit> {
-    let deadline = Instant::now() + wait;
+    let out_of_time = out_of_time.shared();
     let before_a_year = year_search(query, now).map(|(words, _)| words);
     let words = before_a_year.as_deref().unwrap_or(query);
-    let found = match timeout_at(deadline, tmdb.search_collections(words)).await {
-        Ok(Ok(found)) => found,
-        Ok(Err(e)) => {
+    let found = match in_time(out_of_time.clone(), tmdb.search_collections(words)).await {
+        Some(Ok(found)) => found,
+        Some(Err(e)) => {
             warn!("The search for collections got no answer from TMDB: {e}");
             return Vec::new();
         }
-        Err(_) => {
-            warn!("The search for collections got no answer from TMDB within {wait:?}");
+        None => {
+            warn!("The search for collections got no answer from TMDB in time");
             return Vec::new();
         }
     };
@@ -87,21 +116,21 @@ pub(crate) async fn find_collections(
         .into_iter()
         .filter(|collection| names_every_word(&collection.name, words))
         .take(MAX_SHOWN)
-        .map(|collection| counted(tmdb, collection, deadline));
+        .map(|collection| counted(tmdb, collection, out_of_time.clone()));
     join_all(shown).await.into_iter().flatten().collect()
 }
 
-/// `found` with how many films it has, or without when TMDB does not say by `deadline`. `None`
-/// for a collection of one film or none, which a search does not show (rule 16).
+/// `found` with how many films it has, or without when TMDB does not say before `out_of_time`
+/// ends. `None` for a collection of one film or none, which a search does not show (rule 16).
 async fn counted(
     tmdb: &TmdbClient,
     found: CollectionFound,
-    deadline: Instant,
+    out_of_time: impl Future<Output = ()>,
 ) -> Option<CollectionHit> {
-    let films = match timeout_at(deadline, tmdb.collection(found.id)).await {
-        Ok(Ok(collection)) if collection.films.len() < 2 => return None,
-        Ok(Ok(collection)) => Some(films_line(&collection.films)),
-        Ok(Err(_)) | Err(_) => {
+    let films = match in_time(out_of_time, tmdb.collection(found.id)).await {
+        Some(Ok(collection)) if collection.films.len() < 2 => return None,
+        Some(Ok(collection)) => Some(films_line(&collection.films)),
+        Some(Err(_)) | None => {
             debug!("TMDB did not say how many films a collection a search found has");
             None
         }
@@ -148,6 +177,16 @@ pub(crate) fn collection_list(hits: &[CollectionHit]) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_collections_have_two_seconds_after_the_titles_within_the_pages_bound() {
+        for (titles, bound, ends) in [(1_000, 15_000, 3_000), (14_000, 15_000, 15_000)] {
+            let [titles, bound, ends] = [titles, bound, ends].map(Duration::from_millis);
+            let start = Instant::now();
+            out_of_time(start + bound, sleep(titles)).await;
+            assert_eq!(start.elapsed(), ends, "titles after {titles:?}");
+        }
+    }
 
     #[test]
     fn a_name_holds_every_word_typed_whatever_its_case_accents_and_punctuation() {

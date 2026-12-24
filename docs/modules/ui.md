@@ -968,6 +968,7 @@ Removing or keeping a title that is not on the list changes nothing.
 The add fetches the title's details with `titles::ensure_title_within` first, which waits for TMDB no longer than the page's bound, `pages::TMDB_WAIT` (15 seconds, finding 47 of the follow-up), and then returns what a failed read returns: the stored record, such as a search's, from which the add goes on, or nothing.
 When that returns nothing, it answers 404 with "That title could not be found, or its details could not be read. Try again." and adds nothing, since `ensure_title_within` cannot tell a title TMDB does not know from a TMDB outage or from a TMDB that did not answer in time.
 It then holds `users::user_changes_guard` while it reads the user's watch state and writes the entry.
+Under that lock it first looks the user up again, as a collection's button does, since an admin can remove them while TMDB is read: the add then answers 404 with "That user no longer exists." and writes nothing (`watchlist::lock_to_add`, `an_add_for_a_user_removed_meanwhile_writes_nothing`).
 The watch state is read with `Store::try_get_watch`; when it cannot be read, the add answers 503 with "The library could not be read. Try again.", logs the failure at warn, and adds nothing.
 No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's judging of the user's entries and its write (`users::link_jellyfin_with_reading` holds the same lock for both): an entry added before the link is judged against the history with the user's others, and an add after it reads the watch state the link wrote.
 The entry counts watching from the moment of the add when `watchlist::counts_as_finished` judges the title finished from the record `ensure_title_within` returned.
@@ -1508,7 +1509,7 @@ Punctuation typed on its own is no word, and a query with no word in it finds no
 TMDB itself also answers "dune" with The Princess Diaries Collection, which this leaves out.
 
 The collections are found beside the films and shows, within the same bound, `Ctx::tmdb_wait`, and the first requests for films and shows take their places in the client's pacing before theirs.
-A slow answer about collections can so hold the page for the whole bound, even when the films came sooner.
+Once the searches for films and shows have ended, the collections have two seconds more, or until that bound when it comes sooner, and what has come by then is shown (`collection_search::out_of_time`, `films_that_came_do_not_wait_long_for_the_collections`).
 One whose count fails or does not come in time is drawn without it, and when the search for collections fails the page is as it would be with none, with a warning in the log and no word on the page (`a_search_for_collections_that_fails_costs_no_films`).
 When the films and shows fail, the page says so at once, waits for no collection and shows none (`films_that_fail_say_so_whatever_collections_came`).
 When only collections match, their list stands alone, with no view switch and without "Nothing matches that.".

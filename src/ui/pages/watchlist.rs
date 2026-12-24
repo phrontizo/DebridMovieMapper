@@ -453,13 +453,30 @@ async fn whose_list(ctx: &Ctx, form: &Form) -> Result<UserRecord, Refused> {
         None => Ok(ctx.user.clone()),
         Some(id) if id == ctx.user.id => Ok(ctx.user.clone()),
         Some(_) if ctx.user.role != Role::Admin => Err(Refused::NotYours),
-        Some(id) => crate::users::find(&ctx.app.store, id)
-            .await
-            .map_err(|e| match e {
-                UserError::Unreadable => Refused::UserUnreadable,
-                _ => Refused::NoSuchUser,
-            }),
+        Some(id) => stored_user(ctx, id).await,
     }
+}
+
+/// The user `id` as stored now, or why a change to their list is refused.
+async fn stored_user(ctx: &Ctx, id: &str) -> Result<UserRecord, Refused> {
+    crate::users::find(&ctx.app.store, id)
+        .await
+        .map_err(|e| match e {
+            UserError::Unreadable => Refused::UserUnreadable,
+            _ => Refused::NoSuchUser,
+        })
+}
+
+/// The user-changes lock, for an add to the list of `user`, who is looked up again under it. An
+/// add reads TMDB before it takes the lock, and an admin can remove the user meanwhile: entries
+/// written then would keep titles, and nobody could take them off.
+async fn lock_to_add(
+    ctx: &Ctx,
+    user: &UserRecord,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, Refused> {
+    let guard = user_changes_guard().await;
+    stored_user(ctx, &user.id).await?;
+    Ok(guard)
 }
 
 /// Log a store failure of a list change at warn, and refuse the change.
@@ -556,7 +573,7 @@ async fn add(
     else {
         return Err(Refused::NoTitle);
     };
-    let guard = user_changes_guard().await;
+    let guard = lock_to_add(ctx, user).await?;
     let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
     if entry_in(&lists, &user.id, &media_type, tmdb_id).is_some() {
         return Ok(ListDone::Had);
@@ -595,7 +612,7 @@ pub(super) async fn add_films(ctx: &Ctx, films: &[u64]) -> Result<Vec<u64>, Refu
     let user = &ctx.user;
     let store = &ctx.app.store;
     let records = film_records(ctx, films).await.ok_or(Refused::NoTitle)?;
-    let guard = user_changes_guard().await;
+    let guard = lock_to_add(ctx, user).await?;
     let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
     let new: Vec<((MediaType, u64), &TitleRecord)> = films
         .iter()

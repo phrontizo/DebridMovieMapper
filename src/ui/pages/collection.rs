@@ -1197,6 +1197,36 @@ mod tests {
         assert_wording(&body);
     }
 
+    /// An add reads TMDB before it takes the user-changes lock, and an admin can remove the person
+    /// meanwhile. Neither the button nor an add of one title then writes entries nobody could take
+    /// off. The test holds the lock, so the user is gone when the add takes it.
+    #[tokio::test]
+    async fn an_add_for_a_user_removed_meanwhile_writes_nothing() {
+        for (path, form) in [
+            (ADD, "films=788977"),
+            ("/ui/list/add", "media_type=m&tmdb_id=788977"),
+        ] {
+            let details = r#"{"title":"Cairo Conspiracy","release_date":"2022-05-20"}"#;
+            let tmdb = tmdb_with_details(200, details).await;
+            let f = fixture_waiting(tmdb, Duration::from_secs(5)).await;
+            let guard = crate::users::user_changes_guard().await;
+            let removed = async {
+                while f.asked().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                f.store.remove_user(f.sam.id.clone(), 5).await.unwrap();
+                drop(guard);
+            };
+            let both = async { tokio::join!(f.post(path, form), removed) };
+            let ((status, _, body), ()) = tokio::time::timeout(Duration::from_secs(20), both)
+                .await
+                .unwrap_or_else(|_| panic!("{path}: no answer"));
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+            assert!(body.contains("That user no longer exists."), "{body}");
+            assert!(f.store.all_list_entries().await.is_empty(), "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn a_film_watched_since_the_page_was_drawn_starts_a_rewatch() {
         let f = fixture(200, CAIRO).await;

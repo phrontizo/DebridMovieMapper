@@ -181,10 +181,9 @@ pub async fn ensure_title_within(
 
 /// [`ensure_title_within`] for a title's own page, which needs the next episode, the season
 /// coming, the trailer, the aired episodes the watched count is out of and the collection a film
-/// is in. It also fetches again a
-/// record written before those were fetched, and one whose next episode has aired since
-/// (`current_for_page`). The list rules and the other pages use [`ensure_title`] or
-/// [`ensure_title_within`], so neither costs them a request.
+/// is in. It also fetches again a record written before those were fetched, and one whose next
+/// episode has aired since (`current_for_page`). The list rules and the other pages use
+/// [`ensure_title`] or [`ensure_title_within`], so neither costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
     tmdb: &TmdbClient,

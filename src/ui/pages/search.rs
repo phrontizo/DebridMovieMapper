@@ -19,7 +19,7 @@
 //! is never written over.
 
 use super::{message, thousands};
-use crate::ui::collection_search::{collection_list, find_collections};
+use crate::ui::collection_search::{collection_list, find_collections, out_of_time};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{card_id, page, with_fields, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
@@ -30,10 +30,12 @@ use crate::ui::title_search::{
 };
 use crate::ui::Ctx;
 use dav_server::body::Body;
-use futures_util::future::try_join;
+use futures_util::future::{try_join, FutureExt};
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::borrow::Cow;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::warn;
 
 /// What the page says above the count when a later page of the view was not answered, and the
@@ -314,13 +316,16 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         let with_year = searches.len() > 1;
         // The two run at once. `try_join` polls the films first, so their first requests take
         // their places in the client's pacing first, and it ends as soon as the films fail,
-        // whatever the collections do.
+        // whatever the collections do. Once the films are there the collections have a little
+        // longer, and not the page's whole bound (`out_of_time`).
+        let (ended, titles_ended) = oneshot::channel::<()>();
         let titles = async {
             let found = read_searches(tmdb, &searches, pages, ctx.tmdb_wait).await;
+            let _ = ended.send(());
             found.ok_or(())
         };
-        let collections =
-            async { Ok(find_collections(tmdb, &query, ctx.now, ctx.tmdb_wait).await) };
+        let out_of_time = out_of_time(Instant::now() + ctx.tmdb_wait, titles_ended.map(|_| ()));
+        let collections = async { Ok(find_collections(tmdb, &query, ctx.now, out_of_time).await) };
         let Ok((found, collections)) = try_join(titles, collections).await else {
             return without_results(notice, UNAVAILABLE, unavailable);
         };
@@ -2571,6 +2576,32 @@ mod tests {
             assert!(!body.contains(r#"class="problem""#), "held {held}: {body}");
             assert_wording(&body);
         }
+    }
+
+    /// Once the films and shows are there the page waits two seconds more for the collections, and
+    /// not the whole bound, whether TMDB answers nothing about them or only no count of one.
+    #[tokio::test]
+    async fn films_that_came_do_not_wait_long_for_the_collections() {
+        let patient = Duration::from_secs(60);
+        let silent = with_collections(|_| Meets::Holds).await;
+        let without_a_count = with_collections(|a| match a.path.as_str() {
+            "/collection/1129360" => Meets::Holds,
+            _ => trilogies(a),
+        })
+        .await;
+        let silent = fixture_waiting(silent, patient).await;
+        let without_a_count = fixture_waiting(without_a_count, patient).await;
+        let path = "/ui/search?q=cairo%20trilogy";
+        let ((_, none, took), (_, one, _)) =
+            tokio::join!(silent.get_in_time(path), without_a_count.get_in_time(path));
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert_eq!(card_ids(&none).len(), 5, "{none}");
+        assert!(collection_rows(&none).is_empty(), "{none}");
+        assert_eq!(card_ids(&one).len(), 5, "{one}");
+        let rows = collection_rows(&one);
+        assert_eq!(rows.len(), 2, "{one}");
+        assert!(rows[0].contains("<p>Collection</p>"), "{}", rows[0]);
+        assert!(rows[1].contains("Collection · 3 films, 2017 to 2025"));
     }
 
     /// A page whose films TMDB refuses says so at once, whether the collections came or are still
