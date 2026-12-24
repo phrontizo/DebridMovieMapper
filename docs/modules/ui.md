@@ -444,7 +444,7 @@ Every route answers 403 ("Admins only") to a signed-in user who is not an admin,
 | `POST /ui/settings/debrid` | Tests and saves the provider, its token, the release search address and its proxy, and the time between release searches. |
 | `POST /ui/settings/tmdb` | Tests and saves the TMDB key. |
 | `POST /ui/settings/jellyfin` | Tests and saves Jellyfin's address, key and library folder, or clears the connection. |
-| `POST /ui/settings/quality` | Saves the highest resolution and the audio and subtitle languages. |
+| `POST /ui/settings/quality` | Saves the audio and subtitle languages, the group headed "Languages". |
 | `POST /ui/settings/points` | Saves the points of each kind, each "Never" and the step, or answers with the screen that asks first (below). |
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
 | `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the switch that removes duplicates. |
@@ -456,7 +456,7 @@ Any other path under `/ui/settings` answers 404.
 The page shows the stored record, read once per request (`settings::load`), since the record holds each value as it was typed.
 When the record cannot be read, or the database holds none, the page answers 503 with "The settings could not be read. Try again."
 Each field that is typed or chosen shows its default beside its label, taken from `Settings::default()`, apart from the titles per upgrade pass, whose label says that a blank is no limit.
-The highest resolution and the episode file names are choices among the values the record stores (`settings::RESOLUTION_CHOICES`, `settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
+The episode file names are a choice among the values the record stores (`settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
 The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), labelled "Debrid service" in a group headed "Debrid service and release search", with "Choose a debrid service" chosen while the record names none.
 A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, each switch and each clear box a checkbox sent as `on`, and each secret a password field.
 
@@ -465,13 +465,13 @@ A blank field takes its default, and a checkbox the form does not send is off.
 The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
 It runs in a task the request cannot cut short, so a POST the browser drops while the record is written leaves the page and the running service the same (`a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same`).
 Each of the four groups' forms carries, in a hidden field (`quality_drawn`, `library_drawn`, `upgrades_drawn` or `advanced_drawn`, `drawn_field`), a fingerprint of the group as it was drawn: a hash of the group's stored form (`fingerprint`), which holds no secret.
-The quality group is hashed without the record's two switches for HEVC and HDR, which its form does not show and which follow the points, so a save of the points leaves a quality form good (`the_old_switches_are_gone`).
+The quality group is hashed without the record's two switches for HEVC and HDR and its highest resolution, which its form does not show and which follow the points, so a save of the points leaves a quality form good (`the_old_switches_are_gone`).
 Under the saves lock the fingerprint is worked out again from the record as it is then, and a form whose fingerprint differs was drawn before another save of its group, from another tab or by another admin (`drawn_stale`).
-Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the highest resolution among them (rule 10): the page answers 409 with "After this form was drawn, these settings were changed in another tab or by another admin, or DMM was updated, so nothing was saved. The settings are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
+Such a form saves nothing, since it would put back every field of the group the other save changed, the removal delay and the languages among them (rule 10): the page answers 409 with "After this form was drawn, these settings were changed in another tab or by another admin, or DMM was updated, so nothing was saved. The settings are shown as they are now: look at them again and save once more." above the group as it is now (`STALE_FORM`, `a_form_drawn_before_another_save_of_its_group_saves_nothing`).
 A build before 23 December 2026 counted one switch more in the upgrades group, `allow_resolution_downgrade`, so for that group a fingerprint worked out with the switch, on or off, matches too (`drawn_with_the_old_switch`).
 A page left open over the update therefore still saves, and what it sends for the switch is ignored (`a_form_drawn_while_there_was_a_switch_for_copies_above_the_limit_saves`).
-That build also counted the switches for HEVC and HDR in the quality group.
-A quality form it drew with one of them on is refused, since a change of their ticks would be lost, and the sentence therefore names the update as a cause too (`a_quality_form_drawn_before_an_update_is_told_of_the_update`).
+Every earlier build counted the highest resolution in the quality group, and that one the switches for HEVC and HDR too.
+A quality form such a build drew is refused once, since a change it holds of any of them would be lost, and the sentence therefore names the update as a cause too (`a_quality_form_drawn_before_an_update_is_told_of_the_update`).
 A form that carries no fingerprint, or an empty one, built by hand or left open from a build before the fingerprint, is refused in the same way, with 409 and nothing saved (`carries_no_fingerprint`).
 Since nothing shows that the group changed, the sentence above it is its own, `UNMARKED_FORM`: "This form carried no mark of when it was drawn, as a form left open from an earlier version of this page does, so nothing was saved. The settings are shown as they are now: look at them again and save once more."
 The group drawn under it carries its fingerprint, so the page's own form sent again goes through, and the log line of each refusal says which of the two it was (`a_form_with_no_fingerprint_saves_nothing`).
@@ -521,7 +521,6 @@ A save that leaves a switch on, or turns it off, needs no tick.
 
 The fields that can bring a removal forward carry a sentence and no tick (rule 10):
 
-- The highest resolution: "It limits what DMM fetches. When you raise it, the upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it replaces. When you lower it, the copies you have above the new limit are still compared by their points, so they stay until a release within the limit scores enough more. To have them replaced, set their resolution to Never under the points."
 - The audio language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies whose sound is not in the new language. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The subtitle language: "A change also applies to the copies the library already has, a day after you make it. Until then no copy is replaced or removed as a duplicate, so you can put it back. After that, the upgrade engine replaces the copies without subtitles in the new language when it finds a release that has them, with as many points and no worse a source. It replaces at most 20 copies a run, whatever the reason. Each copy still being checked is checked against the new language at once, and one that fails is deleted."
 - The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
@@ -540,7 +539,8 @@ It puts them in one `div.setting-fields`, the class every rule of a field in `ap
 The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, a tick only for each switch in `ticks`, and whether each secret is stored from `set`, which `secrets_set` gives for a record.
 A secret's field shows no value whatever `values` gives, so neither a stored nor a typed secret reaches the page.
 `place` is `Place::Page` or `Place::Setup`; in setup the three fields whose sentences speak of a confirmation or of signing in say what setup does instead (`hint_in`): the token that another account's token is saved at once and the library is then read from that account, Jellyfin's address that another server is saved at once and every link to a Jellyfin account is taken away, and the clear box that the links are taken away.
-Setup's settings screen shows no points, so its sentence on the highest resolution ends "set their resolution to Never under the points on the Settings page, after setup."
+Setup's settings screen shows no points, so above its groups it says which resolutions are on "Never" and where that is changed: "DMM does not fetch 2160p or 1440p until you take them off Never under the points on the Settings page, after setup."
+It names the ones the record has so, and the sentence is left out when there is none (`resolutions_never_fetched`, `the_settings_screen_names_the_resolutions_on_never`).
 `.setting-fields` in `app.css` spaces the fields, keeps a text box or a select to 20 rem, indents a tick under its switch, frames whether a secret is set, and gives a refused control an edge and an outline in the problem colour.
 A switch's or a tick's box stands level with the first line of its words, also when they wrap, and the words of a refused one are in the problem colour.
 Since the stylesheet draws the box (finding 35 of the follow-up), a refused box takes the refused control's edge and outline too, as a refused text box does, 5.89 to 1 against the page in light and 6.95 in dark; the words were the one mark while the box was the browser's own and had no edge to mark.
@@ -552,10 +552,11 @@ That outline gives way to the focus ring when the control has the keyboard's foc
 ### The points
 
 The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`, and the code is `pages/settings/points.rs`.
-The group "Points" stands after "Quality" and holds four tables, "Resolution", "Source", "Codec" and "Picture" (`points::tables`), with the step under them as a field like any other.
+The group "Points" stands after "Languages" and holds four tables, "Resolution", "Source", "Codec" and "Picture" (`points::tables`), with the step under them as a field like any other.
 A row is a kind, with the points a new database starts with beside its name, its number and its tick "Never" (`the_group_shows_the_stored_points`).
 A kind's number asks for no number pad, since a phone's may have no minus.
 A sentence about a kind, and what is wrong with its number or its tick, stands on a line of its own under the kind's row, and the field's `aria-describedby` names it.
+The resolutions have one sentence between them, under the last of them, which every one of their fields names: "A resolution on Never is not fetched, and DMM replaces the copies it has of it." (rule 26).
 Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
 
 A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).
@@ -596,7 +597,7 @@ Its form sends the same fields to the same address, with the fingerprint of the 
 So the second save knows what another admin changed meanwhile (`a_save_made_meanwhile_is_neither_undone_nor_hidden`):
 
 - Other points refuse it, with 409 and `STALE_FORM`, as any group's form drawn before another save is refused.
-- Another resolution limit, language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title, a duplicate or a copy the engine may replace is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
+- Another language or switch has the change counted again under both, on the library as it is then. The screen comes back only when a title, a duplicate or a copy the engine may replace is counted now that was not under the settings it was drawn with, or when the upgrade engine was turned on in between. A copy that merely joined the library asks nothing (`a_copy_that_came_meanwhile_does_not_ask_again`).
 - A form with `confirmed=1` and no `counted_under` is asked about like any other.
 
 The save is made under the saves lock, and only over the points and the two groups it was judged by; when one of them changed in between, it is judged again (`a_save_that_lands_between_the_count_and_the_lock_is_judged_again`).
@@ -1206,19 +1207,16 @@ A release that holds only part of a season, because the search has that season a
 The facts name the languages the release's flags give for its sound, "Audio: Romanian" for a release flagged 🇷🇴, in the English names `language_name` holds, which a copy's page uses too; a flag with no name there is left out, and a release that says it has many languages says "Audio: several languages" (`a_line_names_the_language_of_a_release_flagged_ro`).
 Each button and the summary "How it scored" are described by the line's name (`aria-describedby`), so a screen reader that moves from one to the next names the release (`each_button_is_described_by_its_releases_name`).
 The marks are "In the library", "DMM's choice", "Picked", "Never fetched since 3 Dec: Poor sound", "Failed a check on 2 Dec: …" in `picking::failure_words`, and "Corrected to another title" (`each_mark_is_drawn_in_its_words`); a row turned away with no time recorded gives no date.
-A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its points: "A camera recording", "2160p, above the 1080p limit set in Settings", the release's own resolution and then the limit (`MaxResolution::height`), and "Not ready and no one shares it".
+A release a hard filter dropped is `li.release.filtered`, drawn in the dim colour with its filter's words in place of its points: "A camera recording" and "Not ready and no one shares it".
+One of a ruled-out kind, a resolution on "Never" among them, is dim too, but keeps its points and "How it scored", and says "Never fetched: 2160p" among its marks, the first kind it states that an admin ruled out (`points::kind_words`, `a_ruled_out_release_says_which_kind_and_can_be_picked_anyway`).
 The resolution is the one its facts and its points name (`points::Resolution::of`), so a release named 4320p says "2160p" in each (`a_release_of_an_odd_height_is_called_by_one_resolution`).
-A release named 1200p under a limit of 1080p is above it and still called 1080p, so its words are "Above the 1080p limit set in Settings".
-One of a ruled-out kind is dim too, but keeps its points and "How it scored", and says "Never fetched: H.264" among its marks, the first kind it states that an admin ruled out (`points::kind_words`, `a_ruled_out_release_says_which_kind_and_can_be_picked_anyway`).
-One above the limit that is of such a kind as well has the filter's words and the mark.
-Only a line that the resolution limit or a ruled-out kind drops, and nothing else (`Line::settings_alone`), has buttons: "Pick anyway", not filled, with what DMM does with the copy later beside it (`span.hint`), and "Never fetch this" or "Allow again" as on a ranked line (rule 17 of the numbering design and rule 32 of the points design, `a_line_the_cap_alone_drops_offers_pick_anyway`, `a_line_of_a_ruled_out_kind_offers_pick_anyway`).
-The sentence is "DMM replaces it when a release within the limit turns up." for a release above the limit, "DMM replaces it when a release of a kind you allow turns up." for one of a ruled-out kind, and "DMM replaces it when a release within the limit and of a kind you allow turns up." for one that is both (`releases::replaced_when`, ruling 69 of the points plan).
-While the upgrade engine is off it is "The upgrade engine is off, so DMM does not replace it." for each of them.
-Every other filtered line has none, so a camera recording above the limit offers no pick (`a_camera_recording_has_no_pick_anyway`).
-A line above the limit that holds several seasons says so and offers "Never fetch this" alone (`a_release_of_several_seasons_above_the_cap_cannot_be_picked_anyway`).
-It keeps its marks, so the library's copy above `MAX_RESOLUTION` still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
+Only a line that a ruled-out kind drops, and nothing else (`Line::settings_alone`), has buttons: "Pick anyway", not filled, with what DMM does with the copy later beside it (`span.hint`), and "Never fetch this" or "Allow again" as on a ranked line (rule 32 of the points design, `a_line_never_alone_drops_offers_pick_anyway`, `a_line_of_a_ruled_out_kind_offers_pick_anyway`).
+The sentence is "DMM replaces it when a release of a kind you allow turns up.", and while the upgrade engine is off "The upgrade engine is off, so DMM does not replace it." (`releases::replaced_when`).
+Every other filtered line has none, so a camera recording at 2160p offers no pick (`a_camera_recording_has_no_pick_anyway`).
+A line on "Never" that holds several seasons says so and offers "Never fetch this" alone (`a_release_of_several_seasons_on_never_cannot_be_picked_anyway`).
+It keeps its marks, so the library's copy of a resolution on "Never" still reads "In the library", a pick of it "Picked", and a filtered release turned away "Never fetched" (`a_filtered_line_keeps_its_marks`).
 "Pick this release" posts to `…/pick` with the release's hash, what it holds, the episode, and the hashes ranked above it, which the pick passes over; it waits with "Picking…".
-"Pick anyway" posts the same fields, with `over=1` for a release above the limit, and passes over every ranked release (`releases::passed_over`), so the upgrade engine never replaces the pick with one of them (rule 20).
+"Pick anyway" posts the same fields and passes over every ranked release (`releases::passed_over`), so the upgrade engine never replaces the pick with one of them (rule 12 of the points design).
 A release that holds several seasons says "This release holds several seasons, so it cannot be picked." and offers no pick.
 A title a pick may not be made for (`picking::may_pick`: leaving, only come along with another title, or on no list and not held as the library's own) offers none either, with a line that says why: "Nothing can be picked for a title that is leaving.", "Nothing can be picked for a title that only came with another one." or "Nothing can be picked for a title nobody lists." (ruling 25, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
 "Never fetch this" posts to `…/never`, which ends every decision to keep a file of the release in the transaction that writes its row (`Store::turn_away_and_stop_keeping`, ruling AF of the unread-files plan, `never_fetch_this_ends_the_keeps_of_the_release`); a release turned away offers "Allow again" in its place, which posts every scope that applies on this page, and a release a correction moved to another title offers neither.
@@ -1226,8 +1224,8 @@ On a film's page a scope is only "all": a row of an episode of a show that share
 A release with a row that does not decode is turned away for everything, and its line's "Allow again" posts "all", which also deletes that row (`Store::allow_again`).
 The turned-away box below cannot list such a row, since its titles cannot be read.
 
-`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, at most 200 passed-over hashes, each 40 hex, and `over` absent or `1`; anything else answers 400, and nothing is searched again.
-`over=1` records the pick with `over_the_cap`; without it, the pick job refuses a release the limit drops, as before (`pick_anyway_records_that_it_goes_over_the_cap`).
+`POST …/pick` checks its fields only for form: a 40-character hex hash, what the release holds as the page sent it, an episode on a show's page and none on a film's, and at most 200 passed-over hashes, each 40 hex; anything else answers 400, and nothing is searched again.
+A page an older build drew may also send `over`, which is not read, so its pick is recorded like any other (`pick_anyway_records_a_pick_like_any_other`).
 It refuses with 409 a release of several seasons, a title a pick may not be made for, a release turned away or corrected away from the title, and a second pick while the first is on its way, whether it waits, is being fetched or is being checked ("A pick of this is still on its way. Pick again once it is done."), and records nothing then (`a_pick_that_cannot_be_is_refused_and_records_nothing`, `a_title_leaving_only_come_along_or_unlisted_offers_no_pick`).
 It needs the lists, the records, the turned-away releases and the corrections to tell those apart, so a read of any of them that fails answers 503 and records nothing; the records are read with `Store::try_all_torrents`, since an unread library taken for an empty one would let a title that only came along be picked (`a_pick_whose_records_cannot_be_read_answers_503_and_records_nothing`).
 Otherwise `picking::request` records it and wakes the pick job, and the page leads back with "DMM fetches the release you picked. This page says how far it has got." (`a_pick_records_a_request_and_leads_back_to_the_title`).

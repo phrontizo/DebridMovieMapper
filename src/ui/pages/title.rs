@@ -1856,7 +1856,7 @@ mod tests {
         .await
     }
 
-    /// A UI after setup whose engine scrapes with `scraper` up to `MAX_RESOLUTION=2160` and whose
+    /// A UI after setup whose engine scrapes with `scraper`, with no resolution on "Never", and whose
     /// TMDB is [`fake_tmdb`], with one signed-in user, Sam, who is not an admin.
     struct Rig {
         ui: UiService,
@@ -1875,7 +1875,7 @@ mod tests {
         app.tmdb_client =
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base_url.clone()).unwrap());
         let prefs = QualityPrefs {
-            max_resolution: MaxResolution::P2160,
+            points: crate::points::Points::seeded(true, false, MaxResolution::P2160),
             ..AcquisitionConfig::default().prefs
         };
         let mut config = (*app.config.get()).clone();
@@ -1978,8 +1978,8 @@ mod tests {
     // ── what is available ────────────────────────────────────────────────────
 
     /// A check of what could be fetched ranks and labels under the request's one reading of the
-    /// configuration, taken when the request came in. The ceiling is 2160p; a save that lowers it
-    /// to 1080p lands while the check asks TMDB for the title, and the answer still names the 4K
+    /// configuration, taken when the request came in. No resolution is on "Never"; a save that puts
+    /// 2160p on it lands while the check asks TMDB for the title, and the answer still names the 4K
     /// release.
     #[tokio::test]
     async fn a_check_ranks_and_labels_under_the_configuration_the_request_came_in_with() {
@@ -1993,11 +1993,11 @@ mod tests {
         let r = rig(scraper).await;
         known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
         assert_eq!(
-            r.app.config.get().acquisition.prefs.max_resolution,
+            r.app.config.get().acquisition.prefs.points.limit(),
             MaxResolution::P2160
         );
         let mut lowered = (*r.app.config.get()).clone();
-        lowered.acquisition.prefs.max_resolution = MaxResolution::P1080;
+        (lowered.acquisition.prefs.points).turn_limit(MaxResolution::P1080);
         let save = std::sync::Mutex::new(Some((r.app.config.clone(), lowered)));
         let tmdb = crate::test_loopback::serve_fn(move |_request| {
             if let Some((handle, config)) = save.lock().unwrap().take() {
@@ -2020,7 +2020,7 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            r.app.config.get().acquisition.prefs.max_resolution,
+            r.app.config.get().acquisition.prefs.points.limit(),
             MaxResolution::P1080,
             "the save landed during the check"
         );
@@ -7119,9 +7119,9 @@ mod tests {
             }
         }
 
-        /// What a search for the film finds, under a ceiling of 1080p: three releases it ranks
-        /// (51, 53 and 52, in that order) and two a hard filter drops (54 above the ceiling, 55
-        /// a camera recording), then one more (56) the marks test turns away.
+        /// What a search for the film finds, with 2160p and 1440p on "Never": three releases it
+        /// ranks (51, 53 and 52, in that order) and two a hard filter drops (54 at 2160p, 55 a
+        /// camera recording), then one more (56) the marks test turns away.
         fn film_results() -> Vec<RawCandidate> {
             vec![
                 result(
@@ -7136,8 +7136,8 @@ mod tests {
             ]
         }
 
-        /// The rig with `results` to find, a ceiling of 1080p that prefers HEVC and HDR, the
-        /// film and the show known, and an admin, Ada, with her session.
+        /// The rig with `results` to find, points that prefer HEVC and HDR up to 1080p, the film and
+        /// the show known, and an admin, Ada, with a session.
         async fn setup(results: Vec<RawCandidate>) -> (Rig, Arc<MockScraper>, UserRecord, String) {
             let scraper = Arc::new(MockScraper {
                 candidates: results,
@@ -7145,8 +7145,8 @@ mod tests {
             });
             let r = rig(scraper.clone()).await;
             let mut config = (*r.app.config.get()).clone();
-            config.acquisition.prefs.max_resolution = MaxResolution::P1080;
-            config.acquisition.prefs.points = crate::points::Points::seeded(true, true);
+            config.acquisition.prefs.points =
+                crate::points::Points::seeded(true, true, MaxResolution::P1080);
             r.app.config.set(config);
             known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
             known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
@@ -7488,26 +7488,25 @@ mod tests {
                     vec!["Pick this release", "Never fetch this"]
                 );
             }
-            // The filtered lines are greyed and name their filter; the one the cap alone drops
-            // offers "Pick anyway" and "Never fetch this" (rules 17 and 18 of the episode
-            // numbering design), and the camera recording nothing.
-            for (line, filter, buttons) in [
-                (
-                    lines[3],
-                    "2160p, above the 1080p limit set in Settings",
-                    vec!["Pick anyway", "Never fetch this"],
-                ),
-                (lines[4], "A camera recording", vec![]),
-            ] {
-                assert!(line.starts_with(" filtered\">"), "{line}");
-                assert!(
-                    line.contains(&format!("<p class=\"filter\">{filter}</p>")),
-                    "{line}"
-                );
-                assert_eq!(buttons_of(line), buttons, "{line}");
-                assert!(!line.contains("<details"), "{line}");
-                assert!(!line.contains("Points"), "{line}");
-            }
+            // The filtered lines are greyed. The one whose resolution is on "Never" says so among
+            // its marks and in "How it scored", and offers "Pick anyway" and "Never fetch this"
+            // (rules 31 and 32 of the points design). The camera recording names its filter and
+            // offers nothing.
+            let never = lines[3];
+            assert!(never.starts_with(" filtered\">"), "{never}");
+            assert_eq!(marks_of(never), ["Never fetched: 2160p"]);
+            assert!(!never.contains("class=\"filter\""), "{never}");
+            assert_eq!(parts_of(never)[0], "2160p (never) +2,160");
+            assert_eq!(buttons_of(never), ["Pick anyway", "Never fetch this"]);
+            let camera = lines[4];
+            assert!(camera.starts_with(" filtered\">"), "{camera}");
+            assert!(
+                camera.contains("<p class=\"filter\">A camera recording</p>"),
+                "{camera}"
+            );
+            assert!(buttons_of(camera).is_empty(), "{camera}");
+            assert!(!camera.contains("<details"), "{camera}");
+            assert!(!camera.contains("Points"), "{camera}");
             // No hash is read on the page, and its words are the pages' own.
             for n in 51..=55 {
                 assert!(!readable(&body).contains(&hash(n)), "{body}");
@@ -7579,11 +7578,11 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
-        /// Rule 17 of the episode numbering design and decision 23: a release of several seasons
-        /// that the resolution cap alone drops names its filter and says it cannot be picked, and
-        /// offers "Never fetch this" alone, not "Pick anyway".
+        /// Rule 32 of the points design and decision 23: a release of several seasons that only
+        /// "Never" on its resolution drops says so and that it cannot be picked, and offers "Never
+        /// fetch this" alone, not "Pick anyway".
         #[tokio::test]
-        async fn a_release_of_several_seasons_above_the_cap_cannot_be_picked_anyway() {
+        async fn a_release_of_several_seasons_on_never_cannot_be_picked_anyway() {
             let results = vec![
                 result(61, "Bravo.S02E03.1080p.WEB.x265", "👤 20 💾 2 GB\nRD+"),
                 result(
@@ -7600,12 +7599,7 @@ mod tests {
                 .find(|l| name_of(l) == "Bravo.S01-S04.2160p.BluRay.x265")
                 .unwrap_or_else(|| panic!("no 2160p line in {body}"));
             assert!(several.starts_with(" filtered\">"), "{several}");
-            assert!(
-                several.contains(
-                    r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#
-                ),
-                "{several}"
-            );
+            assert_eq!(marks_of(several), ["Never fetched: 2160p"]);
             assert!(
                 several.contains(
                     r#"<p class="hint">This release holds several seasons, so it cannot be picked.</p>"#
@@ -7739,8 +7733,8 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
-        /// Rule 7: a line a hard filter dropped keeps its marks. The library's copy above the
-        /// highest resolution reads "In the library", a live pick of it "Picked", and a camera
+        /// Rule 7: a line a hard filter dropped keeps its marks. The library's copy of a resolution
+        /// on "Never" reads "In the library" too, a live pick of it "Picked", and a camera
         /// recording turned away "Never fetched", with no button.
         #[tokio::test]
         async fn a_filtered_line_keeps_its_marks() {
@@ -7792,9 +7786,12 @@ mod tests {
             };
             let held = of("Alpha.2010.2160p.REMUX.x265");
             assert!(held.starts_with(" filtered\">"), "{held}");
-            assert_eq!(marks_of(held), vec!["In the library", "Picked"]);
-            // The cap alone drops it, so it can be picked anyway (rule 17 of the episode
-            // numbering design), as a ranked release the library holds can be picked.
+            assert_eq!(
+                marks_of(held),
+                vec!["Never fetched: 2160p", "In the library", "Picked"]
+            );
+            // Its kind alone drops it, so it can be picked anyway (rule 32 of the points design),
+            // as a ranked release the library holds can be picked.
             assert_eq!(buttons_of(held), vec!["Pick anyway", "Never fetch this"]);
             let cam = of("Alpha.2010.1080p.HDCAM.x264");
             assert_eq!(
@@ -7808,15 +7805,14 @@ mod tests {
             reads_as_a_page_should(&body);
         }
 
-        // ── picks above the cap and the search's numbers (episode numbering design) ──
+        // ── picks of a ruled-out kind, and the search's numbers (episode numbering design) ──
 
-        /// Rules 17 and 18 of the episode numbering design: a line the resolution cap alone drops
-        /// names its resolution and the limit, and offers "Pick anyway", a plain button whose form
-        /// posts what "Pick this release" posts and `over=1`, passing over every release the list
-        /// ranks, with the sentence that says DMM replaces the copy beside it, and "Never fetch
-        /// this".
+        /// Rule 32 of the points design: a line that "Never" on its resolution alone drops says so,
+        /// and offers "Pick anyway", a plain button whose form posts what "Pick this release"
+        /// posts, passing over every release the list ranks, with the sentence that says DMM
+        /// replaces the copy beside it, and "Never fetch this".
         #[tokio::test]
-        async fn a_line_the_cap_alone_drops_offers_pick_anyway() {
+        async fn a_line_never_alone_drops_offers_pick_anyway() {
             let (r, _, _, token) = setup(film_results()).await;
             listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
             let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
@@ -7826,16 +7822,11 @@ mod tests {
                 .find(|l| name_of(l) == "Alpha.2010.2160p.REMUX.x265")
                 .unwrap_or_else(|| panic!("no 2160p line in {body}"));
             assert!(above.starts_with(" filtered\">"), "{above}");
-            assert!(
-                above.contains(
-                    r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#
-                ),
-                "{above}"
-            );
+            assert_eq!(marks_of(above), ["Never fetched: 2160p"]);
             assert_eq!(buttons_of(above), vec!["Pick anyway", "Never fetch this"]);
             assert!(
                 text(above).contains(
-                    "Pick anyway DMM replaces it when a release within the limit turns up. Never fetch this"
+                    "Pick anyway DMM replaces it when a release of a kind you allow turns up. Never fetch this"
                 ),
                 "{above}"
             );
@@ -7845,20 +7836,16 @@ mod tests {
                 format!(r#"<input type="hidden" name="hash" value="{}">"#, hash(54)),
                 r#"<input type="hidden" name="holds" value="film">"#.to_string(),
                 format!(r#"<input type="hidden" name="passed" value="{passed}">"#),
-                r#"<input type="hidden" name="over" value="1">"#.to_string(),
             ] {
                 assert!(above.contains(&field), "{field} in {above}");
             }
-            // A ranked line posts no `over`, and the page keeps its one filled button.
-            for line in lines.iter().filter(|l| !l.starts_with(" filtered")) {
-                assert!(!line.contains(r#"name="over""#), "{line}");
-            }
+            // No line posts an `over`, and the page keeps its one filled button.
+            assert!(!body.contains(r#"name="over""#), "{body}");
             assert_eq!(filled_buttons(&body), vec!["Add to my list"], "{body}");
             reads_as_a_page_should(&body);
         }
 
-        /// Rule 32 of the points design: a line of a ruled-out kind names the kind and offers "Pick
-        /// anyway" too. Its form posts no `over`, since the pick is not made above the limit.
+        /// Rule 32 of the points design: so does a line of any other ruled-out kind.
         #[tokio::test]
         async fn a_line_of_a_ruled_out_kind_offers_pick_anyway() {
             let results = vec![result(
@@ -8344,19 +8331,14 @@ mod tests {
         }
 
         /// A release named with a height between two of the resolutions that have points is called
-        /// by one of them everywhere: in its line, in "How it scored" and in the filter's words,
-        /// whether DMM read it before or not. The words leave the resolution out where that
-        /// would call the release no higher than the limit.
+        /// by the lower one everywhere: in its line, in "How it scored" and among its marks where
+        /// that one is on "Never" (ruling 164), whether DMM read it before or not.
         #[tokio::test]
         async fn a_release_of_an_odd_height_is_called_by_one_resolution() {
-            use crate::config::MaxResolution::{self, P1080, P2160, P720};
+            use crate::config::MaxResolution::{P1080, P2160, P720};
             use crate::points::Codec;
             const HD: &str = "Alpha.2010.1200p.WEB.x265";
             const UHD: &str = "Alpha.2010.4320p.WEB.x265";
-            let filter_of = |line: &str| {
-                let words = line.split(r#"<p class="filter">"#).nth(1)?;
-                words.split("</p>").next().map(str::to_string)
-            };
             for read in [false, true] {
                 let results = vec![
                     result(91, HD, "👤 5 💾 9 GB\nRD+"),
@@ -8371,54 +8353,41 @@ mod tests {
                     read_before(&r.store, 91, HD, video).await;
                     read_before(&r.store, 92, UHD, video).await;
                 }
-                let cases: [(&str, &str, MaxResolution, Result<&str, &str>); 5] = [
-                    (HD, "1080p", P2160, Ok("1080p +1,080")),
+                for (name, resolution, up_to, scored, never) in [
+                    (HD, "1080p", P2160, "1080p +1,080", None),
+                    (HD, "1080p", P1080, "1080p +1,080", None),
                     (
                         HD,
                         "1080p",
                         P720,
-                        Err("1080p, above the 720p limit set in Settings"),
+                        "1080p (never) +1,080",
+                        Some("Never fetched: 1080p"),
                     ),
                     (
                         UHD,
                         "2160p",
                         P1080,
-                        Err("2160p, above the 1080p limit set in Settings"),
+                        "2160p (never) +2,160",
+                        Some("Never fetched: 2160p"),
                     ),
-                    (
-                        UHD,
-                        "2160p",
-                        P2160,
-                        Err("Above the 2160p limit set in Settings"),
-                    ),
-                    (
-                        HD,
-                        "1080p",
-                        P1080,
-                        Err("Above the 1080p limit set in Settings"),
-                    ),
-                ];
-                for (name, resolution, limit, says) in cases {
+                    (UHD, "2160p", P2160, "2160p +2,160", None),
+                ] {
                     let mut config = (*r.app.config.get()).clone();
-                    config.acquisition.prefs.max_resolution = limit;
+                    (config.acquisition.prefs.points).turn_limit(up_to);
                     r.app.config.set(config);
                     let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
                     let line = line_of(&body, name);
-                    let case = format!("{name} under {limit:?}, read: {read}");
+                    let case = format!("{name} up to {up_to:?}, read: {read}");
                     let facts = format!("{resolution} · WEB · HEVC · 9 GB");
                     assert_eq!(facts_of(line), facts, "{case}");
-                    // A pick of one above the limit is what the upgrade engine replaces later.
-                    let replaced = "DMM replaces it when a release within the limit turns up.";
-                    assert_eq!(line.contains(replaced), says.is_err(), "{case}: {line}");
-                    match says {
-                        Ok(row) => {
-                            assert_eq!(filter_of(line), None, "{case}");
-                            assert_eq!(parts_of(line)[0], row, "{case}");
-                        }
-                        Err(words) => {
-                            assert_eq!(filter_of(line).as_deref(), Some(words), "{case}");
-                        }
-                    }
+                    assert_eq!(parts_of(line)[0], scored, "{case}");
+                    assert!(!line.contains(r#"class="filter""#), "{case}: {line}");
+                    let marks = marks_of(line);
+                    let named = marks.iter().find(|m| m.starts_with("Never fetched"));
+                    assert_eq!(named.map(String::as_str), never, "{case}");
+                    // A pick of one on "Never" is what the upgrade engine replaces later.
+                    let replaced = "DMM replaces it when a release of a kind you allow turns up.";
+                    assert_eq!(line.contains(replaced), never.is_some(), "{case}: {line}");
                 }
             }
         }
@@ -8465,8 +8434,8 @@ mod tests {
 
         /// Rules 31 and 32 of the points design: a release of a ruled-out kind comes last and
         /// greyed, says the kind among its marks and in "How it scored", and offers "Pick anyway"
-        /// beside what DMM does with the copy later (ruling 69 of the points plan). One above the
-        /// limit too names both; the sentence of one that is only above it is as before. With the
+        /// beside what DMM does with the copy later (ruling 69 of the points plan). One of two such
+        /// kinds names the first of the page among its marks, and both in "How it scored". With the
         /// upgrade engine off nothing replaces any of them, and each says that.
         #[tokio::test]
         async fn a_ruled_out_release_says_which_kind_and_can_be_picked_anyway() {
@@ -8480,8 +8449,8 @@ mod tests {
             ];
             let (r, token, body) = film_list(results, |p| p.dolby_vision_only.never = true).await;
             const NEVER: &str = "Never fetched: Dolby Vision only";
-            const ABOVE: &str =
-                r#"<p class="filter">2160p, above the 1080p limit set in Settings</p>"#;
+            const NEVER_2160P: &str = "Never fetched: 2160p";
+            const REPLACED: &str = "DMM replaces it when a release of a kind you allow turns up.";
             let anyway = || vec!["Pick anyway".to_string(), "Never fetch this".to_string()];
 
             let ruled_out = line_of(&body, "Alpha.2010.1080p.WEB.DV.x265");
@@ -8494,28 +8463,20 @@ mod tests {
             assert!(!ruled_out.contains(r#"class="filter""#), "{ruled_out}");
             assert_eq!(parts_of(ruled_out)[3], "Dolby Vision only (never) +0");
             assert_eq!(buttons_of(ruled_out), anyway());
-            assert_eq!(
-                hint_of(ruled_out),
-                Some("DMM replaces it when a release of a kind you allow turns up.")
-            );
+            assert_eq!(hint_of(ruled_out), Some(REPLACED));
 
             let both = line_of(&body, "Alpha.2010.2160p.WEB.DV.x265");
-            assert!(both.contains(ABOVE), "{both}");
-            assert_eq!(marks_of(both), [NEVER]);
+            assert_eq!(marks_of(both), [NEVER_2160P]);
+            assert_eq!(parts_of(both)[0], "2160p (never) +2,160");
+            assert_eq!(parts_of(both)[3], "Dolby Vision only (never) +0");
             assert_eq!(buttons_of(both), anyway());
-            assert_eq!(
-                hint_of(both),
-                Some("DMM replaces it when a release within the limit and of a kind you allow turns up.")
-            );
+            assert_eq!(hint_of(both), Some(REPLACED));
 
             let above = line_of(&body, "Alpha.2010.2160p.WEB.HDR.x265");
-            assert!(above.contains(ABOVE), "{above}");
-            assert!(marks_of(above).is_empty(), "{above}");
+            assert_eq!(marks_of(above), [NEVER_2160P]);
+            assert_eq!(parts_of(above)[3], "HDR10 +0");
             assert_eq!(buttons_of(above), anyway());
-            assert_eq!(
-                hint_of(above),
-                Some("DMM replaces it when a release within the limit turns up.")
-            );
+            assert_eq!(hint_of(above), Some(REPLACED));
 
             // One nobody shares cannot be fetched at all, and a camera recording is never fetched
             // whatever its kinds, so neither offers a pick.
@@ -8616,8 +8577,9 @@ mod tests {
             assert_eq!(shown, fetched);
         }
 
-        /// Rule 17: a camera recording above the cap, and a release above it that is not ready and
-        /// that no one shares, are dropped for more than the cap, and offer nothing to press.
+        /// Rule 32 of the points design: a camera recording of a resolution on "Never", and a
+        /// release of one that is not ready and that no one shares, are dropped for more than
+        /// their kind, and offer nothing to press.
         #[tokio::test]
         async fn a_camera_recording_has_no_pick_anyway() {
             let results = vec![
@@ -8629,23 +8591,10 @@ mod tests {
             let body = page_as(&r, &token, "/ui/title/m/1?releases=1").await;
             let lines = release_lines(&body);
             assert_eq!(lines.len(), 2, "{body}");
-            let filters: Vec<String> = lines
-                .iter()
-                .map(|l| {
-                    l.split(r#"<p class="filter">"#)
-                        .nth(1)
-                        .and_then(|s| s.split("</p>").next())
-                        .unwrap_or_else(|| panic!("no filter in {l}"))
-                        .to_string()
-                })
-                .collect();
-            assert_eq!(
-                filters,
-                vec![
-                    "A camera recording",
-                    "2160p, above the 1080p limit set in Settings"
-                ]
-            );
+            let camera = r#"<p class="filter">A camera recording</p>"#;
+            assert!(lines[0].contains(camera), "{body}");
+            assert_eq!(marks_of(lines[1]), ["Never fetched: 2160p"]);
+            assert!(text(lines[1]).contains("Not ready: 0 sources"), "{body}");
             for line in lines {
                 assert!(buttons_of(line).is_empty(), "{line}");
                 assert!(!line.contains("DMM replaces it"), "{line}");
@@ -8654,8 +8603,8 @@ mod tests {
         }
 
         /// Rule 33 of the releases design: "Pick anyway" is an admin's. A member's page has no box
-        /// even when its address asks for the list, and a member's pick above the cap is refused
-        /// and records nothing.
+        /// even when its address asks for the list, and a member's pick is refused and records
+        /// nothing.
         #[tokio::test]
         async fn a_members_page_has_no_pick_anyway() {
             let (r, scraper, _, _) = setup(film_results()).await;
@@ -8663,7 +8612,7 @@ mod tests {
             let (status, body) = r.page("/ui/title/m/1?releases=1").await;
             assert_eq!(status, StatusCode::OK);
             assert!(!body.contains("Pick anyway"), "{body}");
-            assert!(!body.contains("limit set in Settings"), "{body}");
+            assert!(!body.contains("Never fetched"), "{body}");
             assert!(!body.contains("DMM replaces it"), "{body}");
             let form = format!("hash={}&holds=film&over=1", hash(54));
             let resp = r.send(&r.token, "/ui/title/m/1/pick", &form).await;
@@ -8672,19 +8621,14 @@ mod tests {
             assert_eq!(scraper.call_count(), 0);
         }
 
-        /// Rule 19: "Pick anyway" records that the pick goes over the cap; "Pick this release"
-        /// records that it does not, and an `over` no page sends is refused and records nothing.
+        /// Rule 32 of the points design: "Pick anyway" records the pick as "Pick this release" does,
+        /// with the releases it passes over. A form that still sends `over`, from a page drawn
+        /// while there was a highest resolution, is taken like any other.
         #[tokio::test]
-        async fn pick_anyway_records_that_it_goes_over_the_cap() {
+        async fn pick_anyway_records_a_pick_like_any_other() {
             let (r, _, _, token) = setup(film_results()).await;
             listed(&r.store, &r.sam, FILM, EntryOrigin::Ui, 10).await;
             listed(&r.store, &r.sam, SHOW, EntryOrigin::Ui, 10).await;
-            for over in ["0", "yes", ""] {
-                let form = format!("hash={}&holds=film&over={over}", hash(54));
-                let resp = r.send(&token, "/ui/title/m/1/pick", &form).await;
-                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{over}");
-            }
-            assert!(r.store.try_pick_requests().await.unwrap().is_empty());
             let form = format!(
                 "hash={}&holds=film&passed={}&over=1",
                 hash(54),
@@ -8698,9 +8642,10 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             let requests = r.store.try_pick_requests().await.unwrap();
             let of = |n: u64| requests.iter().find(|q| q.hash == hash(n)).unwrap();
-            assert!(of(54).over_the_cap);
             assert_eq!(of(54).passed_over, [51, 53, 52].map(hash));
-            assert!(!of(61).over_the_cap);
+            for n in [54, 61] {
+                assert!(!of(n).over_the_cap, "{n}");
+            }
         }
 
         /// Rule 22: the list of an episode the search numbers differently says once, above the

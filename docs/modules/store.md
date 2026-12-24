@@ -212,7 +212,7 @@ It stores the request's hash and its `passed_over` hashes in lower case, and `pu
 A move to `Passed` also clears `check_put_off_at`, since a check that passed is no longer put off.
 `put_pick_back(expected)` is the same compare-and-set, and moves the request to `Waiting`, adds one to its `fetch_retakes` and clears its `check_put_off_at`, since the job then fetches a new copy (`putting_a_pick_back_to_waiting_counts_and_writes_only_the_expected_request`, `a_pick_put_back_or_passed_is_no_longer_put_off`).
 `put_pick_off(expected, now, to)` is the same compare-and-set, and moves the request to `to` and sets its `check_put_off_at` to `now` unless it is set already (`putting_a_check_off_keeps_the_time_it_was_first_put_off`).
-`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`, for a pick made above the cap whose release the search now ranks (`picking.md`).
+`take_pick_as_plain(expected)` is the same compare-and-set, and clears the request's `over_the_cap`; no job calls it any more, since a request with that field set is taken like any other (`picking.md`).
 `remove_pick_request(expected)` removes the scope's request only while it is the same hash and `at`, whatever its state, and answers whether it removed one.
 So a job that read a request, and then finds that a new pick replaced it, neither moves nor removes the new one (`a_state_change_aimed_at_a_replaced_request_writes_nothing`, `a_remove_aimed_at_a_replaced_request_removes_nothing`).
 `try_pick_requests` reads every request, leaving out a row that does not decode and failing only when the read fails as a whole.
@@ -220,7 +220,7 @@ So a job that read a request, and then finds that a new pick replaced it, neithe
 A mark is live while the slot's `selection` row names its hash, in any case; `try_live_slot_picks` reads the marks with the selection in one read transaction and gives the live ones (`a_mark_is_live_while_its_slot_holds_its_hash`).
 A mark or a slot that does not decode is not live.
 `put_slot_picks(marks)` writes marks in one transaction, and a mark is live once its slot names its hash; only tests call it, since a pick's swap writes each slot with its mark through `swap_in_pick_slots`.
-A mark of a pick made above the highest resolution (`over_the_cap`) whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, rulings 141 and 158 of the points plan).
+A mark with `over_the_cap`, which only a build with a highest resolution made, whose slot names another release, or whose slot is gone, sleeps: it holds nothing, and it is live again once the slot names its release (rule 20 as changed on 23 December 2026, rulings 141 and 158 of the points plan).
 Any other mark goes when its slot is given another release (`only_the_mark_of_a_pick_above_the_limit_sleeps`).
 Every write of a slot settles the slot's mark in its own transaction:
 

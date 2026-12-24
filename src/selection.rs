@@ -295,8 +295,7 @@ pub struct SlotRepoint {
 /// together. A slot on a clip ([`files_by_episode`]) goes back to the episode's own file.
 /// One exception keeps the planner from undoing the upgrade engine: a slot serving a checked copy
 /// moves onto an unchecked one only when its resolution has more points ([`points::takes_slot`]).
-/// `MAX_RESOLUTION` plays no part (rule 26 of the points design). And a copy
-/// tagged only with other audio languages never takes a slot:
+/// And a copy tagged only with other audio languages never takes a slot:
 /// `release::wrong_audio_language` on the copy's torrent name, file name and the directories above
 /// the file (a pack may tag a season's language on its folder only), under `prefs` with
 /// `AUDIO_LANGUAGE` resolved against the title's recorded languages (the served record's, else any
@@ -2700,13 +2699,14 @@ mod tests {
     use crate::torrents::{FileRecord, Files, HeldTitle, Origin, Placement, TitleRef};
     use crate::vfs::{MediaMetadata, MediaType};
 
-    /// The default acquisition prefs: `AUDIO_LANGUAGE=original`, resolved per title.
+    /// The default acquisition prefs: `AUDIO_LANGUAGE=original`, resolved per title. No resolution
+    /// is on "Never", so each counts for its points.
     fn prefs() -> crate::config::QualityPrefs {
+        let limit = crate::config::MaxResolution::P2160;
         crate::config::QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P1080,
             audio: crate::config::AudioReq::Original,
             subtitle: crate::config::SubReq::None,
-            points: Default::default(),
+            points: points::Points::seeded(true, false, limit),
         }
     }
 
@@ -3898,11 +3898,11 @@ mod tests {
         assert_eq!(plan[0].to, sel("pack", "P/Show.S01E01.avi"));
     }
 
-    /// Rules 20 and 26 of the points design, for an episode at 2160p and at 1080p under a limit of
-    /// 1080p: its slot goes to the one with more points, from either of them, and so does a slot
-    /// that is made for it.
+    /// Rules 20 and 26 of the points design, for an episode at 2160p and at 1080p: its slot goes to
+    /// the one with more points, from either of them, and so does a slot that is made for it. With
+    /// 2160p on "Never" both go to the 1080p one.
     #[test]
-    fn a_copy_above_the_ceiling_takes_and_gives_a_slot_by_its_points() {
+    fn a_2160p_copy_takes_and_gives_a_slot_by_its_points_unless_2160p_is_on_never() {
         let owned = vec![
             (
                 "uhd".to_string(),
@@ -3926,7 +3926,7 @@ mod tests {
         let slot = || episode_slot(7, 1, 1);
         type Change = fn(&mut points::Points);
         let cases: [(&str, Change, &SelectionEntry); 3] = [
-            ("the starting points", |_| {}, &on_uhd),
+            ("allowed", |_| {}, &on_uhd),
             ("Never", |p| p.p2160.never = true, &on_hd),
             ("fewer points", |p| p.p2160.points = 900, &on_hd),
         ];
@@ -5116,10 +5116,10 @@ mod tests {
         );
     }
 
-    /// Rule 21 of the numbering design: a slot a stopgap holds, a copy picked above the cap, stays
-    /// on it as on any pick, though a better copy is present.
+    /// Rule 12 of the points design: a pick marked by the build before "Never" replaced the highest
+    /// resolution keeps its slot like any other, though a better copy is present.
     #[tokio::test]
-    async fn the_repoint_keeps_a_stopgap_in_its_slot() {
+    async fn the_repoint_keeps_a_pick_of_the_build_before_in_its_slot() {
         let (store, current) = better_copy_fixture().await;
         store
             .put_slot_picks(vec![(
@@ -5556,7 +5556,7 @@ mod tests {
             (3_000, "pack", pack_path, None),
         ] {
             let mut prefs = crate::languages::fixtures::prefs();
-            prefs.max_resolution = crate::config::MaxResolution::P2160;
+            (prefs.points).turn_limit(crate::config::MaxResolution::P2160);
             prefs.points.p1080.points = p1080;
             let tables = DecidedTables {
                 judged: Judged::of(&records, &readings, &Keeps::new(), &prefs),
@@ -5653,7 +5653,7 @@ mod tests {
                 &Keeps::new(),
             );
             let present: Vec<&TorrentInfo> = listing.iter().collect();
-            let prefs = crate::languages::fixtures::prefs();
+            let prefs = prefs();
             let plan = |slots: &[_]| plan_slots(&records, slots, &present, &prefs, &tables);
             let (made, moved) = plan(&[]);
             assert!(moved.is_empty(), "{case}");
@@ -5708,17 +5708,16 @@ mod tests {
         assert!(created_beside(&gone).is_empty());
     }
 
-    /// Rule 26 of the points design: a copy above the cap gets the slot of a film that has none by
-    /// its points, and none beside an allowed copy where its resolution is ruled out.
+    /// Rules 22 and 26 of the points design: a copy gets the slot of a film that has none by its
+    /// points, and none beside an allowed copy where its resolution is on "Never".
     #[test]
-    fn a_film_with_no_slot_gets_one_on_a_copy_above_the_cap_by_its_points() {
+    fn a_film_with_no_slot_gets_one_on_no_copy_of_a_resolution_on_never() {
         let (records, listing) = film_held(&[("big", 1440), ("mid", 1080), ("low", 720)]);
         let present: Vec<&TorrentInfo> = listing.iter().collect();
         let rows = vec![("big", russian()), ("mid", english()), ("low", english())];
         let read = film_readings(rows);
         for (never, to) in [(false, "mid"), (true, "low")] {
             let mut prefs = crate::languages::fixtures::prefs();
-            prefs.max_resolution = crate::config::MaxResolution::P720;
             prefs.points.p1080.never = never;
             let tables = DecidedTables {
                 judged: Judged::of(&records, &read, &Keeps::new(), &prefs),
@@ -6318,7 +6317,7 @@ mod tests {
             ("single".to_string(), added_directly(title(), single)),
         ];
         let slots = [(episode_slot(7, 1, 1), sel("single", "S.S01E01.720p.mkv"))];
-        let prefs = crate::languages::fixtures::prefs();
+        let prefs = prefs();
         let rows = vec![
             ("pack", gone, english()),
             ("pack", there, english()),

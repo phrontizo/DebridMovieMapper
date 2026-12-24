@@ -188,8 +188,8 @@ What the rule gives:
   Then it waits, as it must for an account whose subscription lapsed.
 
 While a release waits, the marks of its picks wait with it (ruling 159 of the points plan).
-When another copy of the film or episode reaches the new account first and takes the slot, only a pick made above the highest resolution is kept, and it is a pick again once its release is there and the slot goes back to it (`a_pick_above_the_limit_waits_for_its_release_in_another_account`).
-A pick within the limit ends then, as it does whenever another release takes its slot.
+When another copy of the film or episode reaches the new account first and takes the slot, the pick ends, as it does whenever another release takes its slot.
+A mark an older build made above its highest resolution stays stored and holds nothing (`store.md`), and a picked copy of a resolution on "Never" does not get the slot back from an allowed copy (`a_copy_that_arrives_before_a_pick_on_never_keeps_its_slot_in_another_account`).
 The picks of a release that is given up end in the write that notes it (`Store::put_move_state`, `the_pick_of_a_release_the_move_gives_up_ends`).
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, it counts as a copy coming in for every title its torrent holds (rule 45): the reconcile run fetches none of them and the episode monitor none of its shows (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`, `while_it_comes_in_it_counts_for_every_title_it_holds`).

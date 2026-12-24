@@ -1823,7 +1823,8 @@ mod tests {
         let account = new_account(&[]).await;
         let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = app_on(store.clone(), old.clone(), Some(&account)).await;
-        let record = old_record().with_points(crate::points::Points::seeded(true, true));
+        let limit = crate::config::MaxResolution::P1080;
+        let record = old_record().with_points(crate::points::Points::seeded(true, true, limit));
         crate::settings::save(&store, &record).await.unwrap();
         listed(&store, MediaKind::Movie, 1).await;
         store

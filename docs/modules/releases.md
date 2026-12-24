@@ -39,13 +39,12 @@ For "How it scored" it also says the first of its kinds that is "Never" (`ruled_
 With only sets left, it is the first of them.
 This is `acquire`'s order without the steps it can take only after an add: the account listing, a file list that showed a set, and a release found to name no file after the film.
 
-`pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, `Pick::OverTheCap` for a line above the resolution cap (rule 17 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`), and `Pick::RuledOut(kind)` for one within it whose `kind` an admin ruled out (rule 32 of the points design, `a_ruled_out_release_can_be_picked_anyway`).
-A line that is both above the cap and of a ruled-out kind is `OverTheCap`.
-It refuses a camera recording and a release neither ready nor shared, whatever else drops them (`Filtered`, by `settings_alone`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, above the cap as within it (`a_release_above_the_cap_is_pickable_anyway`).
+`pickable(line, marks)` answers how a line can be picked: `Pick::Plain` for a ranked line, and `Pick::RuledOut(kind)` for one whose `kind` an admin has on "Never", a resolution among them (rule 32 of the points design, `a_ruled_out_release_can_be_picked_anyway`, `a_release_of_a_resolution_on_never_is_pickable_anyway`).
+It refuses a camera recording and a release neither ready nor shared, whatever else drops them (`Filtered`, by `settings_alone`), one of several seasons (`SeveralSeasons`), one corrected away (`CorrectedAway`) and one turned away (`TurnedAway`, decision 8), in that order, of a ruled-out kind or not.
 A line that failed one of DMM's checks can be picked (rule 8).
-The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on an `OverTheCap` or a `RuledOut` line, and no pick on any other.
+The title page offers "Pick this release" on a `Plain` line and "Pick anyway" on a `RuledOut` line, and no pick on any other.
 
 `passed_over(list, hash)` gives the lowercased hashes ranked above `hash`, best first: the releases a pick of it passes over (rule 10).
-For a hash `ranked` does not hold, a release above the cap or of a ruled-out kind, it gives every hash `ranked` holds, so the stopgap is never replaced by one of them (rule 20 of the numbering design, `a_pick_above_the_cap_passes_over_every_ranked_release`).
+For a hash `ranked` does not hold, a release of a ruled-out kind, it gives every hash `ranked` holds, so the picked copy is never replaced by one of them (rule 12 of the points design, `a_pick_of_a_filtered_release_passes_over_every_ranked_one`).
 Either way it gives at most `MOST_PASSED_OVER` (200), the most the pick form takes.
-So on a list of more than 200 ranked releases, one ranked below the 200th is not passed over, and the upgrade engine may replace a stopgap with it; searches give far fewer.
+So on a list of more than 200 ranked releases, one ranked below the 200th is not passed over, and the upgrade engine may replace such a copy with it; searches give far fewer.

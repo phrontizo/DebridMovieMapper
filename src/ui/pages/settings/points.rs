@@ -55,12 +55,13 @@ pub(super) const LEAD: &str =
     "DMM adds up the points of a release's resolution, source, codec and \
      picture. It takes a release that is ready before one that is not, and then the one with the \
      most points. The upgrade engine replaces a copy in the library when a ready release scores \
-     enough more. It takes no release above the highest resolution unless an admin picks it, while \
-     a copy the library already holds above it counts by its points like any other. The languages \
-     and what an admin chose for a title come before the points.";
+     enough more. The languages and what an admin chose for a title come before the points.";
 /// Above the tables, for the ticks (rule 34).
 const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
      it has, or stays without one until another release appears.";
+/// Beside the resolutions (rules 22 and 26).
+const RESOLUTION_HINT: &str =
+    "A resolution on Never is not fetched, and DMM replaces the copies it has of it.";
 /// Beside AV1 (rule 34).
 const AV1_HINT: &str = "Many players cannot play it.";
 /// Beside the two kinds of Dolby Vision.
@@ -186,12 +187,14 @@ pub(super) fn tables<'e>(
     }
 }
 
+const RESOLUTION_HINT_ID: &str = "resolution-hint";
 const AV1_HINT_ID: &str = "av1-hint";
 const DOLBY_VISION_HINT_ID: &str = "dolby-vision-hint";
 
 /// The id of the sentence that is said of `kind`.
 fn hint_id(kind: AKind) -> Option<&'static str> {
     match kind {
+        AKind::Resolution(_) => Some(RESOLUTION_HINT_ID),
         AKind::Codec(Codec::Av1) => Some(AV1_HINT_ID),
         AKind::Picture(Picture::DolbyVisionWithHdr10 | Picture::DolbyVisionOnly) => {
             Some(DOLBY_VISION_HINT_ID)
@@ -200,10 +203,11 @@ fn hint_id(kind: AKind) -> Option<&'static str> {
     }
 }
 
-/// The sentence that stands under the row of `kind`, with its id. Dolby Vision's is said of both
-/// its rows and stands under the second.
+/// The sentence that stands under the row of `kind`, with its id. One said of several rows, as the
+/// resolutions' and Dolby Vision's are, stands under the last of them.
 fn hint_after(kind: AKind) -> Option<(&'static str, &'static str)> {
     match kind {
+        AKind::Resolution(Resolution::P480) => Some((RESOLUTION_HINT_ID, RESOLUTION_HINT)),
         AKind::Codec(Codec::Av1) => Some((AV1_HINT_ID, AV1_HINT)),
         AKind::Picture(Picture::DolbyVisionOnly) => Some((DOLBY_VISION_HINT_ID, DOLBY_VISION_HINT)),
         _ => None,
@@ -948,6 +952,7 @@ mod tests {
     use super::super::tests::*;
     use super::super::{STALE_FORM, UNMARKED_FORM};
     use super::*;
+    use crate::config::MaxResolution;
     use crate::languages::fixtures::{in_english, mkv};
     use crate::points::Kind;
     use crate::probe::{Probed, Video};
@@ -1127,17 +1132,16 @@ mod tests {
         };
         let f = fixture_with(&record().with_points(points)).await;
         let (_, page) = f.get("/ui/settings").await;
-        let quality = page.find(">Quality</h2>").unwrap();
+        let languages = page.find(">Languages</h2>").unwrap();
         let at = page.find(">Points</h2>").expect("the group");
-        assert!(quality < at && at < page.find(">Library</h2>").unwrap());
+        assert!(languages < at && at < page.find(">Library</h2>").unwrap());
         let group = &page[at..page.find(">Library</h2>").unwrap()];
         for sentence in [
             "DMM adds up the points of a release's resolution, source, codec and picture. It takes \
              a release that is ready before one that is not, and then the one with the most \
              points. The upgrade engine replaces a copy in the library when a ready release scores \
-             enough more. It takes no release above the highest resolution unless an admin picks \
-             it, while a copy the library already holds above it counts by its points like any \
-             other. The languages and what an admin chose for a title come before the points.",
+             enough more. The languages and what an admin chose for a title come before the points.",
+            ">A resolution on Never is not fetched, and DMM replaces the copies it has of it.</p>",
             ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
             "Many players cannot play it.",
@@ -1173,7 +1177,11 @@ mod tests {
                 "{never}"
             );
         }
-        // AV1's sentence and Dolby Vision's describe their own fields.
+        // The resolutions' sentence, AV1's and Dolby Vision's describe their own fields.
+        for name in ["p2160", "p1440", "p1080", "p720", "p576", "p480"] {
+            assert!(control(group, &format!("never_{name}")).contains("resolution-hint"));
+        }
+        assert!(!control(group, "never_remux").contains("resolution-hint"));
         assert!(control(group, "points_av1").contains("av1-hint"));
         for name in ["dolby_vision_with_hdr10", "dolby_vision_only"] {
             assert!(control(group, &format!("points_{name}")).contains("dolby-vision-hint"));
@@ -1646,7 +1654,10 @@ mod tests {
         let line = first(asked(&f, &never_h264).await);
         assert_eq!(line, format!("{RULED_OUT}{LEFT}"), "an unsplit set");
 
-        // A copy above the highest resolution goes like any other (rule 26), picked there or not.
+        // A copy of a resolution put on "Never" goes like any other (rule 26), one an older build
+        // marked as picked above its highest resolution too.
+        let allowed = Points::seeded(true, false, MaxResolution::P2160);
+        let allowed = record().with_points(allowed);
         let uhd = Held {
             name: "Film.2160p.BluRay.x264.mkv",
             resolution: 2160,
@@ -1654,7 +1665,7 @@ mod tests {
         };
         let never_uhd = [("never_p2160", "on")];
         for picked in [false, true] {
-            let f = fixture().await;
+            let f = fixture_with(&allowed).await;
             put_film(&f, 1, uhd).await;
             serve(&f, 1, uhd).await;
             if picked {
@@ -1732,13 +1743,13 @@ mod tests {
         put_film(&f, 2, Held { hash: "c1", ..COPY }).await;
         f.app
             .change_settings(|s| {
-                s.quality.max_resolution = "2160p".into();
+                s.upgrades.upgrade_idle_secs = 600;
                 Ok::<(), ()>(())
             })
             .await
             .unwrap();
         assert_eq!(send(&f, &sent_by(&screen, ACTION)).await.1, SAVED);
-        assert_eq!(f.stored().await.quality.max_resolution, "2160p");
+        assert_eq!(f.stored().await.upgrades.upgrade_idle_secs, 600);
     }
 
     #[tokio::test]
@@ -2156,22 +2167,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_old_switches_are_gone() {
-        let points = Points::seeded(false, true);
+        let points = Points::seeded(false, true, MaxResolution::P1080);
         let f = fixture_with(&record().with_points(points.clone())).await;
         // The service runs on what is stored, as it does after a start.
         f.app.config.set(f.stored().await.to_config(&f.app.env));
         let (_, page) = f.get("/ui/settings").await;
-        for gone in ["prefer_hevc", "prefer_hdr", "Prefer HEVC", "Prefer HDR"] {
+        for gone in [
+            "prefer_hevc",
+            "prefer_hdr",
+            "Prefer HEVC",
+            "Prefer HDR",
+            "max_resolution",
+            "ighest resolution",
+        ] {
             assert!(!page.contains(gone), "{gone}");
         }
         // A form left open from before cannot turn them either.
-        let old =
-            "max_resolution=720p&audio_language=original&subtitle_language=none&prefer_hevc=on";
+        let old = "max_resolution=720p&audio_language=fra&subtitle_language=none&prefer_hevc=on";
         let resp = f.post_as_drawn("/ui/settings/quality", old).await;
         assert_eq!(location(&resp), "/ui/settings?saved=quality");
         let stored = f.stored().await;
         assert_eq!(stored.points, Some(points));
-        assert_eq!(stored.quality.max_resolution, "720p");
+        assert_eq!(stored.quality.audio_language, "fra");
+        assert_eq!(stored.quality.max_resolution, "1080p");
         assert!(!stored.quality.prefer_hevc && stored.quality.prefer_hdr);
         assert_eq!(f.store.points_changed_at().await.unwrap(), None);
         // A save of the points leaves a quality form drawn before it good.
@@ -2184,7 +2202,7 @@ mod tests {
         let resp = f
             .post(
                 "/ui/settings/quality",
-                &edited(&quality, &[("max_resolution", "1080p")]),
+                &edited(&quality, &[("subtitle_language", "en")]),
             )
             .await;
         assert_eq!(location(&resp), "/ui/settings?saved=quality");

@@ -33,6 +33,8 @@ Each numeric setting's default and bounds are a `Limits` constant named after it
 `STALL_TIMEOUT_SECS` defaults to 86 400, 24 hours, with a floor of 3600, so a copy is stuck for an hour at least before it counts; `parse_num` raises a lower value in the environment to the floor, and the Settings form refuses one.
 Its default was 1800 before the build of 12 December 2026, when it timed only a `Pending` copy, and `settings::load_or_seed` raises a stored value below the new default to it once (`settings.md`).
 `UPGRADE_INTERVAL_SECS` holds the interval's default and its 600 s floor beside `UPGRADE_OFF_WORDS`, which are the off-words of `BOOL_WORDS` but `0`, and `UPGRADE_BUDGET_PER_TICK` is the range a set budget is clamped to.
+`MAX_RESOLUTION` sets the points a new database starts with and nothing else (rule 26 of the points design): `MaxResolution::parse` reads it, a blank or a word nobody knows being 1080p, and `Points::seeded` puts every resolution above it on "Never".
+`QualityPrefs` holds the two languages and the points, and no highest resolution.
 The words are `MAX_RESOLUTION_WORDS` (in the order of the variants, the first of each being the word the record stores, which `MaxResolution::word` gives), `EPISODE_FILE_NAMES_WORDS` (read by `episode_names_word`), `BOOL_WORDS` (read by `bool_word`, which `parse_bool` calls), `AUDIO_ORIGINAL` and `SUBTITLE_NONE_WORDS`, with `AUDIO_ORIGINAL_MEANS` and `SUBTITLE_NONE_MEANS` saying what the keywords do.
 `lang_code` holds the rules a language code is read by, and logs nothing: it answers a `LangCode` (known, `no` or `na`, or an unknown 3-letter code) or a `NotALanguage` (no code, or `und`/`mul`).
 `parse_lang_code` warns by its answer, and the form functions refuse by it.

@@ -1,7 +1,8 @@
 //! The admin's Settings page: every group of the settings record, each a form with its own Save
 //! (rule 6 of the settings design). The three connections come first, the provider with its token
-//! and the release search, the TMDB key and Jellyfin, then quality, the points of the kinds of
-//! release, the library, upgrades and clean-up, and the advanced values.
+//! and the release search, the TMDB key and Jellyfin, then the languages, which the record keeps
+//! in its quality group, the points of the kinds of release, the library, upgrades and clean-up, and
+//! the advanced values.
 //!
 //! Every route needs a session whose user is an admin, judged from the user record read for the
 //! request, and answers 403 to anyone else, as the users page does. The page shows the stored
@@ -32,7 +33,7 @@ use crate::settings::{
     advanced_from_form, audio_language_note, audio_language_takes, episode_names_text,
     library_from_form, quality_from_form, subtitle_language_note, subtitle_language_takes,
     unticked, upgrades_from_form, DeletingSwitch, FieldError, QualitySettings, Settings,
-    UpgradeSettings, EPISODE_NAMES_CHOICES, PROVIDER_CHOICES, RESOLUTION_CHOICES,
+    UpgradeSettings, EPISODE_NAMES_CHOICES, PROVIDER_CHOICES,
 };
 use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
@@ -67,12 +68,6 @@ const BACK_TO_SETTINGS: &str = "Back to the settings.";
 /// Where an admin dismisses the line of a finished move to another debrid account.
 const MOVE_SEEN: &str = "/ui/settings/move-seen";
 
-/// Rule 10, beside the resolution limit, with rule 26 of the points design.
-pub(crate) const RESOLUTION_SENTENCE: &str = "It limits what DMM fetches. When you raise it, the \
-     upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it \
-     replaces. When you lower it, the copies you have above the new limit are still compared by \
-     their points, so they stay until a release within the limit scores enough more. To have them \
-     replaced, set their resolution to Never under the points.";
 /// Rule 10, beside the audio language, with rules 14 and 29 of the unread-files design: a change
 /// reaches the copies the library has once a day has passed.
 pub(crate) const AUDIO_SENTENCE: &str = "A change also applies to the copies the library \
@@ -163,13 +158,6 @@ const SETUP_TOKEN_HINT: &str = "Leave it empty to keep the token that is set. A 
 const SETUP_JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:8096. An \
      address and key for another Jellyfin server are saved at once, and every link to a Jellyfin \
      account is taken away, so the users are linked again on the users step.";
-/// Beside the resolution limit on setup's settings screen, which has no points: as
-/// [`RESOLUTION_SENTENCE`], but for where they are.
-const SETUP_RESOLUTION_HINT: &str = "It limits what DMM fetches. When you raise it, the \
-     upgrade engine can replace copies with ones of a higher resolution, and deletes the copies it \
-     replaces. When you lower it, the copies you have above the new limit are still compared by \
-     their points, so they stay until a release within the limit scores enough more. To have them \
-     replaced, set their resolution to Never under the points on the Settings page, after setup.";
 /// Beside the box that clears the Jellyfin connection, on setup's connections screen.
 const SETUP_JELLYFIN_CLEAR_HINT: &str = "Jellyfin is then no longer told about changes or read \
      for what users have watched, and every link to a Jellyfin account is taken away.";
@@ -184,14 +172,12 @@ pub(crate) enum Place {
 }
 
 /// The sentences under `field` where it is drawn: in setup, those of the three fields whose
-/// sentences speak of a confirmation or of signing in say what setup does instead, and that of the
-/// resolution limit says where the points are.
+/// sentences speak of a confirmation or of signing in say what setup does instead.
 fn hint_in(field: &Field, place: Place) -> &'static [&'static str] {
     match (place, field.name) {
         (Place::Setup, "token") => &[SETUP_TOKEN_HINT],
         (Place::Setup, "jellyfin_url") => &[SETUP_JELLYFIN_URL_HINT],
         (Place::Setup, "jellyfin_clear") => &[SETUP_JELLYFIN_CLEAR_HINT],
-        (Place::Setup, "max_resolution") => &[SETUP_RESOLUTION_HINT],
         _ => field.hint,
     }
 }
@@ -208,11 +194,11 @@ enum Kind {
     Number,
     /// Words, typed.
     Text,
-    /// One of `choices`, the values the record stores. `says`, when given, is what they do, said
-    /// before the field's other sentences.
+    /// One of `choices`, the values the record stores. `says` is what they do, said before the
+    /// field's other sentences.
     Choice {
         choices: &'static [&'static str],
-        says: Option<fn() -> String>,
+        says: fn() -> String,
     },
     /// The provider: one of `settings::PROVIDER_CHOICES`, shown by its name.
     Provider,
@@ -334,16 +320,7 @@ const JELLYFIN: [Field; 4] = [
     },
 ];
 
-const QUALITY: [Field; 3] = [
-    Field {
-        name: "max_resolution",
-        label: "Highest resolution",
-        kind: Kind::Choice {
-            choices: &RESOLUTION_CHOICES,
-            says: None,
-        },
-        hint: &[RESOLUTION_SENTENCE],
-    },
+const QUALITY: [Field; 2] = [
     Field {
         name: "audio_language",
         label: "Audio language",
@@ -391,7 +368,7 @@ const LIBRARY: [Field; 3] = [
         label: "Episode file names",
         kind: Kind::Choice {
             choices: &EPISODE_NAMES_CHOICES,
-            says: Some(episode_names_say),
+            says: episode_names_say,
         },
         hint: &[EPISODE_NAMES_SENTENCE],
     },
@@ -540,7 +517,7 @@ impl Group {
             Group::Debrid => "Debrid service and release search",
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
-            Group::Quality => "Quality",
+            Group::Quality => "Languages",
             Group::Points => "Points",
             Group::Library => "Library",
             Group::Upgrades => "Upgrades and clean-up",
@@ -554,7 +531,7 @@ impl Group {
             Group::Debrid => "debrid service and release search",
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
-            Group::Quality => "quality",
+            Group::Quality => "language",
             Group::Points => "points",
             Group::Library => "library",
             Group::Upgrades => "upgrade and clean-up",
@@ -617,7 +594,7 @@ impl Group {
             Group::Tmdb => "The TMDB key is saved and in use from now.",
             Group::Jellyfin => "The Jellyfin settings are saved and in use from now.",
             Group::Quality => {
-                "The quality settings are saved. They apply from the next run of each job."
+                "The language settings are saved. They apply from the next run of each job."
             }
             Group::Points => {
                 "The points are saved. They apply to what DMM fetches from now, and to the copies \
@@ -747,9 +724,10 @@ pub(crate) fn drawn_field(group: Group) -> Option<&'static str> {
 
 /// The fingerprint of value group `group` in the record `s`: a hash of the group's stored form,
 /// as 16 hex digits, which a form carries in its [`drawn_field`] so a save can tell whether the
-/// group changed after the form was drawn. The quality group is hashed without its two switches,
-/// which its form does not show and which follow the points. No value group holds a secret. `None`
-/// for a connection's group.
+/// group changed after the form was drawn. The quality group is hashed without its two switches and
+/// its highest resolution, which its form does not show and which follow the points. A form an older
+/// build drew with one of them carries another fingerprint whatever it holds, so it is refused once
+/// and says so. No value group holds a secret. `None` for a connection's group.
 pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
     group_text(group, s).map(|text| fingerprint_of(&text))
 }
@@ -758,6 +736,7 @@ pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
 fn group_text(group: Group, s: &Settings) -> Option<String> {
     let text = match group {
         Group::Quality => serde_json::to_string(&QualitySettings {
+            max_resolution: String::new(),
             prefer_hevc: false,
             prefer_hdr: false,
             ..s.quality.clone()
@@ -827,7 +806,6 @@ pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
             "scraper_min_interval_ms",
             s.debrid.scraper_min_interval_ms.to_string(),
         ),
-        ("max_resolution", q.max_resolution.clone()),
         ("audio_language", q.audio_language.clone()),
         ("subtitle_language", q.subtitle_language.clone()),
         ("removal_delay_secs", l.removal_delay_secs.to_string()),
@@ -979,9 +957,7 @@ fn field_markup(
     // What the field takes, or what its choices do, then its other sentences.
     let hint: Vec<String> = match field.kind {
         Kind::Language { takes, .. } => Some(takes()),
-        Kind::Choice {
-            says: Some(says), ..
-        } => Some(says()),
+        Kind::Choice { says, .. } => Some(says()),
         _ => None,
     }
     .into_iter()
@@ -1536,7 +1512,7 @@ fn unreadable(ctx: &Ctx) -> Response<Body> {
 mod tests {
     use super::*;
     use crate::app_state::AppState;
-    use crate::config::MaxResolution;
+    use crate::config::{AudioReq, MaxResolution};
     use crate::settings::SETTINGS_KEY;
     use crate::store::Store;
     use crate::ui::test_support::*;
@@ -1569,9 +1545,8 @@ mod tests {
         stored.jellyfin.rclone_mount_path = Some("/media".into());
         stored = stored.with_points(crate::points::Points {
             step: 45,
-            ..crate::points::Points::seeded(false, true)
+            ..crate::points::Points::seeded(false, true, MaxResolution::P720)
         });
-        stored.quality.max_resolution = "720p".into();
         stored.quality.audio_language = "fra".into();
         stored.quality.subtitle_language = "en".into();
         stored.library.removal_delay_secs = 4567;
@@ -1795,7 +1770,7 @@ mod tests {
         let move_before = f.store.raw_ui_setting_row(MOVE_KEY);
         let config = f.app.config.get();
         let posts = [
-            ("/ui/settings/quality", "max_resolution=720p"),
+            ("/ui/settings/quality", "audio_language=fra"),
             ("/ui/settings/points", "points_step=5"),
             ("/ui/settings/library", "removal_delay_secs=0"),
             ("/ui/settings/upgrades", "upgrade_interval_secs=0"),
@@ -1856,7 +1831,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h1>Settings</h1>"), "{body}");
         for heading in [
-            "Quality",
+            "Languages",
             "Points",
             "Library",
             "Upgrades and clean-up",
@@ -1865,7 +1840,7 @@ mod tests {
             assert!(body.contains(&format!(">{heading}</h2>")), "{heading}");
         }
         for (path, save) in [
-            ("/ui/settings/quality", "Save quality"),
+            ("/ui/settings/quality", "Save languages"),
             ("/ui/settings/points", "Save points"),
             ("/ui/settings/library", "Save library"),
             ("/ui/settings/upgrades", "Save upgrades and clean-up"),
@@ -1877,8 +1852,11 @@ mod tests {
             );
             assert!(body.contains(&format!(">{save}</button>")), "{save}");
         }
-        assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
-        assert!(!options(&body, "max_resolution").contains(r#"value="1080p" selected"#));
+        // Rule 26 of the points design: there is no highest resolution, and "Never" stands for it.
+        assert!(!body.contains("max_resolution"), "{body}");
+        for (name, never) in [("never_p1080", true), ("never_p720", false)] {
+            assert_eq!(control(&body, name).contains("checked"), never, "{name}");
+        }
         assert!(
             options(&body, "episode_file_names").contains(r#"<option value="original" selected>"#)
         );
@@ -1915,7 +1893,7 @@ mod tests {
         // Each field says its default beside its label.
         assert!(block(&body, "removal_delay_secs").contains("default 604800"));
         assert!(block(&body, "scan_interval_secs").contains("default 60"));
-        assert!(block(&body, "max_resolution").contains("default 1080p"));
+        assert!(block(&body, "episode_file_names").contains("default canonical"));
         // A budget with no limit shows an empty field.
         let f = fixture().await;
         let (_, body) = f.get("/ui/settings").await;
@@ -2001,7 +1979,7 @@ mod tests {
     #[tokio::test]
     async fn the_settings_pages_notice_stands_under_its_heading_and_its_way_back_names_no_card() {
         let f = fixture().await;
-        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en";
+        let form = "audio_language=ENG&subtitle_language=en";
         let resp = f.post_as_drawn("/ui/settings/quality", form).await;
         let to = location(&resp).to_string();
         assert_eq!(to, "/ui/settings?saved=quality");
@@ -2018,7 +1996,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_of_values_that_changes_nothing_says_so_and_writes_nothing() {
         let f = fixture().await;
-        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en";
+        let form = "audio_language=ENG&subtitle_language=en";
         let resp = f.post_as_drawn("/ui/settings/quality", form).await;
         assert_eq!(location(&resp), "/ui/settings?saved=quality");
         let before = f.stored().await;
@@ -2031,7 +2009,7 @@ mod tests {
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(
-                r#"<p class="notice" role="status">Nothing in the quality settings was changed, so nothing was saved.</p>"#
+                r#"<p class="notice" role="status">Nothing in the language settings was changed, so nothing was saved.</p>"#
             ),
             "{body}"
         );
@@ -2047,7 +2025,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=2160p&audio_language=ENG&subtitle_language=en",
+                "audio_language=ENG&subtitle_language=en",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -2056,7 +2034,6 @@ mod tests {
         assert_eq!(
             stored.quality,
             crate::settings::QualitySettings {
-                max_resolution: "2160p".into(),
                 audio_language: "eng".into(),
                 subtitle_language: "en".into(),
                 ..before.quality.clone()
@@ -2071,10 +2048,7 @@ mod tests {
             "only the quality group changed"
         );
         let config = f.app.config.get();
-        assert_eq!(
-            config.acquisition.prefs.max_resolution,
-            MaxResolution::P2160
-        );
+        assert_eq!(config.acquisition.prefs.audio, AudioReq::Lang("eng".into()));
         assert_eq!(
             Some(&config.acquisition.prefs.points),
             before.points.as_ref()
@@ -2084,7 +2058,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(
             body.contains(
-                r#"<p class="notice good" role="status">The quality settings are saved. They apply from the next run of each job.</p>"#
+                r#"<p class="notice good" role="status">The language settings are saved. They apply from the next run of each job.</p>"#
             ),
             "{body}"
         );
@@ -2101,7 +2075,7 @@ mod tests {
         assert_eq!(stored.library.fetch_budget_per_run, 10);
         assert_eq!(stored.library.episode_file_names, "original");
         assert_eq!(
-            stored.quality.max_resolution, "2160p",
+            stored.quality.audio_language, "eng",
             "the quality save is kept"
         );
         let config = f.app.config.get();
@@ -2207,7 +2181,7 @@ mod tests {
         for (query, starts) in [
             (
                 "saved=quality",
-                r#"<p class="notice good" role="status">The quality settings are saved."#,
+                r#"<p class="notice good" role="status">The language settings are saved."#,
             ),
             (
                 "cleared=jellyfin",
@@ -2215,7 +2189,7 @@ mod tests {
             ),
             (
                 "unchanged=quality",
-                r#"<p class="notice" role="status">Nothing in the quality settings was changed"#,
+                r#"<p class="notice" role="status">Nothing in the language settings was changed"#,
             ),
             (
                 "confirmation=gone",
@@ -2312,7 +2286,9 @@ mod tests {
         assert!(body.contains(r#"role="alert""#), "{body}");
         // The other groups show what is stored.
         assert!(control(&body, "removal_delay_secs").contains(r#"value="604800""#));
-        assert!(options(&body, "max_resolution").contains(r#"<option value="1080p" selected>"#));
+        assert!(
+            options(&body, "episode_file_names").contains(r#"<option value="canonical" selected>"#)
+        );
         // Nothing changed.
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
         assert!(Arc::ptr_eq(&f.app.config.get(), &config));
@@ -2322,7 +2298,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=720p&audio_language=english&subtitle_language=en",
+                "audio_language=english&subtitle_language=en",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2330,7 +2306,6 @@ mod tests {
         assert!(block(&body, "audio_language").contains(
             "Type original for the title's languages, or a language code such as en or eng."
         ));
-        assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
         assert!(control(&body, "subtitle_language").contains(r#"value="en""#));
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
@@ -2470,24 +2445,44 @@ mod tests {
         assert!(!page.contains("allow_resolution_downgrade"));
     }
 
-    /// A quality form the build before drew carries a fingerprint that counts the two switches for
-    /// HEVC and HDR. It saves nothing, since it may carry a tick this build cannot store, and the
-    /// sentence above it is true though nobody changed the settings.
+    /// A quality form an older build drew carries a fingerprint that counts the highest resolution,
+    /// and before the points the two switches for HEVC and HDR too. It is refused once and saves
+    /// nothing, since it may carry a choice this build cannot store, and the sentence above it is
+    /// true though nobody changed the settings. Sent again from the page drawn then, its languages
+    /// are saved, and a highest resolution it still sends changes nothing.
     #[tokio::test]
     async fn a_quality_form_drawn_before_an_update_is_told_of_the_update() {
-        let f = fixture().await;
-        let stored = f.stored().await.quality;
-        // As that build hashed it.
-        let drawn = fingerprint_of(&serde_json::to_string(&stored).unwrap());
-        let (_, page) = f.get("/ui/settings").await;
-        let form = sent_by(&page, "/ui/settings/quality");
-        let form = with_value(&form, "quality_drawn", &drawn);
-        let resp = f.post("/ui/settings/quality", &form).await;
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body = body_text(resp).await;
-        assert!(body.contains(STALE_FORM), "{body}");
-        assert!(STALE_FORM.contains("or DMM was updated"), "{STALE_FORM}");
-        assert_eq!(f.stored().await.quality, stored);
+        for with_switches in [true, false] {
+            let f = fixture().await;
+            let before = f.stored().await;
+            // As that build hashed it.
+            let hashed = QualitySettings {
+                prefer_hevc: with_switches && before.quality.prefer_hevc,
+                ..before.quality.clone()
+            };
+            let drawn = fingerprint_of(&serde_json::to_string(&hashed).unwrap());
+            let sent = |drawn: &str| {
+                format!(
+                    "max_resolution=2160p&audio_language=fra&subtitle_language=en&quality_drawn={drawn}"
+                )
+            };
+            let resp = f.post("/ui/settings/quality", &sent(&drawn)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = body_text(resp).await;
+            assert!(body.contains(STALE_FORM), "{body}");
+            assert!(STALE_FORM.contains("or DMM was updated"), "{STALE_FORM}");
+            assert_eq!(f.stored().await, before);
+
+            let again = control(&body, "quality_drawn");
+            let again = again.split(r#"value=""#).nth(1).expect("the fingerprint");
+            let again = again.split('"').next().unwrap();
+            let resp = f.post("/ui/settings/quality", &sent(again)).await;
+            assert_eq!(location(&resp), "/ui/settings?saved=quality");
+            let after = f.stored().await;
+            assert_eq!(after.quality.audio_language, "fra");
+            assert_eq!(after.quality.max_resolution, before.quality.max_resolution);
+            assert_eq!(after.points, before.points);
+        }
     }
 
     /// The sentences of rules 9, 10 and 11 are on the page, each beside its field.
@@ -2496,7 +2491,6 @@ mod tests {
         let f = fixture().await;
         let (_, body) = f.get("/ui/settings").await;
         for (field, sentence) in [
-            ("max_resolution", RESOLUTION_SENTENCE),
             ("audio_language", AUDIO_SENTENCE),
             ("subtitle_language", SUBTITLE_SENTENCE),
             ("removal_delay_secs", REMOVAL_DELAY_SENTENCE),
@@ -2639,7 +2633,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "audio_language=%3Cscript%3Ex%3C%2Fscript%3E&max_resolution=1080p",
+                "audio_language=%3Cscript%3Ex%3C%2Fscript%3E",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2735,7 +2729,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=8k&audio_language=NA&subtitle_language=en",
+                "audio_language=NA&subtitle_language=english",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2752,7 +2746,7 @@ mod tests {
         let resp = f
             .post_as_drawn(
                 "/ui/settings/quality",
-                "max_resolution=1080p&audio_language=NA&subtitle_language=en",
+                "audio_language=NA&subtitle_language=en",
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -2826,10 +2820,7 @@ mod tests {
                     "jellyfin_clear",
                 ][..],
             ),
-            (
-                Group::Quality,
-                &["max_resolution", "audio_language", "subtitle_language"][..],
-            ),
+            (Group::Quality, &["audio_language", "subtitle_language"][..]),
             (
                 Group::Points,
                 &[
@@ -2924,14 +2915,6 @@ mod tests {
                 JELLYFIN_CLEAR_HINT,
                 SETUP_JELLYFIN_CLEAR_HINT,
             ),
-            (
-                Group::Quality,
-                "max_resolution",
-                RESOLUTION_SENTENCE,
-                "so they stay until a release within the limit scores enough more. To have them \
-                 replaced, set their resolution to Never under the points on the Settings page, \
-                 after setup.",
-            ),
         ] {
             let on_page = draw(group, Place::Page);
             let in_setup = draw(group, Place::Setup);
@@ -2981,7 +2964,7 @@ mod tests {
         let f = fixture().await;
         for (group, field, value, fingerprint_sent) in [
             ("library", "removal_delay_secs", "60", None),
-            ("quality", "max_resolution", "720p", None),
+            ("quality", "audio_language", "fra", None),
             ("points", "points_step", "45", None),
             ("advanced", "scan_interval_secs", "120", Some("")),
         ] {
@@ -3047,7 +3030,7 @@ mod tests {
         let (_, page) = f.get("/ui/settings").await;
         for (group, field, stale_value, other_value) in [
             ("library", "removal_delay_secs", "60", "120"),
-            ("quality", "max_resolution", "720p", "2160p"),
+            ("quality", "audio_language", "fra", "deu"),
             ("points", "points_step", "45", "50"),
         ] {
             let action = format!("/ui/settings/{group}");
@@ -3095,13 +3078,13 @@ mod tests {
         assert_eq!(location(&resp), "/ui/settings?saved=library");
         let quality = with_value(
             &sent_by(&page, "/ui/settings/quality"),
-            "max_resolution",
-            "720p",
+            "audio_language",
+            "fra",
         );
         let resp = f.post("/ui/settings/quality", &quality).await;
         assert_eq!(location(&resp), "/ui/settings?saved=quality");
         let stored = f.stored().await;
-        assert_eq!(stored.quality.max_resolution, "720p");
+        assert_eq!(stored.quality.audio_language, "fra");
         assert_eq!(
             stored.library.removal_delay_secs, 120,
             "the library save is kept"

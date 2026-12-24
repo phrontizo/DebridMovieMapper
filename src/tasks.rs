@@ -3490,8 +3490,7 @@ pub(crate) struct DedupPlan {
 /// ([`crate::selection::copy_tags_wrong_audio`] under `prefs` with `AUDIO_LANGUAGE` resolved from any
 /// record of the title that records its languages, [`crate::selection::title_audio_prefs`]), so a dub
 /// never makes a right-language copy redundant; under the default `AUDIO_LANGUAGE=original` a title
-/// with no recorded language has no dub, as for acquisition. `MAX_RESOLUTION` plays no part
-/// (rule 26 of the points design).
+/// with no recorded language has no dub, as for acquisition.
 ///
 /// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
 /// (rule 25), and its torrent is in `files`, the torrents the caller can serve with their file
@@ -3623,48 +3622,9 @@ pub(crate) fn needed_torrents(
 pub(crate) struct Irreplaceable {
     /// The torrent's lowercased hash.
     pub hash: String,
-    copy: CopyOf,
-    /// Each file the torrent holds of it that was asked about.
-    files: Vec<WeighedCopy>,
     /// A copy left may take its place once the day is over that a file of a torrent added by hand has
     /// after it was read with the wrong sound ([`WeighedCopy::newly_wrong`]).
     pub passes: bool,
-}
-
-impl Irreplaceable {
-    /// The episode it is a copy of, or `None` for a film.
-    pub(crate) fn episode(&self) -> Option<(u32, u32)> {
-        self.copy.tmdb_and_episode().1
-    }
-
-    /// Whether none of its files would protect the torrent from a checked file of quality `quality`
-    /// and standing `standing`, in a release that is not in the account yet, under `prefs`, as dedup
-    /// compares the two once it is ([`WeighedCopy::protects_its_torrent_from`]). `size` is the size
-    /// of that file, `None` while no file of the release is known. One too small to serve beside a
-    /// larger file of its own torrent is then taken for a clip beside the release's file too.
-    pub(crate) fn gives_way_to(
-        &self,
-        quality: &crate::release::QualitySummary,
-        size: Option<crate::selection::SizePerEpisode>,
-        standing: crate::languages::Standing,
-        prefs: &crate::config::QualityPrefs,
-    ) -> bool {
-        let found = WeighedCopy {
-            torrent: 0,
-            serves: true,
-            too_small_to_serve: false,
-            size: size.unwrap_or(UNKNOWN_SIZE),
-            weight: crate::points::Weight::of(Some(quality), prefs),
-            dub: false,
-            standing,
-            newly_wrong: false,
-            turned_away: false,
-            picked: false,
-        };
-        let mut files =
-            (self.files.iter()).filter(|file| size.is_some() || !file.too_small_to_serve);
-        files.all(|file| !file.protects_its_torrent_from(&found))
-    }
 }
 
 /// The library as a swap leaves it, for [`irreplaceable_copies`].
@@ -3674,9 +3634,8 @@ pub(crate) struct AfterTheSwap<'a> {
     pub selection: &'a [(String, crate::store::SelectionEntry)],
     /// What the slots the staged copy takes named before.
     pub taken_from: &'a [(String, crate::store::SelectionEntry)],
-    /// The hash of the copy swapped in, or `None` before one is staged. The copies `replaced` serves
-    /// from its slots are then left out: what takes those is not known yet.
-    pub staged: Option<&'a str>,
+    /// The hash of the copy swapped in.
+    pub staged: &'a str,
     /// The torrents there to serve, by lowercased hash. The staged one is whether it is here or
     /// not.
     pub present: &'a std::collections::HashSet<String>,
@@ -3701,11 +3660,6 @@ pub(crate) struct AfterTheSwap<'a> {
 /// costs no checked one. A copy left is one of a counting `Verified` record outside `replaced`, not
 /// turned away for the film or the episode, whose torrent is the staged one, or is there to serve
 /// and no open pick's. The hashes are lowercased.
-///
-/// With no staged torrent it is asked before a replacement is staged, and not of the files
-/// `replaced` serves: the replacement will be judged at those. That leaves the episodes whose slot
-/// names a copy outside `replaced`, and a second file of one it serves. Whether the replacement may
-/// take the place of one of these itself is [`Irreplaceable::gives_way_to`]'s to say.
 ///
 /// The scan may not have placed the files of a copy adopted in this visit yet. The file its slot
 /// names then answers for the film or the episode, at the quality of its release with the kinds
@@ -3816,7 +3770,7 @@ pub(crate) fn irreplaceable_copies(
         };
         of_title
     };
-    let is_staged = |hash: &str| after.staged.is_some_and(|s| s.eq_ignore_ascii_case(hash));
+    let is_staged = |hash: &str| after.staged.eq_ignore_ascii_case(hash);
     let mut going = Vec::new();
     let mut left = Vec::new();
     for (hash, rec) in records {
@@ -3853,26 +3807,10 @@ pub(crate) fn irreplaceable_copies(
             })
         })
     };
-    // Before a copy is staged, the file `replaced` serves is not asked about, unless the slot names
-    // another torrent.
-    let asked_of = |(copy, mut old): (CopyOf, Vec<WeighedCopy>)| {
-        let slot = slots.get(copy.slot().as_str());
-        let elsewhere = |entry: &&crate::store::SelectionEntry| {
-            !replaced.contains(&entry.hash.to_ascii_lowercase())
-        };
-        if after.staged.is_none() && !slot.is_some_and(elsewhere) {
-            old.retain(|file| !file.serves);
-            if old.is_empty() {
-                return None;
-            }
-        }
-        Some((copy, old))
-    };
     let mut out = Vec::new();
     for (hash, copies) in going {
         let stay = copies
             .into_iter()
-            .filter_map(asked_of)
             .filter(|(copy, old)| !replaceable(copy, old));
         out.extend(stay.map(|(copy, files)| {
             let a_day_later: Vec<WeighedCopy> = (files.iter())
@@ -3884,8 +3822,6 @@ pub(crate) fn irreplaceable_copies(
             Irreplaceable {
                 hash: hash.clone(),
                 passes: replaceable(&copy, &a_day_later),
-                copy,
-                files,
             }
         }));
     }
@@ -4412,10 +4348,9 @@ fn copies_in<'a>(
 /// The titles a counting record added within `idle_secs` of `now` holds. Such a title may have an
 /// upgrade swap in flight (the staged hash is recorded owned before the selection is repointed and
 /// the copies it replaces pruned), so dedup removes no torrent that holds it: for an ordinary
-/// upgrade the better new copy wins dedup anyway, but where dedup prefers the OLD copy it would
-/// delete the just-staged one while the swap then prunes the old one, losing both: a copy that
-/// takes the place of a pick above the highest resolution, and a consolidation pack that ranks
-/// below the singles covering it by less than the step. Time-bounded by
+/// upgrade the better new copy wins dedup anyway, but where dedup prefers the OLD copy, as for a
+/// consolidation pack that ranks below the singles covering it by less than the step, it would
+/// delete the just-staged one while the swap then prunes the old one, losing both. Time-bounded by
 /// `UPGRADE_IDLE_SECS`; the swap itself re-checks the staged copy is still owned before it prunes.
 /// Pure, for testability.
 pub(crate) fn fresh_dedup_groups(
@@ -4612,9 +4547,9 @@ pub(crate) async fn dedup_owned(
     // records a staged hash owned BEFORE it repoints the selection and prunes the copies it
     // replaces. For an ordinary upgrade the better new copy wins dedup, but a concurrent dedup tick
     // (separate task) that preferred the OLD copy would delete the just-staged one while the swap
-    // then prunes the old one, losing BOTH (permanent for a pure-mirror title): a copy that takes
-    // the place of a pick above the highest resolution, or a consolidation pack that ranks below
-    // the singles covering it by less than the step ([`fresh_dedup_groups`]). Leaving every torrent
+    // then prunes the old one, losing BOTH (permanent for a pure-mirror title), as for a
+    // consolidation pack that ranks below the singles covering it by less than the step
+    // ([`fresh_dedup_groups`]). Leaving every torrent
     // that holds such a title lets an in-flight swap finish; a genuine duplicate is reclaimed on a
     // later pass once the stage settles. Removing fewer torrents than planned is always safe: each
     // planned removal's copies are served by torrents the plan keeps.
@@ -7044,7 +6979,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_quality_records_every_video_file_including_unknown_and_over_ceiling() {
+    fn mirror_quality_records_every_video_file_including_unknown_and_2160p() {
         let info = |path: &str| crate::rd_client::TorrentInfo {
             hash: "h".into(),
             files: vec![crate::rd_client::TorrentFile {
@@ -7076,16 +7011,17 @@ mod tests {
         assert_eq!(q.resolution, 1080);
         assert!(q.source_tier > 0);
         assert!(!crate::points::is_unknown_quality(&q));
-        // ABOVE the ceiling → its real resolution is recorded (it used to be dropped to `None`, which
-        // would now read as unknown-lowest), so it is compared by the points of that. With its source
-        // untagged it is unknown like any such copy, and keeps its resolution as a floor.
+        // 2160p → its real resolution is recorded (it used to be dropped to `None`, which would now
+        // read as unknown-lowest), so it is compared by the points of that. With its source untagged
+        // it is unknown like any such copy, and keeps its resolution as a floor.
         let over = quality("Movie.2020.2160p.WEB-DL.x265.mkv");
         assert_eq!(res_tier(&over), (2160, 3_000));
         let over_untagged = quality("Some.Show.S04E08.2160p.WEBMux.HDR.HEVC.mkv");
         assert_eq!(over_untagged.resolution, 2160);
         assert!(!crate::points::is_unknown_quality(&over));
         assert!(crate::points::is_unknown_quality(&over_untagged));
-        let prefs = crate::languages::fixtures::prefs();
+        let mut prefs = crate::languages::fixtures::prefs();
+        prefs.points.turn_limit(crate::config::MaxResolution::P2160);
         for copy in [&over, &over_untagged] {
             assert_eq!(
                 crate::points::improvement(copy, &qs(1080, 8_000), &prefs),
@@ -7561,7 +7497,8 @@ mod tests {
             info("eng", name),
             info("bare", "Some_Film.mkv"),
         ];
-        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let mut prefs = crate::config::AcquisitionConfig::default().prefs;
+        prefs.points.turn_limit(crate::config::MaxResolution::P2160);
         let records = store.all_torrents().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
         assert_eq!(
@@ -10207,7 +10144,7 @@ mod tests {
     }
 
     /// `plan_dedup` with every title the records hold kept, a slot on each hash in `selected`, and
-    /// the listing's torrent of every record ([`listing_of`]). It never consults `MAX_RESOLUTION`.
+    /// the listing's torrent of every record ([`listing_of`]), under [`default_prefs`].
     fn plan(
         records: &[(String, crate::torrents::TorrentRecord)],
         present: &std::collections::HashSet<String>,
@@ -10302,9 +10239,12 @@ mod tests {
         files
     }
 
-    /// The default acquisition prefs (`AUDIO_LANGUAGE=original`, resolved per title).
+    /// The default acquisition prefs (`AUDIO_LANGUAGE=original`, resolved per title), with no
+    /// resolution on "Never", so each counts for its points.
     fn default_prefs() -> crate::config::QualityPrefs {
-        crate::config::AcquisitionConfig::default().prefs
+        let mut prefs = crate::config::AcquisitionConfig::default().prefs;
+        prefs.points.turn_limit(crate::config::MaxResolution::P2160);
+        prefs
     }
 
     /// A settled torrent that holds the one title `tmdb`, arrived by `origin` (fetched for that
@@ -12782,15 +12722,25 @@ mod tests {
         assert!(plan_.remove.is_empty(), "E2's only other provider is worse");
     }
 
-    /// Rules 20 and 26 of the points design, for a film held at 2160p and at 1080p under a limit of
-    /// 1080p: the one with fewer points goes as the duplicate, whichever of them the slot names.
+    /// Rules 20, 22 and 26 of the points design, for a film held at 2160p and at 1080p: the one of a
+    /// resolution on "Never" goes as the duplicate, as 2160p is with the starting points, else the
+    /// one with fewer points, whichever of them the slot names.
     #[test]
-    fn plan_dedup_keeps_the_copy_with_more_points_above_the_ceiling_or_within_it() {
+    fn plan_dedup_keeps_the_copy_of_no_resolution_on_never_or_the_one_with_more_points() {
         type Change = fn(&mut crate::points::Points);
         let cases: [(&str, Change, &str); 3] = [
-            ("the starting points", |_| {}, "within"),
-            ("Never", |p| p.p2160.never = true, "above"),
-            ("fewer points", |p| p.p2160.points = 900, "above"),
+            ("the starting points", |_| {}, "above"),
+            ("off Never", |p| p.p2160.never = false, "within"),
+            (
+                "fewer points",
+                |p| {
+                    p.p2160 = crate::points::Kind {
+                        points: 900,
+                        never: false,
+                    }
+                },
+                "above",
+            ),
         ];
         let records = recs(vec![
             ("above", skyfall_at("Above.mkv", 2160)),
@@ -12804,11 +12754,6 @@ mod tests {
         for (case, change, goes) in cases {
             let mut prefs = crate::languages::fixtures::prefs();
             change(&mut prefs.points);
-            assert_eq!(
-                prefs.max_resolution,
-                crate::config::MaxResolution::P1080,
-                "the limit"
-            );
             let tables = crate::selection::DecidedTables {
                 judged: Judged::of(&records, &read, &Keeps::new(), &prefs),
                 ..Default::default()
@@ -12828,10 +12773,10 @@ mod tests {
         }
     }
 
-    /// Dedup never ranks by `MAX_RESOLUTION`: with the starting points a copy above the ceiling is
-    /// not ranked down for it, and one whose tier is untagged keeps its resolution as a floor.
+    /// With 2160p allowed, a 2160p copy outranks a 1080p one, and one whose tier is untagged keeps
+    /// its resolution as a floor.
     #[test]
-    fn plan_dedup_never_trades_an_over_ceiling_copy_down() {
+    fn plan_dedup_never_trades_a_2160p_copy_down_while_2160p_is_allowed() {
         use crate::scraper::MediaKind::{Movie, Series};
         let p = || Origin::AddedDirectly;
         for over in [qs(2160, 3_000), qs(2160, 0)] {
@@ -12851,7 +12796,7 @@ mod tests {
                 vec!["remux"],
                 "{over:?} outranks a 1080p REMUX"
             );
-            // A show pack above the ceiling, covered by within-ceiling REMUX packs, is kept too.
+            // A 2160p show pack, covered by 1080p REMUX packs, is kept too.
             let owned = vec![
                 (
                     "uhd".to_string(),
@@ -13360,10 +13305,17 @@ mod tests {
     fn an_avi_costs_a_checked_copy_only_where_a_slot_would_leave_it() {
         type Set = fn(&mut crate::points::Points);
         let start: Set = |_| {};
+        let all_allowed: Set = |points| points.turn_limit(crate::config::MaxResolution::P2160);
         for (case, set, (resolution, tier), goes) in [
             ("a 1080p Remux", start, (1080, 8_000), None),
             ("a 720p BluRay", start, (720, 6_000), Some("avi")),
-            ("a 2160p BluRay", start, (2160, 6_000), Some("mkv")),
+            ("a 2160p BluRay", all_allowed, (2160, 6_000), Some("mkv")),
+            (
+                "a 2160p BluRay, with 2160p on Never",
+                start,
+                (2160, 6_000),
+                Some("avi"),
+            ),
             (
                 "a 720p Remux, with Remux at 2,000",
                 |points: &mut crate::points::Points| points.remux.points = 2_000,
@@ -13447,7 +13399,7 @@ mod tests {
                         },
                     )],
                     taken_from: &slot,
-                    staged: Some("new"),
+                    staged: "new",
                     present: &hset(&["mkv", "avi", "new"]),
                     files: &files_of(&listing),
                     prefs: &prefs,
@@ -13458,7 +13410,7 @@ mod tests {
         }
     }
 
-    /// A pack holds an episode in two files, and a pick above the highest resolution had the slot on
+    /// A pack holds an episode in two files, and a pick of a resolution on "Never" had the slot on
     /// one of them. The copy that took the slot was judged against that file alone, so the pack
     /// stays for its other one while the new copy does not serve as well as that.
     #[test]
@@ -13539,7 +13491,7 @@ mod tests {
                     records: &records,
                     selection: &after,
                     taken_from: &[(slot, entry("pack", PICKED))],
-                    staged: Some("new"),
+                    staged: "new",
                     present: &hset(&["pack", "new"]),
                     files: &files_of(&listing),
                     prefs: &prefs,
@@ -17115,7 +17067,8 @@ mod reconcile_wanted_tests {
         let handle =
             crate::config::ConfigHandle::new((*super::test_support::default_config()).clone());
         let mut raised = (*handle.get()).clone();
-        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let points = &mut raised.acquisition.prefs.points;
+        points.turn_limit(crate::config::MaxResolution::P2160);
         let answers = [10, 20]
             .into_iter()
             .map(|id| {
@@ -17161,7 +17114,7 @@ mod reconcile_wanted_tests {
         .await;
 
         assert_eq!(
-            handle.get().acquisition.prefs.max_resolution,
+            handle.get().acquisition.prefs.points.limit(),
             crate::config::MaxResolution::P2160,
             "the save landed during the run"
         );
@@ -19140,7 +19093,8 @@ mod monitor_episodes_tests {
         let handle =
             crate::config::ConfigHandle::new((*super::test_support::default_config()).clone());
         let mut raised = (*handle.get()).clone();
-        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let points = &mut raised.acquisition.prefs.points;
+        points.turn_limit(crate::config::MaxResolution::P2160);
         let answers = [1, 2]
             .into_iter()
             .map(|e| {
@@ -19189,7 +19143,7 @@ mod monitor_episodes_tests {
         .await;
 
         assert_eq!(
-            handle.get().acquisition.prefs.max_resolution,
+            handle.get().acquisition.prefs.points.limit(),
             crate::config::MaxResolution::P2160,
             "the save landed during the run"
         );
@@ -20707,10 +20661,10 @@ mod dedup_owned_tests {
         assert!(store.get_owned("worse".into()).await.is_some());
     }
 
-    /// Rule 21 of the numbering design: dedup keeps a stopgap, a copy picked above the cap, in
-    /// its slot as any pick, and deletes the better copy.
+    /// Rule 12 of the points design: dedup keeps a pick marked by the build before "Never" replaced
+    /// the highest resolution in its slot like any other, and deletes the better copy.
     #[tokio::test]
-    async fn dedup_keeps_a_stopgap_in_its_slot() {
+    async fn dedup_keeps_a_pick_of_the_build_before_in_its_slot() {
         let (store, deleted, torrents, provider) = fixture().await;
         store
             .put_selection(
@@ -21282,17 +21236,16 @@ mod dedup_owned_tests {
         assert!(store.get_owned("worse".into()).await.is_some());
     }
 
-    /// A pick above the highest resolution on its way out: the upgrade engine has recorded its staged
-    /// 1080p copy and is about to prune the 2160p one. Quality-first dedup prefers the OLD copy, so
-    /// without the fresh-title skip it would delete the just-staged one and the swap would then
-    /// prune the old one — both copies lost. The control (the staged copy no longer fresh) is deduped
-    /// as usual.
+    /// An admin picked a lesser release: the pick job has recorded its staged 720p copy and is about
+    /// to prune the 1080p one. Quality-first dedup prefers the OLD copy, so without the fresh-title
+    /// skip it would delete the just-staged one and the swap would then prune the old one, both
+    /// copies lost. The control (the staged copy no longer fresh) is deduped as usual.
     #[tokio::test]
     async fn skips_a_title_with_a_freshly_staged_copy() {
         for fresh in [true, false] {
             let store = mem_store();
-            let old = movie_owned(27205, 2160);
-            let mut new = movie_owned(27205, 1080);
+            let old = movie_owned(27205, 1080);
+            let mut new = movie_owned(27205, 720);
             if fresh {
                 new.added_at = crate::now_unix_secs();
             }
@@ -21354,10 +21307,10 @@ mod dedup_owned_tests {
                     added_directly(vec![one(), two()], vec![copy(1, 720), copy(2, 720)]),
                     0,
                 ),
-                ("one", added_directly(vec![one()], vec![copy(1, 2160)]), 0),
+                ("one", added_directly(vec![one()], vec![copy(1, 1080)]), 0),
                 (
                     "two",
-                    added_directly(vec![two()], vec![copy(2, 2160)]),
+                    added_directly(vec![two()], vec![copy(2, 1080)]),
                     if fresh { crate::now_unix_secs() } else { 0 },
                 ),
             ];
@@ -23943,17 +23896,17 @@ mod scan_tick_tests {
         for single_is_better in [false, true] {
             let store = Store::in_memory();
             let single = if single_is_better {
-                (1, 2160, "Film.One.2160p.mkv")
+                (1, 1080, "Film.One.1080p.mkv")
             } else {
-                (1, 720, "Film.One.720p.mkv")
+                (1, 480, "Film.One.480p.mkv")
             };
             store
                 .put_torrent("hsingle".into(), read_films(&[single]))
                 .await
                 .unwrap();
             let set = [
-                (1, 1080, "Set/Film.One.1080p.mkv"),
-                (2, 1080, "Set/Film.Two.1080p.mkv"),
+                (1, 720, "Set/Film.One.720p.mkv"),
+                (2, 720, "Set/Film.Two.720p.mkv"),
             ];
             store
                 .put_torrent("hset".into(), read_films(&set))
@@ -24950,7 +24903,7 @@ mod scan_tick_tests {
 
     /// The work a tick does that the setup gate holds back, in `store`: a torrent the provider
     /// reports dead (`tdead`, an owned copy of film 5), a same-hash duplicate (`tdup2` lists
-    /// `tdup1`'s hash again) and a copy dedup removes (`tworse`, film 1 at 720p beside the 2160p
+    /// `tdup1`'s hash again) and a copy dedup removes (`tworse`, film 1 at 720p beside the 1080p
     /// `tbest`). Returns the provider, the ids it deletes, and the scan state that identifies them.
     async fn held_back_work(
         store: &Store,
@@ -24961,7 +24914,7 @@ mod scan_tick_tests {
             .await
             .unwrap();
         for (hash, resolution, path) in [
-            ("hbest", 2160, "Film.One.2160p.mkv"),
+            ("hbest", 1080, "Film.One.1080p.mkv"),
             ("hworse", 720, "Film.One.720p.mkv"),
         ] {
             store
@@ -24974,7 +24927,7 @@ mod scan_tick_tests {
             (
                 "tbest".to_string(),
                 (
-                    info("tbest", "hbest", &[("Film.One.2160p.mkv", feature)]),
+                    info("tbest", "hbest", &[("Film.One.1080p.mkv", feature)]),
                     movie_meta(1),
                 ),
             ),
@@ -27205,11 +27158,13 @@ mod scan_tick_tests {
             .unwrap();
     }
 
-    /// An app with "Never" for Dolby Vision without another picture, which changes nothing else.
+    /// An app with "Never" for Dolby Vision without another picture, and for no resolution.
     async fn never_dolby_vision() -> AppState {
         let provider = Arc::new(MockProvider::default());
         let app = app(Store::in_memory(), provider, None, false).await;
         let mut config = (*app.config.get()).clone();
+        let limit = crate::config::MaxResolution::P2160;
+        config.acquisition.prefs.points.turn_limit(limit);
         config.acquisition.prefs.points.dolby_vision_only.never = true;
         app.config.set(config);
         app

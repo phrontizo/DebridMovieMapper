@@ -67,7 +67,8 @@ services:
       # Route the SCRAPER's traffic (Torrentio/addon) through an HTTP(S) proxy, e.g.
       # http://[user:pass@]host:port. Applies only to the scraper — not the CDN/TMDB/provider.
       - SCRAPER_PROXY_URL=${SCRAPER_PROXY_URL:-}
-      # Hard resolution ceiling: 720 | 1080 | 2160/4k (default 1080).
+      # Highest resolution a new database starts with: 720 | 1080 | 2160/4k (default 1080). Those above it
+      # start on "Never" under the points, which the Settings page changes afterwards.
       - MAX_RESOLUTION=${MAX_RESOLUTION:-}
       # Required audio language: 2- or 3-letter ISO code, or "original" = the title's original or spoken languages (default original).
       - AUDIO_LANGUAGE=${AUDIO_LANGUAGE:-}

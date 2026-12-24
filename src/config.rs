@@ -175,7 +175,9 @@ where
     max.map_or(v, |m| v.min(m))
 }
 
-/// Hard resolution ceiling. Compare via `height()` (pixel height), not by variant order.
+/// The highest resolution a new database starts with, and the one a build without the points has a
+/// setting for: "Never" on every resolution above it stands for it here
+/// (`points::Points::limit`). Compare via `height()` (pixel height), not by variant order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxResolution {
     P720,
@@ -183,7 +185,7 @@ pub enum MaxResolution {
     P2160,
 }
 
-/// The words `MAX_RESOLUTION` takes for each ceiling, compared without regard to case, in the
+/// The words `MAX_RESOLUTION` takes for each resolution, compared without regard to case, in the
 /// order of the variants. The first word of each is the one the settings record stores.
 pub(crate) const MAX_RESOLUTION_WORDS: [(MaxResolution, &[&str]); 3] = [
     (MaxResolution::P720, &["720p", "720"]),
@@ -199,7 +201,7 @@ impl MaxResolution {
             MaxResolution::P2160 => 2160,
         }
     }
-    /// Parse a resolution ceiling: one of [`MAX_RESOLUTION_WORDS`] (`720`/`1080`/`2160`, each also
+    /// Parse a highest resolution: one of [`MAX_RESOLUTION_WORDS`] (`720`/`1080`/`2160`, each also
     /// accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`), trimmed and
     /// case-insensitive. `None` if unrecognised.
     pub fn try_parse(s: &str) -> Option<Self> {
@@ -210,16 +212,25 @@ impl MaxResolution {
             .map(|(resolution, _)| *resolution)
     }
 
-    /// The word the settings record stores for this ceiling: `720p`, `1080p` or `2160p`.
+    /// The word the settings record stores for this resolution: `720p`, `1080p` or `2160p`.
     pub(crate) fn word(self) -> &'static str {
         MAX_RESOLUTION_WORDS[self as usize].1[0]
     }
-    /// Parse a resolution ceiling (see `try_parse` for the accepted forms); anything else →
-    /// default 1080p. Test-only convenience; production uses `try_parse` directly (it logs a
-    /// warning on an unrecognised value).
-    #[cfg(test)]
-    pub fn parse(s: &str) -> Self {
-        Self::try_parse(s).unwrap_or(MaxResolution::P1080)
+
+    /// Parse `MAX_RESOLUTION`, or the word a settings record holds for it. Blank is 1080p, and so is
+    /// a word nobody knows, with a warning like the other knobs', so that a typo like `4` or `2160i`
+    /// isn't silently treated as 1080p.
+    pub(crate) fn parse(raw: Option<String>) -> Self {
+        let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+            return MaxResolution::P1080;
+        };
+        Self::try_parse(&raw).unwrap_or_else(|| {
+            warn!(
+                "Invalid MAX_RESOLUTION value '{raw}', falling back to 1080p \
+                 (expected 720/1080/2160, optionally 'p'-suffixed, or 4k/uhd)"
+            );
+            MaxResolution::P1080
+        })
     }
 }
 
@@ -451,7 +462,6 @@ impl SubReq {
 /// checked by (`probe.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityPrefs {
-    pub max_resolution: MaxResolution,
     pub audio: AudioReq,
     pub subtitle: SubReq,
     /// What an admin set for each kind and the step.
@@ -729,8 +739,8 @@ impl AcquisitionConfig {
     /// Pure construction from raw values, each in the form its environment variable takes. The
     /// settings record's seed and `Settings::to_config` both build through it. The addon and
     /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here. The
-    /// points are those the two switches stand for ([`Points::seeded`]); `to_config` puts the
-    /// record's in their place.
+    /// points are those the highest resolution and the two switches stand for ([`Points::seeded`]);
+    /// `to_config` puts the record's in their place.
     pub fn from_parts(
         max_resolution: Option<String>,
         audio_language: Option<String>,
@@ -742,27 +752,12 @@ impl AcquisitionConfig {
     ) -> Self {
         let prefer_hevc = Self::parse_bool(prefer_hevc, "PREFER_HEVC", true);
         let prefer_hdr = Self::parse_bool(prefer_hdr, "PREFER_HDR", false);
+        let max_resolution = MaxResolution::parse(max_resolution);
         AcquisitionConfig {
             prefs: QualityPrefs {
-                // A non-empty but unrecognised MAX_RESOLUTION warns (consistent with the other
-                // numeric knobs) so a typo like `4` or `2160i` isn't silently treated as 1080p;
-                // unset/empty defaults quietly to 1080p.
-                max_resolution: match max_resolution {
-                    Some(s) if !s.trim().is_empty() => {
-                        MaxResolution::try_parse(&s).unwrap_or_else(|| {
-                            warn!(
-                                "Invalid MAX_RESOLUTION value '{}', falling back to 1080p \
-                                 (expected 720/1080/2160, optionally 'p'-suffixed, or 4k/uhd)",
-                                s
-                            );
-                            MaxResolution::P1080
-                        })
-                    }
-                    _ => MaxResolution::P1080,
-                },
                 audio: AudioReq::parse(audio_language),
                 subtitle: SubReq::parse(subtitle_language),
-                points: Points::seeded(prefer_hevc, prefer_hdr),
+                points: Points::seeded(prefer_hevc, prefer_hdr, max_resolution),
             },
             // Clamp to a sane floor: a STALL_TIMEOUT_SECS under an hour would replace a copy,
             // settled or added at the debrid service, after a short pause in its arrival, and
@@ -1592,10 +1587,13 @@ mod tests {
     #[test]
     fn acquisition_defaults() {
         let a = AcquisitionConfig::from_parts(None, None, None, None, None, None, None);
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P1080);
         assert_eq!(a.prefs.audio, AudioReq::Original);
         assert_eq!(a.prefs.subtitle, SubReq::None);
-        assert_eq!(a.prefs.points, Points::seeded(true, false));
+        assert_eq!(
+            a.prefs.points,
+            Points::seeded(true, false, MaxResolution::P1080)
+        );
+        assert_eq!(a.prefs.points, Points::default());
         assert_eq!(a.stall_timeout_secs, 86_400);
         assert_eq!(a.max_acquire_attempts, 5);
         assert_eq!(a.scraper_addon_url, None);
@@ -1613,10 +1611,12 @@ mod tests {
             Some("7200".into()),
             Some("3".into()),
         );
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P2160);
         assert_eq!(a.prefs.audio, AudioReq::Lang("eng".into()));
         assert_eq!(a.prefs.subtitle, SubReq::Lang("eng".into()));
-        assert_eq!(a.prefs.points, Points::seeded(false, true));
+        assert_eq!(
+            a.prefs.points,
+            Points::seeded(false, true, MaxResolution::P2160)
+        );
         assert_eq!(a.stall_timeout_secs, 7200);
         assert_eq!(a.max_acquire_attempts, 3);
     }
@@ -1701,20 +1701,23 @@ mod tests {
 
     #[test]
     fn max_resolution_parse_and_invalid_falls_back() {
-        assert_eq!(MaxResolution::parse("720"), MaxResolution::P720);
-        assert_eq!(MaxResolution::parse("1080"), MaxResolution::P1080);
-        assert_eq!(MaxResolution::parse("2160"), MaxResolution::P2160);
-        assert_eq!(MaxResolution::parse("4k"), MaxResolution::P2160);
-        assert_eq!(MaxResolution::parse("garbage"), MaxResolution::P1080);
-        // try_parse distinguishes "unrecognised" (None) from a real ceiling, which the env-read
-        // site uses to warn rather than silently default.
+        let parse = |s: &str| MaxResolution::parse(Some(s.into()));
+        assert_eq!(parse("720"), MaxResolution::P720);
+        assert_eq!(parse("1080"), MaxResolution::P1080);
+        assert_eq!(parse("2160"), MaxResolution::P2160);
+        assert_eq!(parse("4k"), MaxResolution::P2160);
+        assert_eq!(parse("garbage"), MaxResolution::P1080);
+        assert_eq!(parse("  "), MaxResolution::P1080);
+        assert_eq!(MaxResolution::parse(None), MaxResolution::P1080);
+        // try_parse distinguishes "unrecognised" (None) from a real resolution, which `parse` uses
+        // to warn rather than silently default.
         assert_eq!(MaxResolution::try_parse("garbage"), None);
         assert_eq!(MaxResolution::try_parse("2160i"), None);
         assert_eq!(MaxResolution::try_parse("720"), Some(MaxResolution::P720));
         // An unrecognised env value still yields the 1080p default (the warn is a side effect).
         let a =
             AcquisitionConfig::from_parts(Some("2160i".into()), None, None, None, None, None, None);
-        assert_eq!(a.prefs.max_resolution, MaxResolution::P1080);
+        assert_eq!(a.prefs.points.limit(), MaxResolution::P1080);
     }
 
     #[test]
@@ -1750,7 +1753,6 @@ mod tests {
     #[test]
     fn quality_prefs_resolve_audio_maps_original_to_title_language() {
         let base = QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
             points: Points::default(),
@@ -1785,14 +1787,12 @@ mod tests {
         );
         // Non-audio fields are preserved.
         let r = base.with_resolved_audio(Some("de"), &[]);
-        assert_eq!(r.max_resolution, base.max_resolution);
         assert_eq!(r.points, base.points);
     }
 
     #[test]
     fn with_resolved_audio_unions_original_and_spoken() {
         let base = QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
             points: Points::default(),

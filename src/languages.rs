@@ -2416,24 +2416,20 @@ mod tests {
         assert!(!ruled_out(found("B.mkv")));
     }
 
-    /// Ruling 106 of the points plan: the height held against the highest resolution is the one the
-    /// file that was read has by its nearest name, so a file at 1080p in a release named 1200p is
-    /// within a limit of 1080p, and one named no height of its own is above it.
+    /// Rules 15 and 26 of the points design: the resolution held against "Never" is the one the
+    /// file that was read has by its nearest name, so a file at 1080p in a release named 1440p is
+    /// allowed where 1440p is on "Never", and one named no height of its own is not.
     #[test]
-    fn the_height_of_the_file_read_is_held_against_the_limit() {
+    fn the_resolution_of_the_file_read_is_held_against_never() {
         for (file_name, within) in [("Film.2020.1080p.mkv", true), ("Film.2020.mkv", false)] {
             let mut info = crate::release::parse(&crate::release::RawCandidate {
                 name: "Torrentio".into(),
-                description: format!("Film.2020.1200p.BluRay.x264\n{file_name}\nRD+"),
+                description: format!("Film.2020.1440p.BluRay.x264\n{file_name}\nRD+"),
                 info_hash: "abc".into(),
                 file_idx: None,
                 file_name: Some(file_name.into()),
             });
-            let drops = |info: &ReleaseInfo| {
-                let mut prefs = prefs();
-                prefs.max_resolution = crate::config::MaxResolution::P1080;
-                crate::release::hard_filter(info, &prefs).is_some()
-            };
+            let drops = |info: &ReleaseInfo| crate::release::hard_filter(info, &prefs()).is_some();
             assert!(drops(&info), "{file_name}, by the first name");
             let read = Reading {
                 video: Some(Video::default()),

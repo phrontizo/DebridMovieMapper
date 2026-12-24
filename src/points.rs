@@ -3,7 +3,7 @@
 //! compared. The rule numbers are those of the design
 //! `docs/superpowers/specs/2026-12-21-points-design.md`. No I/O.
 
-use crate::config::QualityPrefs;
+use crate::config::{MaxResolution, QualityPrefs};
 use crate::release::QualitySummary;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -331,9 +331,13 @@ impl Default for Points {
             points,
             never: false,
         };
+        let never = |points| Kind {
+            points,
+            never: true,
+        };
         Points {
-            p2160: of(2_160),
-            p1440: of(1_440),
+            p2160: never(2_160),
+            p1440: never(1_440),
             p1080: of(1_080),
             p720: of(720),
             p576: of(576),
@@ -358,11 +362,13 @@ impl Default for Points {
 }
 
 impl Points {
-    /// The points of a database whose switches "HEVC" and "HDR" stood as given: 0 for HEVC where it
-    /// was off, and 4 for each HDR and Dolby Vision kind where HDR was on, so that HEVC and HDR
-    /// together stay under the step (rule 5).
-    pub fn seeded(prefer_hevc: bool, prefer_hdr: bool) -> Points {
+    /// The points of a database whose switches "HEVC" and "HDR" and whose highest resolution stood
+    /// as given: 0 for HEVC where it was off, and 4 for each HDR and Dolby Vision kind where HDR was
+    /// on, so that HEVC and HDR together stay under the step (rule 5), and "Never" on every
+    /// resolution above `limit` (rule 26).
+    pub fn seeded(prefer_hevc: bool, prefer_hdr: bool, limit: MaxResolution) -> Points {
         let mut points = Points::default();
+        points.turn_limit(limit);
         if !prefer_hevc {
             points.hevc.points = 0;
         }
@@ -399,7 +405,8 @@ impl Points {
     pub(crate) fn turn_switches(&mut self, prefer_hevc: bool, prefer_hdr: bool) {
         let (hevc, hdr) = self.switches();
         if hevc != prefer_hevc {
-            self.hevc.points = Points::seeded(prefer_hevc, prefer_hdr).hevc.points;
+            let seeded = Points::seeded(prefer_hevc, prefer_hdr, self.limit());
+            self.hevc.points = seeded.hevc.points;
         }
         if hdr != prefer_hdr {
             for kind in self.hdr_kinds() {
@@ -409,6 +416,59 @@ impl Points {
                     points => points,
                 };
             }
+        }
+    }
+
+    /// The highest resolution that is not "Never", as a height; 0 where every one is.
+    fn highest_allowed(&self) -> u16 {
+        let allowed = |of: &Resolution| !self.is_never(AKind::Resolution(*of));
+        let mut best_first = Resolution::ALL.into_iter();
+        best_first.find(allowed).map_or(0, Resolution::height)
+    }
+
+    /// The highest resolution these points stand for, for a build without the points, which has a
+    /// setting for it: the greatest it can hold that is not above the highest resolution without
+    /// "Never", or 720p where there is none (rule 26).
+    pub(crate) fn limit(&self) -> MaxResolution {
+        let allowed = self.highest_allowed();
+        [MaxResolution::P2160, MaxResolution::P1080]
+            .into_iter()
+            .find(|limit| limit.height() <= allowed)
+            .unwrap_or(MaxResolution::P720)
+    }
+
+    /// Turn the highest resolution these points stand for to `to`, as an admin set it in a build
+    /// without the points: "Never" on every resolution above `to`, and on none from the highest
+    /// allowed one up to it. The resolutions below keep what they have, and nothing changes where
+    /// the points stand for `to` already.
+    pub(crate) fn turn_limit(&mut self, to: MaxResolution) {
+        if self.limit() == to {
+            return;
+        }
+        let allowed = self.highest_allowed();
+        for of in Resolution::ALL {
+            if of.height() > to.height() {
+                self.resolution_mut(of).never = true;
+            } else if of.height() > allowed {
+                self.resolution_mut(of).never = false;
+            }
+        }
+        // Lowered to a resolution that was itself on "Never".
+        if self.limit() != to {
+            if let Some(of) = Resolution::of(to.height()) {
+                self.resolution_mut(of).never = false;
+            }
+        }
+    }
+
+    fn resolution_mut(&mut self, of: Resolution) -> &mut Kind {
+        match of {
+            Resolution::P2160 => &mut self.p2160,
+            Resolution::P1440 => &mut self.p1440,
+            Resolution::P1080 => &mut self.p1080,
+            Resolution::P720 => &mut self.p720,
+            Resolution::P576 => &mut self.p576,
+            Resolution::P480 => &mut self.p480,
         }
     }
 
@@ -523,8 +583,7 @@ impl Points {
 
 /// A copy's place among the copies of its film or episode; the greater serves (rules 20 and 22).
 /// The derived `Ord` goes field by field. Two copies of equal rank are as good as each other, and
-/// nothing moves or goes for the difference. The highest resolution plays no part: it limits only
-/// what DMM fetches (rule 26).
+/// nothing moves or goes for the difference.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Rank {
     /// None of its kinds is ruled out.
@@ -628,16 +687,6 @@ pub fn tagged(q: &QualitySummary) -> (bool, bool) {
     (q.resolution != 0, q.source_tier != 0)
 }
 
-/// Whether `q` is above `highest` (`MAX_RESOLUTION` as a height): by the height a name gives, as it
-/// is, so 1200p is above 1080p though it has its points (ruling 106 of the points plan), and by the
-/// resolution its image stands for only where no name gives one. The search's filter asks it too.
-pub fn is_above(q: &QualitySummary, highest: u16) -> bool {
-    match q.resolution {
-        0 => (q.image_resolution).is_some_and(|of_the_image| of_the_image.height() > highest),
-        named => named > highest,
-    }
-}
-
 /// Whether a copy of quality `q` is of a ruled-out kind and does not wait to be read, so that any
 /// release [`improvement`] lets through takes its place, whatever the points (rules 19 and 22).
 pub fn is_ruled_out(q: &QualitySummary, prefs: &QualityPrefs) -> bool {
@@ -682,44 +731,10 @@ pub fn is_unknown_quality(q: &QualitySummary) -> bool {
 }
 
 /// Whether the upgrade engine may take a release of quality `candidate` at all: it is ready, it was
-/// read or has nothing to be read, it is within the highest resolution (rule 26), and none of its
-/// kinds is ruled out.
+/// read or has nothing to be read, and none of its kinds is ruled out, its resolution among them
+/// (rule 26).
 pub fn may_be_taken(candidate: &QualitySummary, prefs: &QualityPrefs) -> bool {
-    candidate.cached
-        && !candidate.kinds_due
-        && !is_above(candidate, prefs.max_resolution.height())
-        && prefs.points.ruled_out(&candidate.kinds()).is_none()
-}
-
-/// The quality no release that [`may_be_taken`] ranks above: for each part the kind with the most
-/// points, of those within the highest resolution that are not ruled out.
-pub fn best_to_be_had(prefs: &QualityPrefs) -> QualitySummary {
-    let within = |of: &Resolution| of.height() <= prefs.max_resolution.height();
-    let mut best = QualitySummary {
-        cached: true,
-        ..Default::default()
-    };
-    let mut better = |change: &dyn Fn(&mut QualitySummary)| {
-        let mut changed = best.clone();
-        change(&mut changed);
-        // A known kind goes before none of as many points.
-        if rank(Some(&changed), prefs) >= rank(Some(&best), prefs) {
-            best = changed;
-        }
-    };
-    for of in Resolution::ALL.into_iter().filter(within) {
-        better(&|q| q.resolution = of.height());
-    }
-    for of in Source::ALL {
-        better(&|q| q.source_tier = of.tier());
-    }
-    for of in Codec::ALL {
-        better(&|q| q.codec = Some(of));
-    }
-    for of in Picture::ALL {
-        better(&|q| q.picture = Some(of));
-    }
-    best
+    candidate.cached && !candidate.kinds_due && prefs.points.ruled_out(&candidate.kinds()).is_none()
 }
 
 /// What a swap under the current prefs would be worth.
@@ -730,9 +745,8 @@ pub enum Improvement {
 }
 
 /// Whether replacing the copy of quality `current` by the release of quality `candidate` is worth
-/// it under `prefs` (rules 18 to 22 and 26). The upgrade engine adopts only a release whose probe
-/// passes, so a `candidate` counts as checked. The highest resolution limits the candidate alone
-/// ([`may_be_taken`]).
+/// it under `prefs` (rules 18 to 22). The upgrade engine adopts only a release whose probe passes, so
+/// a `candidate` counts as checked.
 ///
 /// An `Upgrade` always has a greater [`Rank`] than the copy it replaces: the step more points, or
 /// the same points and what the copy lacks, a check or a known resolution and source, or a kind
@@ -877,6 +891,11 @@ mod tests {
         }
     }
 
+    /// The starting points with no resolution on "Never".
+    fn all_allowed() -> Points {
+        Points::seeded(true, false, MaxResolution::P2160)
+    }
+
     /// `ALL` of a row and "nothing says", for the rows a known copy may leave out.
     fn or_none<T: Copy>(all: &[T]) -> Vec<Option<T>> {
         all.iter().copied().map(Some).chain([None]).collect()
@@ -917,7 +936,7 @@ mod tests {
                 another: kind(300),
                 sdr: kind(-7),
                 dolby_vision_only: kind(900),
-                ..Points::default()
+                ..all_allowed()
             },
             Points {
                 web: kind(-4_000),
@@ -926,7 +945,7 @@ mod tests {
                 hlg: kind(-3),
                 dolby_vision_with_hdr10: kind(-200),
                 dolby_vision_only: kind(-10_000),
-                ..Points::default()
+                ..all_allowed()
             },
         ]
     }
@@ -957,7 +976,7 @@ mod tests {
             ("Dolby Vision only", p.dolby_vision_only, 0),
         ] {
             assert_eq!(kind.points, points, "{name}");
-            assert!(!kind.never, "{name}");
+            assert_eq!(kind.never, ["2160p", "1440p"].contains(&name), "{name}");
         }
         assert_eq!(p.step, 20);
     }
@@ -966,7 +985,7 @@ mod tests {
     #[test]
     fn the_switches_give_points_that_replace_nothing_by_themselves() {
         for (hevc, hdr) in [(false, false), (false, true), (true, false), (true, true)] {
-            let p = Points::seeded(hevc, hdr);
+            let p = Points::seeded(hevc, hdr, MaxResolution::P1080);
             assert_eq!(p.switches(), (hevc, hdr));
             for picture in Picture::ALL {
                 let on = hdr && picture != Picture::Sdr;
@@ -980,7 +999,7 @@ mod tests {
             hevc: kind(-1),
             hlg: kind(-1),
             sdr: kind(9),
-            ..Points::default()
+            ..all_allowed()
         };
         assert_eq!(p.switches(), (false, false));
     }
@@ -994,7 +1013,7 @@ mod tests {
             hlg: kind(9),
             dolby_vision_only: kind(-500),
             sdr: kind(3),
-            ..Points::default()
+            ..all_allowed()
         };
         let mut p = was.clone();
         p.turn_switches(true, true);
@@ -1024,10 +1043,107 @@ mod tests {
         ] {
             let mut p = Points {
                 hevc: kind(points),
-                ..Points::default()
+                ..all_allowed()
             };
             p.turn_switches(on, false);
             assert_eq!(p.hevc.points, becomes, "{points} {on}");
+        }
+    }
+
+    /// Points with "Never" on the resolutions `ruled_out` alone.
+    fn never_on(ruled_out: &[Resolution]) -> Points {
+        let mut points = Points::default();
+        for of in Resolution::ALL {
+            points.resolution_mut(of).never = ruled_out.contains(&of);
+        }
+        points
+    }
+
+    /// The resolutions that are "Never" in `points`.
+    fn ruled_out_in(points: &Points) -> Vec<Resolution> {
+        let never = |of: &Resolution| points.is_never(AKind::Resolution(*of));
+        Resolution::ALL.into_iter().filter(never).collect()
+    }
+
+    /// Every set of resolutions an admin can put on "Never".
+    fn every_set_of_resolutions() -> impl Iterator<Item = Vec<Resolution>> {
+        (0..1 << Resolution::ALL.len()).map(|set: u32| {
+            let in_the_set = |i: &usize| set & (1 << i) != 0;
+            let of = (0..Resolution::ALL.len()).filter(in_the_set);
+            of.map(|i| Resolution::ALL[i]).collect()
+        })
+    }
+
+    /// Rule 26: the greatest limit a build before can hold that is not above the highest resolution
+    /// without "Never".
+    #[test]
+    fn the_limit_is_the_greatest_not_above_what_is_allowed() {
+        use MaxResolution::{P1080 as To1080, P2160 as To2160, P720 as To720};
+        use Resolution::*;
+        for (ruled_out, limit) in [
+            (vec![], To2160),
+            (vec![P2160], To1080),
+            (vec![P2160, P1440], To1080),
+            (vec![P1080], To2160),
+            (vec![P2160, P1080], To1080),
+            (vec![P2160, P1440, P1080], To720),
+            (vec![P2160, P1440, P1080, P720], To720),
+            (vec![P2160, P1440, P1080, P720, P576], To720),
+            (Resolution::ALL.to_vec(), To720),
+        ] {
+            assert_eq!(never_on(&ruled_out).limit(), limit, "{ruled_out:?}");
+        }
+    }
+
+    /// Rule 26: the resolutions between the limit the points stand for and the one an older build was
+    /// given follow the new one, and the points, the step and every other "Never" stay.
+    #[test]
+    fn a_limit_that_is_turned_takes_the_resolutions_between_with_it() {
+        use MaxResolution::{P1080 as To1080, P2160 as To2160, P720 as To720};
+        use Resolution::*;
+        for (was, to, becomes) in [
+            // Raised: none up to the new one.
+            (vec![P2160, P1440], To2160, vec![]),
+            (vec![P2160, P1440, P1080], To1080, vec![P2160, P1440]),
+            (vec![P2160, P1440, P720, P480], To2160, vec![P720, P480]),
+            (vec![P2160, P1080], To2160, vec![P1080]),
+            // Raised past resolutions below the lowest limit there is.
+            (
+                vec![P2160, P1440, P1080, P720, P576],
+                To1080,
+                vec![P2160, P1440],
+            ),
+            // Lowered: "Never" above the new one.
+            (vec![], To1080, vec![P2160, P1440]),
+            (vec![P480], To720, vec![P2160, P1440, P1080, P480]),
+            (vec![P2160], To720, vec![P2160, P1440, P1080]),
+            (vec![P720], To720, vec![P2160, P1440, P1080, P720]),
+            // The new limit itself is allowed.
+            (vec![P1080, P720], To1080, vec![P2160, P1440, P720]),
+        ] {
+            let mut points = never_on(&was);
+            points.p1440.points = -7;
+            points.hevc.never = true;
+            points.step = 45;
+            points.turn_limit(to);
+            assert_eq!(ruled_out_in(&points), becomes, "{was:?} to {to:?}");
+            let kept = (points.p1440.points, points.hevc.never, points.step);
+            assert_eq!(kept, (-7, true, 45), "{was:?} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_turned_is_the_one_the_points_stand_for() {
+        for ruled_out in every_set_of_resolutions() {
+            let was = never_on(&ruled_out);
+            for (to, _) in crate::config::MAX_RESOLUTION_WORDS {
+                let mut points = was.clone();
+                points.turn_limit(to);
+                assert_eq!(points.limit(), to, "{ruled_out:?} to {to:?}");
+                if was.limit() == to {
+                    assert_eq!(points, was, "{ruled_out:?}: nothing is turned");
+                }
+            }
         }
     }
 
@@ -1127,7 +1243,7 @@ mod tests {
         let p = Points {
             hevc: kind(15),
             h264: kind(-5),
-            ..Points::default()
+            ..all_allowed()
         };
         let kinds = Kinds {
             resolution: Some(Resolution::P1080),
@@ -1143,7 +1259,7 @@ mod tests {
         let p = Points {
             sdr: kind(7),
             hlg: kind(-30),
-            ..Points::default()
+            ..all_allowed()
         };
         let kinds = Kinds {
             resolution: Some(Resolution::P1080),
@@ -1158,7 +1274,7 @@ mod tests {
     fn an_unknown_source_counts_as_the_lowest_in_every_other_row() {
         let p = Points {
             dolby_vision_only: kind(-500),
-            ..Points::default()
+            ..all_allowed()
         };
         let kinds = Kinds {
             resolution: Some(Resolution::P1080),
@@ -1174,7 +1290,7 @@ mod tests {
     fn an_unknown_resolution_does_too() {
         let p = Points {
             dolby_vision_only: kind(-500),
-            ..Points::default()
+            ..all_allowed()
         };
         let kinds = Kinds {
             resolution: None,
@@ -1216,7 +1332,7 @@ mod tests {
             av1: never(),
             sdr: never(),
             dolby_vision_only: never(),
-            ..Points::default()
+            ..all_allowed()
         };
         // A name that says nothing is not ruled out, though it counts as SDR and as the lowest.
         assert_eq!(p.ruled_out(&Kinds::default()), None);
@@ -1323,7 +1439,7 @@ mod tests {
         let p = Points {
             h264: kind(-5),
             sdr: kind(7),
-            ..Points::default()
+            ..all_allowed()
         };
         // A kind nothing says has no name, and the points it counts as.
         assert_eq!(
@@ -1395,12 +1511,9 @@ mod tests {
         }
     }
 
-    /// The preferences DMM starts with, with 1080p the highest resolution.
+    /// The preferences DMM starts with, with 2160p and 1440p on "Never".
     fn prefs() -> QualityPrefs {
-        QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P1080,
-            ..crate::config::AcquisitionConfig::default().prefs
-        }
+        crate::config::AcquisitionConfig::default().prefs
     }
 
     fn q(resolution: u16, source_tier: i64) -> QualitySummary {
@@ -1443,19 +1556,15 @@ mod tests {
         })
     }
 
-    /// The preferences with `points`, and no resolution too high.
+    /// The preferences with `points`.
     fn with(points: Points) -> QualityPrefs {
-        QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P2160,
-            points,
-            ..prefs()
-        }
+        QualityPrefs { points, ..prefs() }
     }
 
     /// Rules 4 and 18.
     #[test]
     fn each_better_source_replaces_a_copy_of_the_same_codec() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         for codec in [Codec::H264, Codec::Hevc] {
             for (better, worse) in Source::ALL.iter().zip(&Source::ALL[1..]) {
                 let (better, worse) = (at_1080p(*better, codec), at_1080p(*worse, codec));
@@ -1473,7 +1582,7 @@ mod tests {
     #[test]
     fn hevc_alone_replaces_nothing() {
         for hdr in [false, true] {
-            let prefs = with(Points::seeded(true, hdr));
+            let prefs = with(Points::seeded(true, hdr, MaxResolution::P2160));
             for source in Source::ALL {
                 let hevc = QualitySummary {
                     picture: Some(Picture::Hdr10),
@@ -1487,7 +1596,7 @@ mod tests {
         // An admin who wants HEVC first gives it 35.
         let prefs = with(Points {
             hevc: kind(35),
-            ..Points::default()
+            ..all_allowed()
         });
         assert_eq!(
             improvement(
@@ -1502,7 +1611,7 @@ mod tests {
     /// Rule 4: the 20 points from BluRay to Remux are 5 against HEVC.
     #[test]
     fn h264_of_the_next_source_does_not_replace_hevc() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         for (better, worse) in [(Source::Remux, Source::BluRay), (Source::Web, Source::Hdtv)] {
             let (h264, hevc) = (at_1080p(better, Codec::H264), at_1080p(worse, Codec::Hevc));
             assert!(rank(Some(&h264), &prefs) > rank(Some(&hevc), &prefs));
@@ -1519,7 +1628,7 @@ mod tests {
             .filter_map(|k| Some((k.resolution?, copy(k))))
             .collect();
         for hdr in [false, true] {
-            let prefs = with(Points::seeded(true, hdr));
+            let prefs = with(Points::seeded(true, hdr, MaxResolution::P2160));
             for (higher, cur) in &every {
                 for (lower, cand) in every.iter().filter(|(r, _)| r > higher) {
                     assert_eq!(
@@ -1536,7 +1645,7 @@ mod tests {
     /// Rules 7, 20 and 21.
     #[test]
     fn an_unknown_copy_gives_way_to_a_known_one_of_equal_points() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         let unknown = QualitySummary {
             source_tier: 0,
             ..at_1080p(Source::Web, Codec::Hevc)
@@ -1552,7 +1661,7 @@ mod tests {
     /// Rule 7. An unknown copy also keeps its resolution from a known one of a lower.
     #[test]
     fn an_unknown_release_replaces_no_known_copy() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         let no_source = QualitySummary {
             source_tier: 0,
             ..at_1080p(Source::Web, Codec::Hevc)
@@ -1569,7 +1678,7 @@ mod tests {
             remux: kind(9_000),
             bluray: kind(9_000),
             web: kind(9_000),
-            ..Points::default()
+            ..all_allowed()
         });
         assert_eq!(improvement(&known, &no_source, &prefs), Improvement::None);
     }
@@ -1638,7 +1747,7 @@ mod tests {
         assert!(upgrades > 100_000, "{upgrades}");
     }
 
-    /// Rule 19, above the highest resolution too.
+    /// Rule 19, for a copy of a resolution on "Never" too.
     #[test]
     fn a_copy_not_read_for_its_picture_is_never_replaced() {
         let best = copy(Kinds {
@@ -1659,38 +1768,38 @@ mod tests {
         }
     }
 
-    /// Rule 26: the highest resolution limits the release alone. A copy above it is improved on as
-    /// the same copy is where the limit is as high, by any release within the lower one.
+    /// Rules 22 and 26: a resolution on "Never" is ruled out as any kind is. No release of it is
+    /// taken, a copy of it gives way to any other release, and a copy of an allowed one is judged as
+    /// though nothing were on "Never".
     #[test]
-    fn a_copy_above_the_highest_resolution_is_compared_by_its_points() {
-        let never_2160 = Points {
-            p2160: never(),
-            ..Points::default()
-        };
+    fn a_copy_of_a_resolution_on_never_gives_way_to_any_release_that_is_not() {
         let lower_first = Points {
             p2160: kind(900),
-            ..Points::default()
+            ..all_allowed()
         };
-        for points in [Points::default(), never_2160, lower_first] {
+        for points in [all_allowed(), lower_first] {
             let high = with(points);
-            let low = QualityPrefs {
-                max_resolution: crate::config::MaxResolution::P1080,
-                ..high.clone()
+            let mut low = high.clone();
+            low.points.turn_limit(MaxResolution::P1080);
+            let is_never = |q: &QualitySummary| {
+                (q.kinds().resolution).is_some_and(|of| low.points.is_never(AKind::Resolution(of)))
             };
             for cur in every_kinds().into_iter().map(copy) {
                 for cand in every_kinds().into_iter().map(copy).step_by(7) {
-                    let expected = if is_above(&cand, 1080) {
+                    let expected = if is_never(&cand) {
                         Improvement::None
+                    } else if is_never(&cur) {
+                        Improvement::Upgrade
                     } else {
                         improvement(&cur, &cand, &high)
                     };
                     assert_eq!(improvement(&cur, &cand, &low), expected, "{cur:?} {cand:?}");
-                    assert_eq!(rank(Some(&cur), &low), rank(Some(&cur), &high));
                 }
             }
         }
+        // Taken off "Never", 2160p is compared by its points.
         let (above, remux) = (q(2160, 3_000), q(1080, 8_000));
-        let mut prefs = prefs();
+        let mut prefs = with(all_allowed());
         assert_eq!(improvement(&above, &remux, &prefs), Improvement::None);
         prefs.points.p2160 = kind(900);
         assert_eq!(improvement(&above, &remux, &prefs), Improvement::Upgrade);
@@ -1702,7 +1811,7 @@ mod tests {
     /// Rule 19: a swap of a film deletes each of its copies, so it waits for all of them.
     #[test]
     fn one_unread_copy_of_a_film_holds_back_the_swap_that_would_delete_it() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         let read = at_1080p(Source::Web, Codec::H264);
         let unread = QualitySummary {
             kinds_due: true,
@@ -1724,6 +1833,7 @@ mod tests {
 
     #[test]
     fn a_slot_moves_to_a_higher_rank_and_off_a_checked_copy_only_for_the_resolution() {
+        let prefs = || with(all_allowed());
         let takes =
             |new: &QualitySummary, cur: &QualitySummary| takes_slot(Some(new), Some(cur), &prefs());
         let web = q(1080, 3_000);
@@ -1757,8 +1867,8 @@ mod tests {
 
     /// Ruling 37: over all pairs of these copies, a copy makes another redundant exactly when a
     /// slot would leave the other for it or the two are of equal rank, so dedup never deletes the
-    /// copy a slot stays on. That holds for the starting points, with 720p worth the most, and with
-    /// Remux ruled out.
+    /// copy a slot stays on. That holds for the starting points, with no resolution on "Never", with
+    /// 720p worth the most, and with Remux ruled out.
     #[test]
     fn a_copy_makes_another_redundant_only_where_a_slot_would_leave_it() {
         let mut copies = Vec::new();
@@ -1778,13 +1888,14 @@ mod tests {
         };
         for points in [
             Points::default(),
+            all_allowed(),
             Points {
                 p720: kind(3_000),
-                ..Points::default()
+                ..all_allowed()
             },
             Points {
                 remux: never(80),
-                ..Points::default()
+                ..all_allowed()
             },
         ] {
             let prefs = with(points);
@@ -1853,7 +1964,7 @@ mod tests {
                 points: 9_000,
                 never: true,
             },
-            ..Points::default()
+            ..all_allowed()
         });
         let remux = q(2160, 8_000);
         let nothing_known = unchecked(q(0, 0));
@@ -1865,7 +1976,7 @@ mod tests {
 
         let lower_first = with(Points {
             p1080: kind(3_000),
-            ..Points::default()
+            ..all_allowed()
         });
         let (full_hd, uhd) = (q(1080, 3_000), q(2160, 8_000));
         assert!(takes_slot(
@@ -1888,7 +1999,7 @@ mod tests {
                 points: 5_000,
                 never: true,
             },
-            ..Points::default()
+            ..all_allowed()
         });
         let dolby_vision = QualitySummary {
             picture: Some(Picture::DolbyVisionOnly),
@@ -1903,15 +2014,13 @@ mod tests {
         // Beside another copy that one sets the bar.
         let copies = [(Some(dolby_vision.clone()), 0), (Some(sd.clone()), 1)];
         assert_eq!(bar(&prefs, copies).unwrap().1, 1);
-        // Above the highest resolution too (rule 26).
+        // With its resolution ruled out too (rule 26).
         let above = QualitySummary {
             resolution: 2160,
             ..dolby_vision.clone()
         };
-        let prefs = QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P1080,
-            ..prefs
-        };
+        let mut prefs = prefs;
+        prefs.points.turn_limit(MaxResolution::P1080);
         assert_eq!(improvement(&above, &sd, &prefs), Improvement::Upgrade);
         assert_eq!(
             improvement(&above, &dolby_vision, &prefs),
@@ -1920,10 +2029,10 @@ mod tests {
     }
 
     /// Rules 19 and 22: a copy ruled out by its name is taken for one only once its file was read.
-    /// Until then it neither asks for a visit nor counts as a stopgap.
+    /// Until then it asks for no visit.
     #[test]
     fn a_copy_not_read_yet_is_not_ruled_out_yet() {
-        let mut prefs = with(Points::default());
+        let mut prefs = with(all_allowed());
         prefs.points.bluray.never = true;
         let read = at_1080p(Source::BluRay, Codec::H264);
         assert!(is_ruled_out(&read, &prefs));
@@ -1935,59 +2044,8 @@ mod tests {
         assert!(!is_ruled_out(&at_1080p(Source::Web, Codec::H264), &prefs));
     }
 
-    /// Whatever the points, no release within the highest resolution and of no ruled-out kind ranks
-    /// above [`best_to_be_had`], one that leaves a part of its name out included, and it is such a
-    /// release itself.
-    #[test]
-    fn no_release_that_may_be_taken_ranks_above_the_best_to_be_had() {
-        fn or_none<T: Copy>(all: &[T]) -> Vec<Option<T>> {
-            all.iter().copied().map(Some).chain([None]).collect()
-        }
-        let mut releases = Vec::new();
-        for resolution in or_none(&Resolution::ALL) {
-            for source in or_none(&Source::ALL) {
-                for codec in or_none(&Codec::ALL) {
-                    for picture in or_none(&Picture::ALL) {
-                        let height = resolution.map_or(0, Resolution::height);
-                        releases.push(QualitySummary {
-                            codec,
-                            picture,
-                            ..q(height, source.map_or(0, Source::tier))
-                        });
-                    }
-                }
-            }
-        }
-        let changes: [fn(&mut QualityPrefs); 5] = [
-            |_| {},
-            |p| p.points.p1080.never = true,
-            |p| p.points.remux.points = -500,
-            |p| {
-                p.points.p480.points = 3_000;
-                p.points.hevc.never = true;
-                p.points.another.points = 40;
-            },
-            |p| {
-                p.max_resolution = crate::config::MaxResolution::P720;
-                p.points.p720.points = p.points.p480.points;
-                p.points.sdr.points = 7;
-                p.points.web.never = true;
-            },
-        ];
-        for (case, change) in changes.into_iter().enumerate() {
-            let mut prefs = prefs();
-            change(&mut prefs);
-            let best = best_to_be_had(&prefs);
-            assert!(may_be_taken(&best, &prefs), "case {case}: {best:?}");
-            for release in releases.iter().filter(|r| may_be_taken(r, &prefs)) {
-                let ranks = (rank(Some(release), &prefs), rank(Some(&best), &prefs));
-                assert!(ranks.0 <= ranks.1, "case {case}: {release:?} over {best:?}");
-            }
-        }
-    }
-
-    /// Rule 15 and ruling 12: the size of the image counts like a name's resolution, the check
-    /// against the highest resolution included.
+    /// Rule 15 and ruling 12: the size of the image counts like a name's resolution, "Never"
+    /// included. A height a name gives has the kind of the resolution below it (ruling 164).
     #[test]
     fn the_size_of_the_image_counts_in_every_comparison() {
         let of_the_image = |resolution| QualitySummary {
@@ -1999,38 +2057,39 @@ mod tests {
             of_the_image(Resolution::P720),
         );
         let remux = q(1080, 8_000);
-        assert!(is_above(&above, 1080));
-        assert!(!is_above(&within, 1080));
-        // A height a name gives counts as it is, whatever resolution has its points.
-        for (height, highest, expected) in [
-            (1072, 1080, false),
-            (1080, 1080, false),
-            (1088, 1080, true),
-            (1200, 1080, true),
-            (1200, 2160, false),
-            (4320, 2160, true),
+        assert!(is_ruled_out(&above, &prefs()) && !may_be_taken(&above, &prefs()));
+        assert!(!is_ruled_out(&within, &prefs()) && may_be_taken(&within, &prefs()));
+        for (height, highest, never) in [
+            (1072, MaxResolution::P1080, false),
+            (1080, MaxResolution::P1080, false),
+            (1088, MaxResolution::P1080, false),
+            (1200, MaxResolution::P1080, false),
+            (1200, MaxResolution::P720, true),
+            (1440, MaxResolution::P1080, true),
+            (4320, MaxResolution::P1080, true),
+            (4320, MaxResolution::P2160, false),
         ] {
-            let above = is_above(&q(height, 3_000), highest);
-            assert_eq!(above, expected, "{height} and {highest}");
+            let mut prefs = prefs();
+            prefs.points.turn_limit(highest);
+            let ruled_out = is_ruled_out(&q(height, 3_000), &prefs);
+            assert_eq!(ruled_out, never, "{height} and {highest:?}");
         }
-        assert_eq!(improvement(&above, &remux, &prefs()), Improvement::None);
+        assert_eq!(improvement(&above, &remux, &prefs()), Improvement::Upgrade);
         assert_eq!(improvement(&remux, &above, &prefs()), Improvement::None);
         assert_eq!(improvement(&within, &remux, &prefs()), Improvement::Upgrade);
         assert_eq!(
             rank(Some(&within), &prefs()),
             rank(Some(&q(720, 3_000)), &prefs())
         );
-        assert_eq!(
-            bar(&prefs(), [(Some(within), 0), (Some(above), 1)])
-                .unwrap()
-                .1,
-            1
-        );
+        // Off "Never" the image's 2160p sets the bar, and on it the 720p copy does.
+        let copies = [(Some(within), 0), (Some(above), 1)];
+        assert_eq!(bar(&with(all_allowed()), copies.clone()).unwrap().1, 1);
+        assert_eq!(bar(&prefs(), copies).unwrap().1, 0);
     }
 
     /// Ruling 43 of the points plan: a copy sets no bar where it ranks above the best checked copy
     /// and could not take the slot from it. A copy of more points for its resolution, one beside no
-    /// checked copy, a lesser one, one still to be read and one above the highest resolution are
+    /// checked copy, a lesser one, one still to be read and one of a resolution on "Never" are
     /// judged as before.
     #[test]
     fn a_copy_that_could_not_take_the_slot_from_a_checked_one_sets_no_bar() {
@@ -2066,7 +2125,7 @@ mod tests {
                 [false, false],
             ),
             (
-                "one above the highest resolution",
+                "one of a resolution on Never",
                 vec![hdtv, unchecked(q(2160, 8_000))],
                 [false, false],
             ),
@@ -2102,10 +2161,11 @@ mod tests {
             (vec![Some(q(720, 0)), Some(q(720, 0))], Some(0)),
             // A checked copy before an unchecked one of its points.
             (vec![known(1080).map(unchecked), known(1080)], Some(1)),
-            // The highest resolution, 1080p here, plays no part (rule 26).
-            (vec![known(720), Some(q(2160, 8_000))], Some(1)),
-            (vec![None, Some(q(1080, 0)), Some(q(2160, 8_000))], Some(2)),
-            (vec![None, Some(q(2160, 8_000))], Some(1)),
+            // One of a resolution on "Never", as 1440p and 2160p are here, only beside no other
+            // (rules 22 and 26).
+            (vec![known(720), Some(q(2160, 8_000))], Some(0)),
+            (vec![None, Some(q(1080, 0)), Some(q(2160, 8_000))], Some(1)),
+            (vec![None, Some(q(2160, 8_000))], Some(0)),
             (vec![Some(q(1440, 8_000)), Some(q(2160, 1_000))], Some(1)),
         ] {
             assert_eq!(bar_of(&copies), at, "{copies:?}");
@@ -2128,7 +2188,7 @@ mod tests {
     /// Rule 23: into a pack for a loss of less than the step, and out of one for the whole step.
     #[test]
     fn an_episode_joins_a_pack_for_less_than_the_step_and_leaves_it_for_the_step() {
-        let prefs = with(Points::default());
+        let prefs = with(all_allowed());
         let served = at_1080p(Source::BluRay, Codec::H264);
         let hevc = |source| at_1080p(source, Codec::Hevc);
         for (new, joins, leaves) in [
@@ -2160,7 +2220,7 @@ mod tests {
 
     /// Rules 19, 22, 23 and 26 at the pack.
     #[test]
-    fn a_pack_takes_no_unread_episode_and_one_above_the_limit_by_its_points() {
+    fn a_pack_takes_no_unread_episode_and_any_of_a_resolution_on_never() {
         let step_more = q(1080, 8_000);
         let web = q(1080, 3_000);
         assert!(may_gather(&step_more, &web, &prefs()));
@@ -2171,9 +2231,11 @@ mod tests {
         assert!(!may_gather(&step_more, &due(&web), &prefs()));
         assert!(!may_gather(&due(&step_more), &web, &prefs()));
         assert!(!may_split(&step_more, &due(&web), &prefs()));
-        // A copy above the highest resolution goes where the pack has the points.
-        assert!(!may_gather(&step_more, &q(2160, 3_000), &prefs()));
-        let mut lower_first = prefs();
+        // A copy of a resolution on "Never" goes into any pack, and off it where the pack has the
+        // points.
+        assert!(may_gather(&step_more, &q(2160, 3_000), &prefs()));
+        let mut lower_first = with(all_allowed());
+        assert!(!may_gather(&step_more, &q(2160, 3_000), &lower_first));
         lower_first.points.p1080 = kind(3_000);
         assert!(may_gather(&web, &q(2160, 3_000), &lower_first));
         let mut never_web = prefs();

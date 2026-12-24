@@ -134,9 +134,9 @@ impl ReleaseInfo {
 // framerate-glued token like "2160p60"/"1080p50" is still recognised as its base resolution.
 // There is NO trailing word-boundary: a token glued to a following letter/bit-depth marker
 // ("2160p10bit"/"2160pHDR"/"2160pHEVC") must still read as its base resolution, because
-// `hard_filter` lets a `resolution: None` release THROUGH, silently bypassing the
-// `MAX_RESOLUTION` hard-filter. A `\b` there (the prior form) made those tokens match nothing →
-// over-ceiling bypass. The LEADING `\b` is kept (rejecting "x2160p"), and only a literal `\d{3,4}p`
+// `hard_filter` lets a `resolution: None` release THROUGH, silently bypassing a "Never" on its
+// resolution. A `\b` there (the prior form) made those tokens match nothing → fetched all the same.
+// The LEADING `\b` is kept (rejecting "x2160p"), and only a literal `\d{3,4}p`
 // run is matched, so a glued suffix can only turn a would-be-`None` into the correct base
 // resolution — never mis-tag a non-resolution token (no real release name has such a token). The
 // `regex` crate has no lookahead, so this boundary-free form is the portable fix.
@@ -475,8 +475,8 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
     let text = format!("{}\n{}", c.name, c.description);
     // The regex crate's `\b` counts `_` as a word character, so in an underscore-separated name
     // (`Movie_2019_2160p_UHD_BluRay_x265`) every `\b`-bounded matcher below (the resolution, the cam
-    // and source tags, the language words) would read nothing, and a missing resolution passes the
-    // `MAX_RESOLUTION` ceiling. They read `tags`, the text with `_` mapped to `.` (as
+    // and source tags, the language words) would read nothing, and a missing resolution passes a
+    // "Never" on the one it leaves out. They read `tags`, the text with `_` mapped to `.` (as
     // `vfs::is_video_file` does). It has the same length, so match offsets stay valid. The size, the
     // seeders and the cached marker still read the original `text`.
     let tags = text.replace('_', ".");
@@ -867,7 +867,6 @@ static LANG_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) enum HardFilter {
     /// A cam, telesync, telecine, screener, R5 or workprint.
     Cam,
-    AboveMaxResolution(u16),
     /// An admin gave this kind "Never".
     RuledOut(AKind),
     /// The debrid service does not hold it ready and nobody shares it, so it cannot be fetched.
@@ -875,13 +874,11 @@ pub(crate) enum HardFilter {
 }
 
 /// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
-/// or says nothing of a kind, is not dropped for it: many good releases leave it out.
+/// or says nothing of a kind, is not dropped for it: many good releases leave it out. A resolution
+/// known only from the size of the image of a file read before drops it too.
 pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
-    let quality = QualitySummary::of_candidate(r);
     if r.source == Source::Cam {
         Some(HardFilter::Cam)
-    } else if crate::points::is_above(&quality, prefs.max_resolution.height()) {
-        Some(HardFilter::AboveMaxResolution(quality.resolution))
     } else if let Some(kind) = prefs.points.ruled_out(&r.kinds()) {
         Some(HardFilter::RuledOut(kind))
     } else if not_ready_no_seeders(r) {
@@ -896,15 +893,11 @@ fn not_ready_no_seeders(r: &ReleaseInfo) -> bool {
     !r.cached && r.seeders == Some(0)
 }
 
-/// Whether only what an admin set drops `r` under `prefs`, the resolution cap, "Never" for one of
-/// its kinds, or both: it is no camera recording, and is ready or shared. Such a release is the one
-/// an admin may pick anyway (rule 17 of the numbering design, rule 32 of the points design). A
-/// release above 2160p, the highest cap, is dropped by the cap under every cap.
+/// Whether only what an admin set drops `r` under `prefs`, "Never" for one of its kinds: it is no
+/// camera recording, and is ready or shared. Such a release is the one an admin may pick anyway
+/// (rule 32 of the points design).
 pub(crate) fn dropped_by_settings_alone(r: &ReleaseInfo, prefs: &QualityPrefs) -> bool {
-    matches!(
-        hard_filter(r, prefs),
-        Some(HardFilter::AboveMaxResolution(_) | HardFilter::RuledOut(_))
-    ) && !not_ready_no_seeders(r)
+    matches!(hard_filter(r, prefs), Some(HardFilter::RuledOut(_))) && !not_ready_no_seeders(r)
 }
 
 /// What decides between two releases of equal points and an equally known source (rule 11 of the
@@ -1287,7 +1280,7 @@ impl QualitySummary {
     }
 
     /// The quality of a release or a file by its names, whatever would keep it from being fetched
-    /// ([`hard_filter`]): a file above the highest resolution keeps its own, so that it is never
+    /// ([`hard_filter`]): a file of a resolution on "Never" keeps its own, so that it is never
     /// mistaken for one nothing is known of. A cam and an untagged source have tier 0. Always
     /// `unverified: false`: the caller sets the flag from the probe verdict once the file has been
     /// checked, or could not be. What a record keeps of a fetched release, whose files are each
@@ -1366,11 +1359,17 @@ mod tests {
 
     fn prefs() -> QualityPrefs {
         QualityPrefs {
-            max_resolution: MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
             points: Default::default(),
         }
+    }
+
+    /// [`prefs`] with no resolution on "Never".
+    fn all_allowed() -> QualityPrefs {
+        let mut prefs = prefs();
+        prefs.points.turn_limit(MaxResolution::P2160);
+        prefs
     }
 
     /// A release's place in the order, `None` for one a hard filter drops.
@@ -1436,7 +1435,7 @@ mod tests {
 
     /// The regex crate's `\b` counts `_` as a word character, so the separator-bounded tag
     /// matchers read nothing in an underscore-separated name: no resolution (which lets a release
-    /// through the `MAX_RESOLUTION` ceiling), no cam source (past the cam floor), no language. A
+    /// past a "Never" on its own), no cam source (past the cam floor), no language. A
     /// name line without its own quality label (another addon than Torrentio) relies on them.
     #[test]
     fn underscore_separated_tags_are_read() {
@@ -1514,10 +1513,10 @@ mod tests {
     }
 
     #[test]
-    fn framerate_suffixed_resolution_is_still_parsed_and_ceiling_filtered() {
-        // A framerate-glued resolution token ("2160p60") must still be read as 2160 so the
-        // MAX_RESOLUTION hard-filter can exclude it — otherwise `resolution: None` lets an
-        // over-ceiling 4K release through the ceiling check (see `score`). The clean Torrentio
+    fn framerate_suffixed_resolution_is_still_parsed_and_filtered() {
+        // A framerate-glued resolution token ("2160p60") must still be read as 2160 so "Never" on
+        // 2160p can exclude it — otherwise `resolution: None` lets a 4K release through the hard
+        // filter (see `score`). The clean Torrentio
         // `name` line is deliberately omitted here so only the description-side token is available.
         let c = raw(
             "Torrentio",
@@ -1527,17 +1526,17 @@ mod tests {
         );
         let r = parse(&c);
         assert_eq!(r.resolution, Some(2160), "2160p60 must parse as 2160");
-        // Excluded at a 1080 ceiling.
+        // Excluded with 2160p on "Never".
         assert_eq!(score(&r, &prefs()), None);
     }
 
     #[test]
-    fn letter_glued_resolution_token_is_still_parsed_and_ceiling_filtered() {
+    fn letter_glued_resolution_token_is_still_parsed_and_filtered() {
         // A resolution token glued directly to a following bit-depth/HDR/codec marker
-        // ("2160p10bit", "2160pHDR", "2160pHEVC") must still read as 2160 so the MAX_RESOLUTION
-        // hard-filter can exclude it. The old trailing word-boundary made such tokens match nothing
-        // (`resolution: None`), and `score` lets a None-resolution release THROUGH the ceiling — the
-        // same over-ceiling bypass the framerate-suffix case fixed, but for a glued LETTER. The clean
+        // ("2160p10bit", "2160pHDR", "2160pHEVC") must still read as 2160 so "Never" on 2160p can
+        // exclude it. The old trailing word-boundary made such tokens match nothing
+        // (`resolution: None`), and `score` lets a None-resolution release THROUGH — the same
+        // bypass the framerate-suffix case fixed, but for a glued LETTER. The clean
         // Torrentio `name` line is omitted so only the glued description-side token is available.
         for token in ["2160p10bit", "2160pHDR", "2160pHEVC"] {
             let c = raw(
@@ -1551,7 +1550,7 @@ mod tests {
             assert_eq!(
                 score(&r, &prefs()),
                 None,
-                "{token} must be excluded at a 1080 ceiling"
+                "{token} must be excluded with 2160p on Never"
             );
         }
     }
@@ -1643,8 +1642,7 @@ mod tests {
     /// are far more, or a release that is ready, still ranks above a tagged one.
     #[test]
     fn rank_keeps_resolution_and_cache_above_the_source_tie_break() {
-        let mut p = prefs();
-        p.max_resolution = MaxResolution::P2160;
+        let p = all_allowed();
         let untagged_2160 = parse(&raw("t", "Film.2160p.x264\nRD+", "h2160", Some("F.mkv")));
         let remux_1080 = parse(&raw(
             "t",
@@ -1685,8 +1683,7 @@ mod tests {
     /// languages comes after every one that does not, whatever its points.
     #[test]
     fn another_language_comes_last_among_the_ready() {
-        let mut p = prefs();
-        p.max_resolution = MaxResolution::P2160;
+        let mut p = all_allowed();
         p.audio = AudioReq::Lang("eng".to_string());
         let wrong_2160 = parse(&raw(
             "t",
@@ -2619,11 +2616,8 @@ mod tests {
     fn meaningful_upgrade_follows_the_points_no_flip_flop_no_cross_axis_strand() {
         use super::QualitySummary;
         use crate::points::{improvement, Improvement};
-        // A P2160 ceiling keeps every candidate here (up to 2160p) within it.
-        let prefs = QualityPrefs {
-            max_resolution: MaxResolution::P2160,
-            ..prefs()
-        };
+        // No candidate here (up to 2160p) is on "Never".
+        let prefs = all_allowed();
         // With the starting points a step of the resolution counts more than any source.
         let bluray_720 = QualitySummary {
             cached: true,
@@ -3352,15 +3346,15 @@ mod tests {
 
     #[test]
     fn score_passes_through_a_resolution_less_release() {
-        // A release with no parseable resolution token must still be SCORED (passed through the
-        // MAX_RESOLUTION ceiling), not excluded. Cached so the uncached-zero-seeder floor doesn't
-        // confound the ceiling behaviour under test.
+        // A release with no parseable resolution token must still be SCORED (rule 8 of the points
+        // design), not excluded. Cached so the uncached-zero-seeder floor doesn't confound the
+        // behaviour under test.
         let c = raw("x", "Movie.BluRay.x265-GRP\nRD+", "a", None);
         let r = parse(&c);
         assert_eq!(r.resolution, None, "no resolution token → None");
         assert!(
             score(&r, &prefs()).is_some(),
-            "a resolution-less release must still be scored, not excluded by the ceiling"
+            "a resolution-less release must still be scored, not excluded by a Never"
         );
     }
 
@@ -3370,11 +3364,8 @@ mod tests {
         // The flip-flop-prevention guarantee rests on the step. Two cached releases of EQUAL points
         // but another source or resolution must NOT be upgrades of each other, or the upgrade
         // engine would swap+prune forever each idle tick (churn + a torn-down stream).
-        // A P2160 ceiling keeps the resolution-jump candidate within it.
-        let mut prefs = QualityPrefs {
-            max_resolution: MaxResolution::P2160,
-            ..prefs()
-        };
+        // The candidate of a higher resolution is not on "Never".
+        let mut prefs = all_allowed();
         prefs.points.remux.points = prefs.points.web.points;
         prefs.points.p2160.points = prefs.points.p1080.points;
         let cur = QualitySummary {
@@ -3477,10 +3468,9 @@ mod tests {
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                points: Default::default(),
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
         fn cached(res: u16, tier: i64) -> QualitySummary {
@@ -3494,20 +3484,25 @@ mod tests {
         }
 
         #[test]
-        fn an_untagged_candidate_replaces_no_known_copy_above_the_ceiling() {
+        fn an_untagged_candidate_replaces_no_known_copy_but_one_on_never() {
             // With 1080p worth more than 2160p, a 1080p release replaces a known 2160p copy. One
-            // whose resolution nothing tags may be above the ceiling itself, and counts as the lowest
-            // (rule 7 of the points design), so it does not.
-            let mut p = prefs(MaxResolution::P1080);
+            // whose resolution nothing tags counts as the lowest (rule 7 of the points design), so
+            // it does not.
+            let mut p = prefs(MaxResolution::P2160);
             p.points.p2160.points = 900;
             let cur = cached(2160, 8_000);
             let untagged = cached(0, 6_000);
             assert_eq!(improvement(&cur, &untagged, &p), Improvement::None);
             let tagged = cached(1080, 6_000);
             assert_eq!(improvement(&cur, &tagged, &p), Improvement::Upgrade);
-            // With the starting points neither does (rule 26).
-            let p = prefs(MaxResolution::P1080);
+            // With DMM's points and nothing on "Never" neither does, and with 2160p on "Never" any
+            // release that is not ruled out does (rules 8, 22 and 26).
+            let p = prefs(MaxResolution::P2160);
             assert_eq!(improvement(&cur, &tagged, &p), Improvement::None);
+            let p = prefs(MaxResolution::P1080);
+            for new in [&tagged, &untagged] {
+                assert_eq!(improvement(&cur, new, &p), Improvement::Upgrade);
+            }
         }
 
         #[test]
@@ -3594,8 +3589,8 @@ mod tests {
 
         #[test]
         fn unverified_current_never_trades_resolution() {
-            // With the starting points an unverified copy, within the ceiling or above it, is never
-            // traded DOWN in resolution, even for a candidate of the best source.
+            // With DMM's points an unverified copy is never traded DOWN in resolution, even for a
+            // candidate of the best source, but for one of a resolution on "Never" (rule 22).
             let mut cur = cached(1080, 3_000);
             cur.unverified = true;
             let cand = cached(720, 8_000);
@@ -3607,8 +3602,12 @@ mod tests {
             let mut over = cached(2160, 8_000);
             over.unverified = true;
             assert_eq!(
-                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
+                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P2160)),
                 Improvement::None
+            );
+            assert_eq!(
+                improvement(&over, &cached(1080, 6_000), &prefs(MaxResolution::P1080)),
+                Improvement::Upgrade
             );
         }
 
@@ -3626,7 +3625,7 @@ mod tests {
     }
 
     #[cfg(test)]
-    mod bar_and_the_highest_resolution_tests {
+    mod bar_and_never_tests {
         use super::QualitySummary;
         use crate::config::{AudioReq, MaxResolution, QualityPrefs, SubReq};
         use crate::points::bar;
@@ -3639,10 +3638,9 @@ mod tests {
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                points: Default::default(),
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
 
@@ -3657,22 +3655,21 @@ mod tests {
         }
 
         #[test]
-        fn a_copy_at_the_ceiling_is_within_it() {
+        fn two_copies_of_an_allowed_resolution_are_judged_by_their_source() {
             let copies = [cached(1080, 3_000), cached(1080, 6_000)];
             assert_eq!(bar_of(&copies, &prefs(MaxResolution::P1080)), 1);
-            // At the ceiling exactly is still "within".
             assert_eq!(bar_of(&copies, &prefs(MaxResolution::P2160)), 1);
         }
 
         #[test]
-        fn a_copy_above_the_ceiling_sets_the_bar_by_its_points() {
-            let over = cached(2160, 3_000); // 4K WEB, ceiling 1080
-            let p = prefs(MaxResolution::P1080);
+        fn a_copy_of_a_higher_resolution_sets_the_bar_by_its_points_unless_it_is_on_never() {
+            let over = cached(2160, 3_000); // 4K WEB
+            let p = prefs(MaxResolution::P2160);
             let mut never = p.clone();
             never.points.p2160.never = true;
             let mut lower_first = p.clone();
             lower_first.points.p2160.points = 400;
-            // Comparators that are WITHIN the 1080 ceiling and cached:
+            // Comparators of an allowed resolution, cached:
             for within in [cached(1080, 8_000), cached(1080, 3_000), cached(480, 1_000)] {
                 let copies = [over.clone(), within.clone()];
                 assert_eq!(bar_of(&copies, &p), 0, "{within:?}");
@@ -3682,7 +3679,7 @@ mod tests {
         }
 
         #[test]
-        fn of_two_above_the_ceiling_the_one_with_more_points_sets_the_bar() {
+        fn of_two_of_resolutions_on_never_the_one_with_more_points_sets_the_bar() {
             let p = prefs(MaxResolution::P720);
             // The best of sources is on the higher resolution, and there on the lower one.
             for (more, less) in [(8_000, 0), (0, 8_000)] {
@@ -3697,8 +3694,7 @@ mod tests {
     }
 
     /// Unknown quality is LOW quality: a `None` summary, or one whose resolution or source tier is 0
-    /// (that axis untagged), ranks below every known quality of its resolution, above `MAX_RESOLUTION`
-    /// as within it.
+    /// (that axis untagged), ranks below every known quality of its resolution.
     #[cfg(test)]
     mod unknown_quality_tests {
         use super::{parse, QualitySummary, RawCandidate};
@@ -3706,15 +3702,14 @@ mod tests {
         use crate::points::{improvement, is_unknown_quality, Improvement};
 
         fn quality_rank(q: Option<&QualitySummary>) -> crate::points::Rank {
-            crate::points::rank(q, &prefs(MaxResolution::P1080))
+            crate::points::rank(q, &prefs(MaxResolution::P2160))
         }
 
         fn prefs(ceiling: MaxResolution) -> QualityPrefs {
             QualityPrefs {
-                max_resolution: ceiling,
                 audio: AudioReq::Original,
                 subtitle: SubReq::None,
-                points: Default::default(),
+                points: crate::points::Points::seeded(true, false, ceiling),
             }
         }
         fn q(res: u16, tier: i64) -> QualitySummary {
@@ -3767,11 +3762,11 @@ mod tests {
             );
             assert!(
                 quality_rank(Some(&q(2160, 3_000))) > quality_rank(Some(&q(1080, 8_000))),
-                "resolution dominates tier, and a copy above the ceiling is not ranked down for it"
+                "resolution dominates tier"
             );
             assert!(
                 quality_rank(Some(&q(2160, 0))) > quality_rank(Some(&q(1080, 8_000))),
-                "a copy above the ceiling keeps its resolution as a floor with an untagged tier"
+                "a 2160p copy keeps its resolution as a floor with an untagged tier"
             );
             let not_ready = QualitySummary {
                 cached: false,
@@ -3867,8 +3862,8 @@ mod tests {
         }
 
         #[test]
-        fn an_untagged_copy_above_the_ceiling_keeps_its_resolution_as_a_floor() {
-            let mut p = prefs(MaxResolution::P1080);
+        fn an_untagged_2160p_copy_keeps_its_resolution_as_a_floor() {
+            let mut p = prefs(MaxResolution::P2160);
             let over = q(2160, 0);
             assert_eq!(
                 improvement(&over, &q(1080, 6_000), &p),
@@ -4058,15 +4053,13 @@ mod tests {
         let preferences = [
             prefs(),
             QualityPrefs {
-                max_resolution: MaxResolution::P2160,
-                points: crate::points::Points::seeded(false, true),
+                points: crate::points::Points::seeded(false, true, MaxResolution::P2160),
                 ..prefs()
             },
             prefs().with_resolved_audio(Some("en"), &[]),
             QualityPrefs {
                 audio: AudioReq::Lang("ru".into()),
-                max_resolution: MaxResolution::P2160,
-                ..prefs()
+                ..all_allowed()
             },
             never,
         ];
@@ -4281,8 +4274,8 @@ mod tests {
         ));
         assert_eq!(hard_filter(&cam, &p), Some(HardFilter::Cam));
         let uhd = parse(&raw("Torrentio", "A.2160p.x265\nRD+", "h", None));
-        let above = Some(HardFilter::AboveMaxResolution(2160));
-        assert_eq!(hard_filter(&uhd, &p), above);
+        let ruled_out = |of| Some(HardFilter::RuledOut(AKind::Resolution(of)));
+        assert_eq!(hard_filter(&uhd, &p), ruled_out(Resolution::P2160));
         let dead = parse(&raw("Torrentio", "A.1080p.x265\n\u{1f464} 0", "h", None));
         assert_eq!(hard_filter(&dead, &p), Some(HardFilter::NotReadyNoSeeders));
         for r in [&cam, &uhd, &dead] {
@@ -4292,14 +4285,44 @@ mod tests {
         // the others would drop it (rule 32).
         let mut p = p;
         assert!(dropped_by_settings_alone(&uhd, &p));
-        p.points.p2160.never = true;
-        assert_eq!(hard_filter(&uhd, &p), above);
-        assert!(dropped_by_settings_alone(&uhd, &p));
         p.points.p1080.never = true;
-        let kind = AKind::Resolution(Resolution::P1080);
-        assert_eq!(hard_filter(&dead, &p), Some(HardFilter::RuledOut(kind)));
+        assert_eq!(hard_filter(&dead, &p), ruled_out(Resolution::P1080));
         for r in [&cam, &dead] {
             assert!(!dropped_by_settings_alone(r, &p));
+        }
+    }
+
+    /// Rules 15 and 26 of the points design: "Never" on a resolution drops a release that names a
+    /// height of that kind, and one whose name gives none and whose file, read before, shows it by
+    /// the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
+    #[test]
+    fn a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image() {
+        let filter = |r: &ReleaseInfo| hard_filter(r, &prefs());
+        let ruled_out = |of| Some(HardFilter::RuledOut(AKind::Resolution(of)));
+        for (height, expected) in [
+            ("4320p", ruled_out(Resolution::P2160)),
+            ("2160p", ruled_out(Resolution::P2160)),
+            ("4k", ruled_out(Resolution::P2160)),
+            ("1440p", ruled_out(Resolution::P1440)),
+            ("1200p", None),
+            ("1080p", None),
+            ("480p", None),
+        ] {
+            let r = parse(&raw("t", &format!("A.{height}.x265\nRD+"), "h", None));
+            assert_eq!(filter(&r), expected, "{height}");
+        }
+        let mut r = parse(&raw("t", "A.BluRay.x265\nRD+", "h", None));
+        assert_eq!(filter(&r), None, "nothing says its resolution");
+        for (of, expected) in [
+            (Resolution::P2160, ruled_out(Resolution::P2160)),
+            (Resolution::P1440, ruled_out(Resolution::P1440)),
+            (Resolution::P1080, None),
+        ] {
+            r.read = Some(QualitySummary {
+                image_resolution: Some(of),
+                ..QualitySummary::of(&r)
+            });
+            assert_eq!(filter(&r), expected, "an image of {of:?}");
         }
     }
 

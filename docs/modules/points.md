@@ -33,9 +33,14 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 ## The points
 
 `Points` holds a `Kind` for each of the 20 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
-`Points::default` is the table DMM starts with (rule 1), with a step of 20.
-`Points::seeded` is that table for a database whose switches HEVC and HDR stood as given: 0 for HEVC where it was off, and 4 for each HDR and Dolby Vision kind where HDR was on (rule 5).
+`Points::default` is the table DMM starts with (rule 1), with a step of 20 and with "Never" on 2160p and 1440p (rule 26).
+`Points::seeded` is that table for a database whose switches HEVC and HDR and whose highest resolution stood as given: 0 for HEVC where it was off, 4 for each HDR and Dolby Vision kind where HDR was on (rule 5), and "Never" on every resolution above the highest.
 `Points::switches` goes the other way and says how the two switches stand for some points, and `turn_switches` sets the points of a switch that an older build turned (`settings.md`).
+
+`Points::limit` says in the same way which highest resolution the points stand for: the greatest of 720p, 1080p and 2160p that is not above the highest allowed resolution, and 720p where that is lower or every resolution is on "Never" (`the_limit_is_the_greatest_not_above_what_is_allowed`).
+`Points::turn_limit` applies one that an older build turned.
+Nothing changes where the points stand for it already.
+Otherwise every resolution above the new one goes on "Never", those between the highest allowed one and the new one come off it, and the resolutions below keep what they have, a "Never" on 480p among them (`a_limit_that_is_turned_takes_the_resolutions_between_with_it`, `a_limit_that_is_turned_is_the_one_the_points_stand_for`).
 `KIND_FIELDS` names each kind as the record writes it, with its two fields in the Settings page's form.
 
 A kind has from -10,000 to 10,000 points and the step is from 1 to 10,000 (`KIND_LIMITS`, `STEP_LIMITS`).
@@ -60,7 +65,7 @@ A stated kind rules a copy out even when its resolution or source is not known.
 ## Comparing two copies
 
 Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
-All of them read the four kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, the check against `MAX_RESOLUTION` included (`the_size_of_the_image_counts_in_every_comparison`).
+All of them read the four kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, for a "Never" on a resolution too (`the_size_of_the_image_counts_in_every_comparison`).
 A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared or used as the key of an order anywhere else, or the points of a copy are taken there.
 Only `release.rs`, which ranks search results, takes a total too, and `releases.rs` the points of each kind, which the release list shows.
 A copy's page shows those of a file and the kind of it that is ruled out, and takes them from `shown_parts`, which nothing else may call.
@@ -76,7 +81,6 @@ The languages of a file, a kept file, a pick and a turned-away release come befo
 `rank` gives a copy its `Rank` among the copies of its film or episode, and the greater one serves.
 A `Rank` compares four things in this order: no kind of the copy is ruled out, its points, its resolution and source are both known, and its tracks were checked (rules 20 and 22).
 A copy with no recorded quality ranks as one of which nothing is known.
-The highest resolution plays no part in the rank.
 
 No resolution stands above another by itself, only by its points: an admin who gives 1080p more than 2160p has the 1080p copy served, kept and fetched (`a_lower_resolution_wins_when_the_points_say_so`).
 With the starting points no lower resolution ever wins, whatever the other kinds (`no_lower_resolution_wins_with_the_starting_points`).
@@ -108,17 +112,15 @@ The first line that applies decides:
 
 | The release or the copy | Answer |
 |---|---|
-| The release is not ready, still has to be read, is above the highest resolution or is of a ruled-out kind | `None` |
+| The release is not ready, still has to be read or is of a ruled-out kind | `None` |
 | The copy still has to be read | `None` |
 | The copy is of a ruled-out kind | `Upgrade` |
 | The release's resolution or source is not known | `None` |
 | The copy's resolution or source is not known, or its tracks were not checked | `Upgrade` for at least as many points |
 | Any other | `Upgrade` for at least the step more points |
 
-The first line alone is `may_be_taken`: a release it lets through replaces a pick made above the highest resolution, whatever the points (rule 12, `upgrade.md`).
-One whose resolution is not known does not, unless the size of its file's image is known and within the limit (ruling 102 of the points plan).
-`best_to_be_had` gives the quality none of those releases ranks above, which spares a search that could find nothing (`no_release_that_may_be_taken_ranks_above_the_best_to_be_had`).
-No line asks whether the copy is above the highest resolution (rule 26, `a_copy_above_the_highest_resolution_is_compared_by_its_points`).
+The first line alone is `may_be_taken`.
+A copy of a resolution on "Never" is of a ruled-out kind, so any release the first line lets through replaces it, one of a lower resolution or of none that is known too (rules 22 and 26, `a_copy_of_a_resolution_on_never_gives_way_to_any_release_that_is_not`).
 
 An `Upgrade` always has a greater rank than the copy it replaces, since the upgrade engine adopts only a release that passes its check (`every_improvement_ranks_higher`).
 No such swap is therefore undone by another one, by dedup or by a repoint.

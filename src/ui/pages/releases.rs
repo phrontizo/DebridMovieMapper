@@ -13,7 +13,7 @@ use super::{form_error, message, thousands};
 use crate::corrections::Away;
 use crate::languages::KindsFrom;
 use crate::picking::{self, NotPickable, PickRequest, PickScope, PickState, Requested};
-use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points, Resolution};
+use crate::points::{kind_words, part_words, AKind, Codec, Picture, Points};
 use crate::release::{HardFilter, Holds, Source};
 use crate::releases::{self, Facts, Line, Mark, Pick, ReleaseList, Unpickable, MOST_PASSED_OVER};
 use crate::scraper::MediaKind;
@@ -54,14 +54,9 @@ pub(crate) const RELEASES_ID: &str = "releases";
 /// The sentence of a release of several seasons (decision 23).
 const SEVERAL_SEASONS: &str = "This release holds several seasons, so it cannot be picked.";
 
-/// The sentence beside "Pick anyway": the copy is a stopgap the upgrade engine replaces once a
-/// release within the limit turns up (rule 20 of the episode numbering design), one of no
-/// ruled-out kind (rule 32 of the points design), or one that is both.
-const WITHIN_THE_LIMIT: &str = "DMM replaces it when a release within the limit turns up.";
+/// The sentence beside "Pick anyway" (rule 32 of the points design).
 const OF_AN_ALLOWED_KIND: &str = "DMM replaces it when a release of a kind you allow turns up.";
-const WITHIN_THE_LIMIT_AND_ALLOWED: &str =
-    "DMM replaces it when a release within the limit and of a kind you allow turns up.";
-/// In place of each of them while the upgrade engine is off.
+/// In place of it while the upgrade engine is off.
 const NOT_REPLACED: &str = "The upgrade engine is off, so DMM does not replace it.";
 
 /// The `did` of the page a change here leads back to, which says what it did.
@@ -531,7 +526,6 @@ async fn list(ctx: &Ctx, held: &Held<'_>, episode: Option<(u32, u32)>) -> Markup
         counts: &counts,
         pick_allowed: pick_allowed.is_ok(),
         turned,
-        limit: ctx.config.acquisition.prefs.max_resolution.height(),
         points: &ctx.config.acquisition.prefs.points,
         engine_on: ctx.config.upgrade.enabled(),
         line,
@@ -633,8 +627,6 @@ struct Drawn<'a> {
     counts: &'a HashMap<u32, usize>,
     pick_allowed: bool,
     turned: &'a TurnedAway,
-    /// The resolution cap set in Settings, as a height: 1080 for 1080p.
-    limit: u16,
     /// The points an admin set, for the kinds that are marked "Never".
     points: &'a Points,
     /// The upgrade engine is on, so a pick of a release the settings drop is replaced later.
@@ -648,11 +640,11 @@ struct Drawn<'a> {
 impl Drawn<'_> {
     /// The line (rules 3 to 8): its name, what it is, whether it is ready and its points, its
     /// marks, how it scored, and its buttons. A line a hard filter dropped is greyed. It has no
-    /// button unless only the resolution cap or a ruled-out kind drops it, when it offers "Pick
-    /// anyway" and "Never fetch this" (rule 17 of the episode numbering design, rule 32 of the
-    /// points design). One of a ruled-out kind is drawn as a ranked one is, with the kind among its
-    /// marks, since an admin can take "Never" off again (rule 31); any other names its filter in
-    /// place of its points and of how it scored. `choice` says whether it is DMM's choice.
+    /// button unless only a ruled-out kind drops it, when it offers "Pick anyway" and "Never fetch
+    /// this" (rule 32 of the points design). One of a ruled-out kind is drawn as a ranked one is,
+    /// with the kind among its marks, since an admin can take "Never" off again (rule 31); any other
+    /// names its filter in place of its points and of how it scored. `choice` says whether it is
+    /// DMM's choice.
     fn markup(&self, choice: bool) -> Markup {
         let id = self.name_id.as_str();
         let line = self.line;
@@ -664,7 +656,7 @@ impl Drawn<'_> {
             Some(_) => "release filtered",
             None => "release",
         };
-        let dropped = line.filter.and_then(|f| filter_words(f, self.limit));
+        let dropped = line.filter.and_then(filter_words);
         let scored = dropped.is_none();
         let offers = line.filter.is_none() || line.settings_alone;
         // A camera recording is never fetched whatever its kinds are, so it names none.
@@ -757,17 +749,12 @@ impl Drawn<'_> {
                             Pick::Plain => {
                                 button type="submit" aria-describedby=(id) { "Pick this release" }
                             },
-                            Pick::OverTheCap => {
-                                input type="hidden" name="over" value="1";
-                                button type="submit" aria-describedby=(id) { "Pick anyway" }
-                            },
                             Pick::RuledOut(_) => {
                                 button type="submit" aria-describedby=(id) { "Pick anyway" }
                             },
                         }
                     }
-                    @let ruled_out = self.line.ruled_out.is_some();
-                    @if let Some(when) = replaced_when(pick, ruled_out, self.engine_on) {
+                    @if let Some(when) = replaced_when(pick, self.engine_on) {
                         span.hint { (when) }
                     }
                 }
@@ -1016,36 +1003,22 @@ fn sources(n: u32) -> String {
     }
 }
 
-/// The filter that dropped a line (decision 17), a release above the cap naming its resolution, as
-/// the facts and the points do, and `limit`, the cap's (rule 18 of the episode numbering design).
-/// One named with a height just above the limit, such as 1200p, has the limit's own resolution, so
-/// it names none. None for a ruled-out kind, which stands among the line's marks.
-fn filter_words(filter: HardFilter, limit: u16) -> Option<String> {
+/// The filter that dropped a line (decision 17). None for a ruled-out kind, which stands among the
+/// line's marks.
+fn filter_words(filter: HardFilter) -> Option<&'static str> {
     match filter {
-        HardFilter::Cam => Some("A camera recording".to_string()),
-        HardFilter::AboveMaxResolution(height) => {
-            let above = Resolution::of(height).filter(|of_it| of_it.height() > limit);
-            Some(
-                match above.map(|of_it| kind_words(AKind::Resolution(of_it))) {
-                    Some(of_it) => format!("{of_it}, above the {limit}p limit set in Settings"),
-                    None => format!("Above the {limit}p limit set in Settings"),
-                },
-            )
-        }
+        HardFilter::Cam => Some("A camera recording"),
         HardFilter::RuledOut(_) => None,
-        HardFilter::NotReadyNoSeeders => Some("Not ready and no one shares it".to_string()),
+        HardFilter::NotReadyNoSeeders => Some("Not ready and no one shares it"),
     }
 }
 
-/// What the page says beside a line's `pick` of what becomes of the copy, `ruled_out` when a kind of
-/// the release is marked "Never"; none for a release that is ranked. With the upgrade engine off
-/// (`engine_on`) nothing replaces the copy.
-fn replaced_when(pick: Pick, ruled_out: bool, engine_on: bool) -> Option<&'static str> {
+/// What the page says beside a line's `pick` of what becomes of the copy; none for a release that is
+/// ranked. With the upgrade engine off (`engine_on`) nothing replaces the copy.
+fn replaced_when(pick: Pick, engine_on: bool) -> Option<&'static str> {
     match pick {
         Pick::Plain => None,
         _ if !engine_on => Some(NOT_REPLACED),
-        Pick::OverTheCap if ruled_out => Some(WITHIN_THE_LIMIT_AND_ALLOWED),
-        Pick::OverTheCap => Some(WITHIN_THE_LIMIT),
         Pick::RuledOut(_) => Some(OF_AN_ALLOWED_KIND),
     }
 }
@@ -1336,8 +1309,7 @@ fn scope_of(title: &(MediaType, u64), episode: Option<(u32, u32)>) -> PickScope 
 /// one turned away or moved away by a correction for what was searched, for a title that is
 /// leaving or only came along, or while a pick of the same film or episode is on its way is
 /// refused with 409 and records nothing. Before setup is finished the pick is recorded and waits
-/// (rule 34). `over=1`, which "Pick anyway" sends, records that the pick goes over the resolution
-/// limit (rule 17 of the numbering design); any other value of `over` answers 400.
+/// (rule 34). An `over`, which "Pick anyway" sent while there was a highest resolution, is not read.
 pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Response<Body> {
     if let Some(refused) = refuse_member(ctx) {
         return refused;
@@ -1372,13 +1344,6 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         .collect::<Option<Vec<String>>>()
     else {
         return malformed(ctx, &back);
-    };
-    // "Pick anyway" sends `over=1` (rule 19 of the episode numbering design); "Pick this release"
-    // sends none.
-    let over_the_cap = match form.get("over") {
-        None => false,
-        Some("1") => true,
-        Some(_) => return malformed(ctx, &back),
     };
     let not_picked = |text: &str| refused(ctx, StatusCode::CONFLICT, "Not picked", text, &back);
     if matches!(holds, Holds::Seasons(..)) {
@@ -1441,7 +1406,7 @@ pub(super) async fn pick(ctx: &Ctx, title: (MediaType, u64), form: &Form) -> Res
         state: PickState::Waiting,
         fetch_retakes: 0,
         check_put_off_at: None,
-        over_the_cap,
+        over_the_cap: false,
     };
     match picking::request(&ctx.app, req).await {
         Ok(Requested::Recorded) => {

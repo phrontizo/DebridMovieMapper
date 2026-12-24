@@ -60,9 +60,9 @@ The number is the one that build works out from what the record holds: 1,000,000
 With 0 there, going back to that build would let it replace a good copy with a worse one.
 This build does not read a stored score.
 
-`hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one above the highest resolution (`AboveMaxResolution`), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
-The second compares the height the name gives with the limit, so 1200p is above a limit of 1080p though it has the points of 1080p, and it does so for a release DMM read before too.
-Where the file's own name gives another height than the release's, that one is compared, so a file named 1080p in a release named 1200p is within the limit once it is read (`the_height_of_the_file_read_is_held_against_the_limit`).
+`hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
+A resolution is ruled out by its kind, so with 2160p on "Never" a release named 1200p counts as 1080p and stays, and one named 4320p counts as 2160p and is dropped (ruling 164 of the points plan).
+For a release DMM read before, the kind comes from the file: from its own name where that gives a resolution, or from the size of its image where no name gives one (`a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image`, and `the_resolution_of_the_file_read_is_held_against_never` in `languages.rs`).
 A release that states no resolution, source, codec or picture is not dropped for it (`a_release_of_unknown_kind_is_not`).
 For the first of them, the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
 
@@ -92,7 +92,7 @@ A separator-bounded `multi` tags the `mul` multi-audio wildcard **except** when 
 Known limitation: a title containing a language word (`The Italian Job`, `The Danish Girl`) tags it on every release of that title.
 A flag can name a subtitle language (a VOSTFR release shows 🇫🇷), so a mis-tagged release takes a ranking hit but stays acquirable.
 Two copies are compared in `points.rs`, by what their `QualitySummary` records (`points.md`, "Comparing two copies").
-`QualitySummary::of` asks no hard filter, so the quality of a file above the highest resolution keeps its resolution.
+`QualitySummary::of` asks no hard filter, so the quality of a file of a resolution on "Never" keeps its resolution.
 `QualitySummary::label` gives the short text the UI shows: a resolution (`4K` from 2160, `1080p`, `720p`, otherwise `SD`) followed by a source tier (`Remux` from 8000, `BluRay` from 6000, `WEB` from 3000, `HDTV` from 1000), such as `1080p BluRay`.
 A part that is not known is left out, and a summary with neither is `Unknown quality`.
 `Holds` says what a release holds of the title it was searched for, for the release list and a pick (`picking.md`): `Film`, `ThisEpisode`, `Season(n)`, `Seasons(first, last)`, which cannot be picked, or `Unknown`.
@@ -104,6 +104,5 @@ A pack of one of them alone is `Unknown`, and `part_of` gives the TMDB season it
 A pack of a season TMDB lists no episode of is `Unknown` with no `part_of`, whatever season TMDB has under that number (`a_season_tmdb_does_not_list_holds_nothing_known`).
 `ReleaseInfo::name` is the release's name as the release list shows it: the first line of the description, which is Torrentio's name of the release; when the description has none, the name of the file the result plays (`behaviorHints.filename`); and otherwise empty.
 The result's own `name` is the addon's label (`Torrentio\n4k`), which names no release, so it is never used.
-`dropped_by_settings_alone` says whether only what an admin set drops a release, the resolution cap, "Never" for one of its kinds, or both: it is no camera recording, and it is ready or shared.
+`dropped_by_settings_alone` says whether only a "Never" an admin set drops a release: it is no camera recording, and it is ready or shared.
 Such a release is the one an admin may pick anyway (`releases.md`).
-A release above 2160p, the highest cap, is dropped by the cap under every cap.

@@ -6,7 +6,7 @@ The design is `docs/superpowers/specs/2026-11-29-settings-page-design.md`, whose
 
 ## The record
 
-`Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (`MAX_RESOLUTION`, the two languages, `PREFER_HEVC` and `PREFER_HDR`), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the switch that removes duplicates), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
+`Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (the two languages, and `MAX_RESOLUTION`, `PREFER_HEVC` and `PREFER_HDR` as the points stand for them), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the switch that removes duplicates), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
 `debrid.provider` is `"realdebrid"` or `"torbox"`, and `debrid.token` is that provider's token, so the two token variables share one field.
 `identity` holds the debrid account and the Jellyfin server the record's values belong to, each as the id the provider or the server gives it, kept as text exactly as it was sent (`DebridProvider::account_id`, `JellyfinClient::server_id`).
 A seeded record has neither, and the first scan tick whose connection answers fills in the one that is missing (`AppState::record_identity`, `tasks.md`).
@@ -23,15 +23,21 @@ The record itself is stored as text, so a copy of the database carries every val
 
 The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`.
 `Settings::points` is `None` only in a record the build before the points wrote, or in one whose field is no JSON object.
-`load_or_seed` fills it at start-up (`fill_points`) from the row `POINTS_KEPT_KEY` (`"points_kept"`), or, without one that decodes, from the record's two switches (rule 5, `a_record_from_the_build_before_gets_its_points_from_its_switches`).
+`load_or_seed` fills it at start-up (`fill_points`) from the row `POINTS_KEPT_KEY` (`"points_kept"`), or, without one that decodes, from the record's two switches and its highest resolution (rules 5 and 26, `a_record_from_the_build_before_gets_its_points_from_its_switches`, `a_stored_limit_becomes_never_on_the_resolutions_above_it`).
+A word for the highest resolution that nobody knows counts as 1080p, as the build before reads it.
 The build before compared copies by other rules, so filling the record counts as a change of the points: once setup is finished, its time is written in the same transaction (rule 27, `its_first_start_counts_as_a_change_once_setup_is_finished`).
-A new database is seeded with the points `PREFER_HEVC` and `PREFER_HDR` stand for and has no such time (`a_new_database_is_seeded_and_has_no_change`).
+A new database is seeded with the points `MAX_RESOLUTION`, `PREFER_HEVC` and `PREFER_HDR` stand for and has no such time (`a_new_database_is_seeded_and_has_no_change`).
 
 A build that does not know the field drops it when it writes the record.
 Every save therefore writes the points a second time, in the row `points_kept`, in the transaction that writes the record (`every_save_of_the_record_keeps_its_points`).
 When a later start finds a record without points, it takes them from that row (`going_back_and_forward_keeps_the_points`).
-A switch in the record that differs from what the kept points stand for was turned in the older build, so it is turned in them too, and every other kind, each "Never" and the step stay as kept (`the_kept_points_win_over_the_switches`).
+A switch in the record that differs from what the kept points stand for was turned in the older build, so it is turned in them too, and every other kind and the step stay as kept (`the_kept_points_win_over_the_switches`).
+The highest resolution goes the same way: one raised or lowered there takes "Never" off the resolutions between or puts it on them, and a "Never" on 480p stays (`Points::turn_limit`, `a_limit_turned_in_the_build_before_is_applied_to_the_kept_points`).
 An older build that saved nothing leaves no mark, so coming forward again notes no change and gives no day of hold.
+
+A record can also hold points and a highest resolution that is not the one they stand for: a build that knew the points and still had the limit wrote it.
+The start brings the points into line with the stored limit then, writes both rows, and notes the change like any other of the points (`points_that_do_not_stand_for_the_stored_limit_follow_it`).
+From the next start on the two agree, so nothing changes again.
 
 Before going back to the build before the points, turn off "Remove duplicates" and the upgrade engine on the Settings page (ruling 70 of the points plan).
 That build reads both switches from the record.
@@ -41,14 +47,14 @@ Coming forward again brings no deleted copy back.
 A kept row that does not decode is passed over with a warning, and one that cannot be read stops the start as an unreadable record does (`kept_points_that_cannot_be_read_stop_the_start`).
 When the filled record cannot be written, the start stops with "The points of the kinds of release could not be stored, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space."
 
-The record goes on holding `prefer_hevc` and `prefer_hdr` for a build that goes back.
-They are written as the points stand for them (`Points::switches`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has (`the_build_before_reads_a_record_with_points`).
-`load` and `to_config` derive them the same way, and read the stored two only when there are no points.
+The record goes on holding `prefer_hevc`, `prefer_hdr` and `max_resolution` for a build that goes back.
+They are written as the points stand for them (`Points::switches`, `Points::limit`): HEVC on when it has more than 0 points, HDR on when any HDR or Dolby Vision kind has, and the highest resolution that is not on "Never" (`the_build_before_reads_a_record_with_points`).
+`load` and `to_config` derive the two switches the same way, and read the stored two only when there are no points.
 No page shows the two switches, so only an older build turns one, and the kept points then follow it when this build starts again (`Points::turn_switches`, `a_switch_turned_in_an_older_build_sets_its_points`).
 HEVC gets 15 or 0.
 HDR turned off takes each HDR and Dolby Vision kind above 0 to 0, and turned on it takes each one at 0 to 4; a number below 0 stays (`a_switch_that_is_turned_leaves_a_negative_number`).
 With all of them below 0 turning it on changes nothing (`a_switch_with_no_number_to_raise_stays_off`).
-A form of the quality group gives a `QualityForm`, which holds the resolution and the two languages, and `QualityForm::put_in` leaves the group's switches as they are (`a_quality_form_leaves_the_switches_the_points_stand_for`).
+A form of the quality group gives a `QualityForm`, which holds the two languages, and `QualityForm::put_in` leaves the group's switches and its highest resolution as they are, whatever the form sends for them (`a_quality_form_leaves_what_the_points_stand_for`).
 
 The fill logs at info where the points came from and, when it noted a time, that no copy is replaced, or deleted as a duplicate, for a day (`a_fill_that_notes_a_time_says_that_nothing_is_replaced_for_a_day`).
 Each start with a stored record also warns once of each time, that of the languages and that of the points, which lies in the future, as one noted by a clock that ran ahead does: the library is held until a day after it (`a_time_in_the_future_is_warned_about_at_start_up`).
@@ -94,11 +100,11 @@ When the row cannot be read, the start stops with the error of a record that can
 When the raise cannot be written, the start stops with "The stall timeout could not be raised to its new default of 24 hours, because the database could not be written (cause). The next start tries again; check that the database file can be written and that its disk has space." (`a_raise_that_cannot_be_written_stops_the_start_and_is_tried_again`).
 
 `env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
-`env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `MAX_RESOLUTION=4k` does not differ from a stored `2160p`, nor `SCAN_INTERVAL_SECS=1` from a stored 10.
+`env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `SCAN_INTERVAL_SECS=1` does not differ from a stored 10.
 A token is the stored one only when it is the stored provider's variable, so the other provider's token always differs.
 A Jellyfin address is compared without its trailing `/`s, as `JellyfinClient::new` reads it.
 `compose.yml` always passes `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`, so while the record holds no Jellyfin connection, as after an admin cleared it on the page, neither is named (`env_differing_leaves_out_the_fixed_jellyfin_lines_while_no_jellyfin_is_set`).
-`PREFER_HEVC` and `PREFER_HDR` are never named: they say only which points a new database starts with, and the page has no such switch to make the record agree with them.
+`MAX_RESOLUTION`, `PREFER_HEVC` and `PREFER_HDR` are never named: they say only which points a new database starts with, and the page has no such setting to make the record agree with them.
 It reads the environment's values with their parsers' warnings silenced (a `NoSubscriber` scope), since those values are not the ones the service uses.
 `warn_env_differing` logs one warning naming those variables, and that the Settings page holds them now, when there is at least one; it names variables only, never a value.
 `main` calls it right after `load_or_seed`, so a record just seeded from the environment never warns.
@@ -120,7 +126,7 @@ Each returns the group, or every `FieldError` the form holds: the form field's n
 They know nothing of HTTP or markup.
 
 A field takes what its environment variable took, with the same limits and words (rule 7), from the constants that variable's parser uses (`config.md`).
-A number must lie within its `config::Limits`, `max_resolution` must be one of `config::MAX_RESOLUTION_WORDS`, a language must be `original` (audio), `none` or `off` (subtitles), or a code `config::lang_code` takes, and `episode_file_names` one of `config::EPISODE_FILE_NAMES_WORDS`.
+A number must lie within its `config::Limits`, a language must be `original` (audio), `none` or `off` (subtitles), or a code `config::lang_code` takes, and `episode_file_names` one of `config::EPISODE_FILE_NAMES_WORDS`.
 The upgrade interval takes 0, an off-word (`config::UPGRADE_OFF_WORDS`) or at least 600, and the upgrade budget takes a blank, for no cap, or a number within `config::UPGRADE_BUDGET_PER_TICK`.
 A value the parser would have clamped or replaced is refused, and so is a value that is not a whole number where a number is wanted, or one too large for the field's type.
 A subtitle code that means no language (`xx`, `zxx`) is refused, as `SubReq::parse` refuses it, while the audio takes it.
@@ -128,9 +134,9 @@ A 3-letter code the probe does not know, and `no` or `na`, are taken as the vari
 A blank text or number field takes the default.
 A checkbox the form does not send is off, since a browser sends nothing for an unticked box, and one it sends must hold one of the boolean words (`config::bool_word`); any other value is refused with "This box takes on or off.".
 
-What is stored is the record's form of each value: trimmed, `720`, `4k` and `uhd` as `720p` or `2160p`, a language code lowercased, `original`, `none` and the episode file names in lower case, `off` for the subtitles as `none`, and an off-word for the upgrade interval as 0.
+What is stored is the record's form of each value: trimmed, a language code lowercased, `original`, `none` and the episode file names in lower case, `off` for the subtitles as `none`, and an off-word for the upgrade interval as 0.
 `to_config` therefore reads every stored value as it is, with nothing clamped or corrected (`every_value_a_form_stores_reads_back_through_to_config_unchanged`).
-A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.", "Type original for the title's languages, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
+A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Type original for the title's languages, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
 A whole number too large for the field's type is refused with "That number is too large." and the field's upper limit: its own where it has one, as "That number is too large. Type a whole number of MB, from 2 to 16." for `cdn_first_read_mb`, and otherwise the type's largest value, as "That number is too large. Type a whole number, from 1 to 4294967295." for `max_acquire_attempts`.
 `audio_language_takes` and `subtitle_language_takes` give the sentence of what each language field takes, built from `config::AUDIO_ORIGINAL`, `config::SUBTITLE_NONE_WORDS` and the phrases saying what they do; the page shows it beside the field, and a refusal of a language repeats it.
 `audio_language_note` and `subtitle_language_note` give the note the page shows beside a language field while it holds a code the start-up warning would be about: `no`, `na` or a 3-letter code the probe does not know.
@@ -140,7 +146,7 @@ The note is "`code` is" followed by the warning's own advice (`config::LangCode:
 The group "Points" of the Settings page sends that form, and so does the screen that asks before a change is saved (`ui.md`).
 A blank number is the one DMM starts with, and a box that is not sent is not ticked (`the_form_takes_what_the_record_holds`).
 Anything but a whole number within the limits is refused beside its own field, with "Type a whole number from -10,000 to 10,000." for a kind and "Type a whole number from 1 to 10,000." for the step (`the_form_refuses_a_fraction_a_word_and_a_number_out_of_range`, `the_step_is_at_least_1`).
-`RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.
+`EPISODE_NAMES_CHOICES` are the values the record stores for the field the page draws as a choice.
 
 `DeletingSwitch` names the two switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, and `RemoveDuplicates`.
 A build before 23 December 2026 also had `allow_resolution_downgrade` in the record: a stored value of it is read past, and the next save leaves it out (`a_value_left_of_the_switch_for_copies_above_the_limit_is_ignored`).

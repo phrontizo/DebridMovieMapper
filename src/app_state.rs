@@ -559,9 +559,10 @@ mod tests {
 
     /// Give each HDR and Dolby Vision kind of `s` the points the switch HDR stood for.
     fn turn_hdr_on(s: &mut Settings) {
+        let limit = crate::config::MaxResolution::P1080;
         *s = s
             .clone()
-            .with_points(crate::points::Points::seeded(true, true));
+            .with_points(crate::points::Points::seeded(true, true, limit));
     }
 
     /// Rule 18: a save the store refuses changes nothing. The new token, Jellyfin address and
@@ -727,7 +728,7 @@ mod tests {
         store.mark_setup_finished(1).await.unwrap();
 
         save_whole(&app, wanting("eng")).await.unwrap();
-        old.quality.max_resolution = "720p".into();
+        old.library.removal_delay_secs = 77;
         save_whole(&app, old.clone()).await.unwrap();
         assert_eq!(
             store.languages_changed_at().await.unwrap(),
@@ -819,7 +820,7 @@ mod tests {
         let old = settings("tok1", None);
         let app = after_setup(&old).await;
         let mut new = old.clone();
-        new.quality.max_resolution = "720p".into();
+        new.library.removal_delay_secs = 77;
         new.advanced.scan_interval_secs = 120;
         for same in [old, new] {
             save_whole(&app, same).await.unwrap();

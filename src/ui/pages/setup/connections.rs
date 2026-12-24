@@ -8,9 +8,10 @@ use super::{
 };
 use crate::app_state::{AppState, SettingsNotChanged};
 use crate::error::AppError;
+use crate::points::{kind_words, AKind, Points, Resolution};
 use crate::settings::{
-    advanced_from_form, debrid_from_form, jellyfin_from_form, library_from_form, quality_from_form,
-    upgrades_from_form, DeletingSwitch, FieldError, JellyfinForm, Settings,
+    advanced_from_form, debrid_from_form, either, jellyfin_from_form, library_from_form,
+    quality_from_form, upgrades_from_form, DeletingSwitch, FieldError, JellyfinForm, Settings,
 };
 use crate::setup::{Changing, SetupStep};
 use crate::store::Store;
@@ -79,6 +80,26 @@ pub(crate) fn settings_defaults(values: &dyn Fn(&str) -> Option<String>) -> Opti
         ),
         (false, false) => None,
     }
+}
+
+/// Rule 26 of the points design, on the settings screen, which has no points: the resolutions
+/// `points` have on "Never" and where that is changed. None when there is none.
+fn resolutions_never_fetched(points: &Points) -> Option<String> {
+    let kinds = Resolution::ALL.into_iter().map(AKind::Resolution);
+    let never: Vec<&str> = kinds
+        .filter(|kind| points.is_never(*kind))
+        .map(kind_words)
+        .collect();
+    let them = match never.len() {
+        0 => return None,
+        1 => "it",
+        _ => "them",
+    };
+    Some(format!(
+        "DMM does not fetch {} until you take {them} off Never under the points on the Settings \
+         page, after setup.",
+        either(&never)
+    ))
 }
 
 /// Rule 28, above the moved variables the environment sets.
@@ -573,6 +594,9 @@ pub(super) async fn settings_screen(
             p { (SETTINGS_INTRO) }
             @if let Some(defaults) = settings_defaults(&values) {
                 p { (defaults) }
+            }
+            @if let Some(never) = stored.points.as_ref().and_then(resolutions_never_fetched) {
+                p { (never) }
             }
             @if problems.is_some() {
                 p.problem role="alert" { (SETTINGS_REFUSED) }
@@ -1811,7 +1835,7 @@ mod tests {
         let resp = f.ui.handle(get("/ui/setup")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_text(resp).await;
-        for heading in ["Quality", "Library", "Upgrades and clean-up", "Advanced"] {
+        for heading in ["Languages", "Library", "Upgrades and clean-up", "Advanced"] {
             assert!(
                 body.contains(&format!(">{heading}</h3>")),
                 "{heading}: {body}"
@@ -1844,6 +1868,48 @@ mod tests {
         );
         let resp = f.ui.handle(get("/ui/setup/settings")).await;
         assert!(body_text(resp).await.contains(SETTINGS_DEFAULTS));
+    }
+
+    /// Rule 26 of the points design: the screen has no field for the resolutions. It names those on
+    /// "Never" in the points the database was seeded with, and says nothing of them where none is.
+    #[tokio::test]
+    async fn the_settings_screen_names_the_resolutions_on_never() {
+        const AFTER: &str = " off Never under the points on the Settings page, after setup.";
+        for (seed, never) in [
+            (
+                "1080p",
+                Some("DMM does not fetch 2160p or 1440p until you take them"),
+            ),
+            (
+                "720p",
+                Some("DMM does not fetch 2160p, 1440p or 1080p until you take them"),
+            ),
+            ("2160p", None),
+        ] {
+            let f = before_setup(None).await;
+            let lookup = |name: &str| (name == "MAX_RESOLUTION").then(|| seed.to_string());
+            let record = Settings::seed(&lookup).unwrap();
+            crate::settings::save(&f.store, &record).await.unwrap();
+            let mut d = draft(vec![admin()]);
+            d.settings_done = false;
+            put_draft(&f.store, &d).await;
+            let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+            assert!(!body.contains("max_resolution"), "{body}");
+            match never {
+                Some(sentence) => {
+                    let sentence = format!("<p>{sentence}{AFTER}</p>");
+                    assert_eq!(body.matches(&sentence).count(), 1, "{seed}: {body}");
+                }
+                None => assert!(!body.contains("DMM does not fetch"), "{seed}: {body}"),
+            }
+            assert!(body.contains(">Languages</h3>"), "{body}");
+            assert_wording(&body);
+        }
+        let mut one = Points::seeded(true, false, crate::config::MaxResolution::P2160);
+        assert_eq!(resolutions_never_fetched(&one), None);
+        one.p2160.never = true;
+        let sentence = format!("DMM does not fetch 2160p until you take it{AFTER}");
+        assert_eq!(resolutions_never_fetched(&one), Some(sentence));
     }
 
     /// B-M7 of the final review, on setup's settings screen, through the Settings page's functions:

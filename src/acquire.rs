@@ -4746,7 +4746,6 @@ mod tests {
     }
     fn prefs() -> QualityPrefs {
         QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P1080,
             audio: AudioReq::Original,
             subtitle: SubReq::None,
             points: Default::default(),
@@ -5078,8 +5077,8 @@ mod tests {
         ]
     }
 
-    /// An engine over `scraper` and `store` whose ceiling is `MAX_RESOLUTION=2160`, and the list of
-    /// hashes its provider was asked to add.
+    /// An engine over `scraper` and `store` with no resolution on "Never", and the list of hashes its
+    /// provider was asked to add.
     fn engine_to_2160(
         scraper: Arc<dyn Scraper>,
         store: Store,
@@ -5089,10 +5088,8 @@ mod tests {
             added: added.clone(),
             ..Default::default()
         });
-        let prefs = QualityPrefs {
-            max_resolution: crate::config::MaxResolution::P2160,
-            ..prefs()
-        };
+        let mut prefs = prefs();
+        (prefs.points).turn_limit(crate::config::MaxResolution::P2160);
         let eng = AcquisitionEngine::new(
             provider,
             scraper,
@@ -5118,7 +5115,7 @@ mod tests {
     // Brief, Step 1
     #[tokio::test]
     async fn rank_candidates_returns_what_acquire_would_try_in_order() {
-        // Two candidates, 1080p and 2160p, MAX_RESOLUTION 2160: the 2160p one is first.
+        // Two candidates, 1080p and 2160p, neither on "Never": the 2160p one is first.
         let st = store();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand_at("hash1080", "1080p"), cand_at("hash2160", "2160p")],
@@ -5183,7 +5180,8 @@ mod tests {
         );
 
         let mut raised = (*config.get()).clone();
-        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let points = &mut raised.acquisition.prefs.points;
+        points.turn_limit(crate::config::MaxResolution::P2160);
         config.set(raised);
         assert_eq!(
             hashes(eng.rank_candidates(&req()).await.unwrap()),
@@ -5221,13 +5219,14 @@ mod tests {
     }
 
     /// Review focus 3: a save that lands in the middle of an `acquire` does not change that call's
-    /// preferences. The call ranks under the 1080p ceiling it started with and adds the 1080p
-    /// release; the next call starts with the 2160p ceiling the save set, and adds the 2160p one.
+    /// preferences. The call ranks with 2160p on "Never", as it was when it started, and adds the
+    /// 1080p release; the next call starts with 2160p taken off it, and adds the 2160p one.
     #[tokio::test]
     async fn a_run_keeps_the_configuration_it_started_with() {
         let config = config_with(prefs(), 5, 1800, 600);
         let mut raised = (*config.get()).clone();
-        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let points = &mut raised.acquisition.prefs.points;
+        points.turn_limit(crate::config::MaxResolution::P2160);
         let scraper = Arc::new(SavesOnFind {
             candidates: vec![cand_at("hash1080", "1080p"), cand_at("hash2160", "2160p")],
             config: config.clone(),
@@ -5252,7 +5251,7 @@ mod tests {
             AcquireOutcome::Pending("hash1080".into())
         );
         assert_eq!(
-            config.get().acquisition.prefs.max_resolution,
+            config.get().acquisition.prefs.points.limit(),
             crate::config::MaxResolution::P2160,
             "the save landed during the call"
         );

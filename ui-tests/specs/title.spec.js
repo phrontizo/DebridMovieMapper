@@ -4,8 +4,8 @@
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
 // An admin's page lists a title's releases on asking, with how each scored, and a pick says how far
-// it has got; a member's page has none of it. A release above the resolution limit can be picked
-// anyway, the list of an episode the search numbers differently says so, and a copy that lost its
+// it has got; a member's page has none of it. A release of a kind on "Never" can be picked anyway,
+// the list of an episode the search numbers differently says so, and a copy that lost its
 // episodes is said once.
 import { test, expect } from '@playwright/test';
 import { sidewaysScroll } from '../lib/inpage.js';
@@ -298,13 +298,11 @@ test('a film in a set DMM could not split says it stays, and why', async ({ page
 // the seven releases the search finds; one of the others failed a check, and the admin turned
 // another away. Opening the page lists nothing; "Show the releases" lists them all, best
 // first, with the copy the library holds marked, the one that failed a check and the one turned
-// away saying so, and the camera recording, the release above the highest resolution and the one of
-// a kind marked "Never" greyed at the end, each with what dropped it. The camera recording has
-// nothing to press; the release above the resolution limit, which the limit alone drops, offers
-// "Pick anyway" with the sentence that says DMM replaces it, and "Never fetch this" (rules 17 and 18
-// of the episode numbering design), and so does the one of a ruled-out kind, with a sentence of its
-// own (rule 32 of the points design). The page lands on the list, which sits at its end, so the
-// press shows what it did.
+// away saying so, and the camera recording and the two releases of a kind on "Never", 2160p and
+// Dolby Vision only, greyed at the end, each with what dropped it. The camera recording has nothing
+// to press; each of the other two offers "Pick anyway" with the sentence that says DMM replaces it,
+// and "Never fetch this" (rule 32 of the points design). The page lands on the list, which sits at
+// its end, so the press shows what it did.
 test("an admin's page lists a film's releases on asking, with their marks, the filtered ones greyed", async ({ page, context }) => {
   await signIn(context, s, 'admin');
   const film = s.releases.film;
@@ -327,11 +325,12 @@ test("an admin's page lists a film's releases on asking, with their marks, the f
   // The filtered lines come last, greyed, each naming what dropped it; only those a setting alone
   // drops have buttons.
   const filtered = page.locator('li.release.filtered');
-  await expect(filtered.locator('p.filter')).toHaveText(['A camera recording', '2160p, above the 1080p limit set in Settings']);
-  await expect(filtered.first().getByRole('button')).toHaveCount(0);
-  const above = line('Zwart.Hall.2015.2160p.REMUX.HEVC');
-  await expect(above.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
-  await expect(above.locator('.actions .hint')).toHaveText('DMM replaces it when a release within the limit turns up.');
+  await expect(filtered.locator('p.filter')).toHaveText(['A camera recording']);
+  await expect(filtered.filter({ hasText: 'A camera recording' }).getByRole('button')).toHaveCount(0);
+  const in2160p = line('Zwart.Hall.2015.2160p.REMUX.HEVC');
+  await expect(in2160p.locator('.mark')).toHaveText(['Never fetched: 2160p']);
+  await expect(in2160p.getByRole('button')).toHaveText(['Pick anyway', 'Never fetch this']);
+  await expect(in2160p.locator('.actions .hint')).toHaveText('DMM replaces it when a release of a kind you allow turns up.');
   // The one of a ruled-out kind says which among its marks, and what it scored.
   const ruledOut = line('Zwart.Hall.2015.1080p.WEB-DL.DV.x265');
   await expect(ruledOut).toHaveClass(/filtered/);
@@ -363,7 +362,8 @@ test('how each release scored opens from the keyboard and fits a window of 320 p
     await page.setViewportSize({ width, height: size.height });
     await page.goto(at(s, `${s.releases.film.path}?releases=1`));
     const opened = page.locator('details.scored');
-    await expect(opened).toHaveCount(5);
+    // All seven but the camera recording.
+    await expect(opened).toHaveCount(6);
     for (const details of await opened.all()) {
       await details.locator('summary').focus();
       await page.keyboard.press('Enter');
@@ -446,17 +446,16 @@ test("a pick leads back to the title, which says how far it has got", async ({ p
   await end(h);
 });
 
-// Rules 17 and 19 of the episode numbering design: the release above the resolution limit is
-// picked from the keyboard. Its "Pick anyway" comes before its "Never fetch this" in the order Tab
-// takes, Enter presses it, and the pick leads back to the title as a pick of a release within the
-// limit does.
-test('a release above the limit is picked anyway from the keyboard', async ({ page, context }) => {
+// Rule 32 of the points design: a release of a resolution on "Never" is picked from the keyboard.
+// Its "Pick anyway" comes before its "Never fetch this" in the order Tab takes, Enter presses it,
+// and the pick leads back to the title as a pick of an allowed release does.
+test('a release of a resolution on Never is picked anyway from the keyboard', async ({ page, context }) => {
   const h = await start('household');
   await signIn(context, h, 'admin');
   await page.goto(at(h, `${h.releases.film.path}?releases=1`));
-  const above = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.2160p\.REMUX\.HEVC$/ }) });
-  const anyway = above.getByRole('button', { name: 'Pick anyway' });
-  await above.getByRole('button', { name: 'Never fetch this' }).focus();
+  const in2160p = page.locator('li.release.filtered').filter({ has: page.locator('p.name', { hasText: /^Zwart\.Hall\.2015\.2160p\.REMUX\.HEVC$/ }) });
+  const anyway = in2160p.getByRole('button', { name: 'Pick anyway' });
+  await in2160p.getByRole('button', { name: 'Never fetch this' }).focus();
   await page.keyboard.press('Shift+Tab');
   await expect(anyway).toBeFocused();
   await page.keyboard.press('Enter');

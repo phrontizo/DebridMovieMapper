@@ -10,8 +10,8 @@ A `PickRequest` is the pick as the title page records it (rule 10).
 It holds the `PickScope`, the release's hash in lower case, what the release holds (`release::Holds`), the hashes ranked above it in the list it was picked from, the admin's id and name, the time, its `PickState`, and `fetch_retakes`, the times the job fetched it again after its copy went (below).
 `fetch_retakes` is `#[serde(default)]`, so a request stored before it existed reads with none (`a_request_stored_without_a_count_reads_with_none`).
 `check_put_off_at`, also `#[serde(default)]`, is when the request was first put off (below).
-`over_the_cap`, also `#[serde(default)]`, says the admin picked the release above the resolution cap ("Pick anyway", rule 19 of the numbering design, `docs/superpowers/specs/2026-12-16-episode-numbering-design.md`); a request stored before it existed is a plain pick (`a_stored_pick_without_the_field_is_plain`).
-A pick of a release of a ruled-out kind is stored as a plain pick, since whether a kind is ruled out is asked each time it matters.
+`over_the_cap`, also `#[serde(default)]`, was set by a build that had a highest resolution, for a release picked above it; this build writes `false` and does not ask it (rule 12 of the points design).
+A pick of a release of a ruled-out kind is stored like any other, since whether a kind is ruled out is asked each time it matters.
 A `PickScope` is the title (`torrents::TitleRef`) and, for a show, the episode searched.
 `key` gives its key in `pick_requests`: `m|<id>` for a film, and `s|<id>|<season>|<episode>` for an episode.
 There is one request per key.
@@ -26,14 +26,13 @@ There is one request per key.
 
 ## A slot's mark
 
-A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id, the time, and `over_the_cap` (`#[serde(default)]`), copied from the request.
-A copy whose live mark has `over_the_cap` is a stopgap while it is above the cap (`upgrade::is_stopgap`).
-The upgrade engine replaces it with a release within the cap of no ruled-out kind that the pick did not pass over (`upgrade.md`), and does the same with a picked copy whose file is of a kind that is ruled out now, which is no stopgap.
-Dedup and the repoint keep either in its slot as any pick (rule 21 of the numbering design, `dedup_keeps_a_stopgap_in_its_slot`, `the_repoint_keeps_a_stopgap_in_its_slot`).
-`slot_picks` keeps it under the slot's key.
+A `SlotPick` is the mark of a pick on one slot it filled (rule 16): the picked release's hash, the releases passed over for that slot, the admin's id, the time, and `over_the_cap` (`#[serde(default)]`), which only a build with a highest resolution set.
+The upgrade engine replaces a picked copy whose file is of a ruled-out kind, a resolution on "Never" among them, with any allowed release that the pick did not pass over, whichever build made the mark (`upgrade.md`).
+Until then dedup and the repoint keep the copy in its slot as any pick (`dedup_keeps_a_pick_of_the_build_before_in_its_slot`, `the_repoint_keeps_a_pick_of_the_build_before_in_its_slot`).
+`slot_picks` keeps the mark under the slot's key.
 It is live while the slot's `selection` row names its hash.
 A mark without `over_the_cap` goes when DMM gives the slot another release.
-One with it sleeps when that happens and the picked copy stays in the account: it holds nothing, and it is live again once the slot comes back to the copy (rule 20 as changed on 23 December 2026, ruling 158 of the points plan).
+One with it, left by the older build, sleeps when that happens and the picked copy stays in the account: it holds nothing, and it is live again if the slot comes back to the copy (`store.md`).
 Either goes when its release's record goes, when another release is picked for the slot, or when a correction takes the release's own file off the film or episode.
 What a move to another debrid account does to it is in `store.md`.
 
@@ -76,10 +75,10 @@ A read of the lists or the records that fails leaves the request waiting, so an 
 Then the request is searched for again (decision 5), through the scraper's own limiter and outside `FETCH_BUDGET_PER_RUN`.
 The search is built from a copy the library holds of the title, else from TMDB as a fetch builds it, for the episode searched.
 A title TMDB gives no IMDB id cannot be searched, and fails with `NoImdbId` (`a_pick_of_a_title_with_no_imdb_id_says_its_details_are_incomplete`).
-A release the search no longer has, or drops with a hard filter other than a ruled-out kind, fails with `NotOffered` (`a_release_the_search_no_longer_offers_fails_the_pick`, `a_plain_pick_never_takes_a_filtered_release`).
+A release the search no longer has, or drops with a hard filter other than a ruled-out kind, fails with `NotOffered` (`a_release_the_search_no_longer_offers_fails_the_pick`, `a_pick_never_takes_a_release_filtered_for_more_than_its_kind`).
 A kind an admin ruled out drops no pick, whether it was ruled out before the pick or since (`the_job_takes_a_picked_release_of_a_ruled_out_kind`), nor does one the file turns out to be of (planning decision 3 of the points plan, `a_pick_whose_file_turns_out_ruled_out_goes_through`).
-A request made above the cap takes its release while the cap drops it too, alone or with a ruled-out kind (`Line::settings_alone`, `the_job_takes_a_release_the_cap_alone_drops`); one dropped for anything else as well fails with `NotOffered` (`the_job_refuses_one_now_dropped_for_something_else`).
-If the cap no longer drops the release, the request is taken as a plain pick: `Store::take_pick_as_plain` clears its `over_the_cap`, so its marks are no stopgap's, and the job logs it (`a_pick_above_the_cap_the_cap_no_longer_drops_is_taken_as_a_plain_pick`).
+That goes for a resolution on "Never" as well (`the_job_takes_a_release_that_never_alone_drops`).
+A request an older build made above its highest resolution is taken the same way, whether the release is still ruled out or not (`an_older_builds_pick_that_nothing_rules_out_is_taken_as_any_other`).
 A release whose search says it holds several seasons fails as well (`SeveralSeasons`, `a_release_the_search_says_holds_several_seasons_fails_the_pick`), and so does one turned away for what was searched (`TurnedAway`, `a_pick_turned_away_for_its_title_fails_with_nothing_added`), and one a correction moved away from it (`CorrectedAway`, `a_pick_corrected_away_from_its_title_fails_with_nothing_added`).
 Then the title's blacklist entry for the hash, if any, is removed; another title's entry stays (rule 8, `a_pick_of_a_release_that_failed_a_check_clears_its_entry`).
 
@@ -110,13 +109,13 @@ A release staging finds not ready is deleted again as staging deletes one, and f
 A staging check that is put off deletes the staged copy and puts the request back to waiting, and counts against the same day's bound, so a ready release is not added and deleted again for good (ruling 27, `a_ready_pick_whose_staging_check_keeps_being_put_off_fails_after_a_day`).
 A release that is not ready is fetched as a fetch adds one: the request goes `Fetching` before the add, and the torrent is recorded `Pending` and fetched for the title (`AcquisitionEngine::add_release`, rule 12, `a_pick_the_job_finds_not_ready_is_left_pending`).
 `observe` checks it as it checks any fetch, and fails it where `stage_pick` would (`acquire.md`): tracks it cannot read fail it with `Unverifiable` (ruling 18, `a_pending_pick_whose_tracks_cannot_be_read_fails_and_is_deleted_unblacklisted`), as does a `Pass` that checked no audio, under `AUDIO_LANGUAGE=original` for a title whose languages are unknown (`a_pending_pick_whose_probe_checked_no_audio_fails_as_at_staging`), and files that span seasons with `SeveralSeasons` (`a_pending_pack_whose_files_span_seasons_fails_at_observe_as_at_staging`).
-Both ways the copy's quality is `QualitySummary::of`, so a release above the cap is recorded at its own resolution, and neither staging nor `observe` rejects it for its resolution (`a_picked_copy_above_the_cap_keeps_its_resolution`).
+Both ways the copy's quality is `QualitySummary::of`, so a release of a resolution on "Never" is recorded at its own resolution, and neither staging nor `observe` rejects it for that (`a_picked_copy_of_a_resolution_on_never_keeps_it`).
 An add the debrid service refuses fails with `AddFailed` (`a_pick_the_debrid_service_will_not_add_fails`).
 A busy service puts the request back to waiting and ends the run, so the next pick is not searched for (`a_busy_debrid_service_ends_the_run_with_the_pick_waiting`).
 An add that could not be claimed or recorded waits for the next run.
 
 A `Passed` request is swapped in under the run gate (`upgrade::swap_in_pick`).
-Each slot gets a `SlotPick` with the request's `passed_over`, admin, time and `over_the_cap`.
+Each slot gets a `SlotPick` with the request's `passed_over`, admin and time.
 In the transaction that writes the slots, an admin's decision to keep a file of another copy placed on one of them ends for that slot alone (`Store::swap_in_pick_slots`, rule 37 of the unread-files design), so the repoint does not give the slot back to the kept file; the decision stands for the file's other episodes (`picking_another_release_ends_it_for_that_episode_only`).
 A swap that writes no slot ends no decision (ruling AE).
 This holds whether or not the kept copy is in the account (ruling AH): a decision of a copy with no record ends by the slots it stored when it was made, so the copy does not take the slot back when it returns.

@@ -100,10 +100,12 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
 ### Quality
 
-- `MAX_RESOLUTION` (default: `1080`) — hard resolution ceiling for acquisition (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`); candidates above it are excluded.
-  A copy the library already holds above it counts by its points like any other (rule 26 of the points design), so lowering the ceiling replaces none by itself.
-  To have such copies replaced, set their resolution to "Never" under the points, or give it fewer points than a resolution within the ceiling.
-  A copy an admin picked above the ceiling is replaced by any allowed release within it that the pick did not pass over (`docs/modules/upgrade.md`).
+- `MAX_RESOLUTION` (default: `1080`): the highest resolution a new database starts with (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`).
+  It seeds the points of a new database and is read for nothing else: every resolution above it starts on "Never", so without it 2160p and 1440p do (`Points::seeded`, rule 26 of the points design).
+  To change which resolutions DMM fetches afterwards, tick or untick "Never" beside them in the group "Points" of the Settings page.
+  A resolution on "Never" is not fetched, and any allowed release replaces the copies the library has of it (`docs/modules/upgrade.md`).
+  A database an earlier build stored a highest resolution in gets "Never" on the resolutions above that one at its first start, and its library is left as it is for a day (`docs/modules/settings.md`).
+  The start-up warning that names variables the stored settings differ from leaves this one out (`settings::env_differing`).
 - `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
   An explicit ISO code ignores spoken languages entirely).
   A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
@@ -214,8 +216,8 @@ When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title n
 Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
 `WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
 Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
-`ALLOW_RESOLUTION_DOWNGRADE` let the upgrade engine replace the copies above `MAX_RESOLUTION`, which now count by their points like any other.
-To have them replaced, set their resolution to "Never" under the points on the Settings page.
+`ALLOW_RESOLUTION_DOWNGRADE` let the upgrade engine replace the copies above the highest resolution.
+The engine now replaces every copy of a resolution on "Never" under the points on the Settings page.
 A database that still holds the switch, on or off, is read as if it did not.
 `REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
 Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.

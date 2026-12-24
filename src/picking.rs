@@ -91,9 +91,8 @@ pub struct PickRequest {
     /// check goes on being put off, so the job can fail it once that has lasted a day (ruling 22).
     #[serde(default)]
     pub check_put_off_at: Option<u64>,
-    /// The admin picked it above the resolution cap ("Pick anyway"): the job takes it only while
-    /// the cap alone drops it, and its copy is a stopgap (rules 19 and 20 of the numbering design).
-    /// `false` for a request stored before the field existed.
+    /// Set on a request that an older build stored for a release above the highest resolution there
+    /// was then. It is taken like any other (rule 32 of the points design), and no new one sets it.
     #[serde(default)]
     pub over_the_cap: bool,
 }
@@ -110,9 +109,8 @@ pub struct SlotPick {
     pub by: String,
     /// When it was picked (unix seconds).
     pub at: u64,
-    /// The pick went over the resolution cap: the copy is a stopgap, which the upgrade engine
-    /// replaces with any release within the cap, whatever its points (rule 12 of the points design).
-    /// `false` for a mark stored before the field existed.
+    /// Set on a mark that an older build made for a release above the highest resolution there was
+    /// then. Only the store asks for it, and no new mark sets it.
     #[serde(default)]
     pub over_the_cap: bool,
 }
@@ -536,9 +534,8 @@ enum Step {
 /// Take up the waiting pick `req` under `config`: check again that a pick may be made for its
 /// title ([`still_pickable`]), search what it was picked for again (decision 5), then, under the
 /// run gate, find it in the account, stage it when it is ready, or fetch it. The search must still
-/// rank the release, or drop it for a ruled-out kind (rule 32 of the points design), or, for a pick
-/// made above the cap, for that (rule 19 of the numbering design), and for nothing else; such a pick
-/// whose release the cap no longer drops is taken as a plain pick.
+/// rank the release, or drop it for a ruled-out kind and for nothing else (rule 32 of the points
+/// design).
 async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Step {
     let short = short_hash(&req.hash);
     if !still_pickable(app, req).await {
@@ -577,48 +574,17 @@ async fn take_up(app: &AppState, config: &Arc<Config>, req: &PickRequest) -> Ste
     };
     let crate::releases::ReleaseList { ranked, filtered } = list;
     let is_it = |line: &crate::releases::Line| line.info.info_hash.eq_ignore_ascii_case(&req.hash);
-    // Rule 19 of the numbering design: a pick made above the cap takes its release while only the
-    // settings drop it. One the cap no longer drops is taken as a plain pick. A kind an admin ruled
-    // out drops no pick, whether it was so when the release was picked or only since (rule 32 of
-    // the points design).
-    use crate::release::HardFilter::AboveMaxResolution;
-    let above_the_cap =
-        |line: &crate::releases::Line| matches!(line.filter, Some(AboveMaxResolution(_)));
-    let may_take = |line: &crate::releases::Line| {
-        line.settings_alone && (req.over_the_cap || !above_the_cap(line))
-    };
+    // A kind an admin ruled out drops no pick, whether it was so when the release was picked or only
+    // since (rule 32 of the points design).
     let picked = (ranked.into_iter().find(is_it)).or_else(|| {
         filtered
             .into_iter()
-            .find(|line| is_it(line) && may_take(line))
+            .find(|line| is_it(line) && line.settings_alone)
     });
-    let (line, req) = match picked {
-        Some(line) if req.over_the_cap && !above_the_cap(&line) => {
-            match app.store.take_pick_as_plain(req).await {
-                Ok(true) => {
-                    info!(
-                        "picking: the pick {short} was made above the cap, which no longer drops it; it is taken as a plain pick, and its copy is no stopgap"
-                    );
-                    let plain = PickRequest {
-                        over_the_cap: false,
-                        ..req.clone()
-                    };
-                    (line, std::borrow::Cow::Owned(plain))
-                }
-                Ok(false) => return Step::Done,
-                Err(e) => {
-                    warn!("picking: the pick {short} could not be taken as a plain pick ({e}); it waits");
-                    return Step::Done;
-                }
-            }
-        }
-        Some(line) => (line, std::borrow::Cow::Borrowed(req)),
-        None => {
-            fail(app, req, NOT_OFFERED).await;
-            return Step::Done;
-        }
+    let Some(line) = picked else {
+        fail(app, req, NOT_OFFERED).await;
+        return Step::Done;
     };
-    let req: &PickRequest = &req;
     if matches!(line.holds, crate::release::Holds::Seasons(..)) {
         fail(app, req, crate::upgrade::SEVERAL_SEASONS).await;
         return Step::Done;
@@ -862,7 +828,7 @@ async fn fetch(
         added_at: now_secs(),
         status: OwnedStatus::Pending,
         provides: req.scope.episode.into_iter().collect(),
-        // A release picked above the cap keeps its resolution (rule 20 of the numbering design).
+        // A release of a resolution on "Never" keeps it, as any copy the library holds does.
         quality: Some(crate::release::QualitySummary::of(info)),
     });
     match app.engine.add_release(areq, &req.hash, record).await {
@@ -953,7 +919,7 @@ async fn swap_held(
                     passed_over: req.passed_over.clone(),
                     by: req.by.clone(),
                     at: req.at,
-                    over_the_cap: req.over_the_cap,
+                    over_the_cap: false,
                 },
             )
         })
@@ -3740,10 +3706,10 @@ mod job_tests {
         assert_eq!(failure_words("BadSubtitle"), "something went wrong");
     }
 
-    // ── picks above the cap ──────────────────────────────────────────────────────────────────
+    // ── picks of a resolution on "Never" ─────────────────────────────────────────────────────
 
-    /// A 2160p release `hpick` of the film, above the default 1080p cap, which the debrid service
-    /// holds ready when `ready`, shared by `seeders`.
+    /// A 2160p release `hpick` of the film, which the starting points have on "Never" and the debrid
+    /// service holds ready when `ready`, shared by `seeders`.
     fn uhd_release(ready: bool, seeders: u32) -> RawCandidate {
         RawCandidate {
             name: "Torrentio\n4k".into(),
@@ -3755,7 +3721,7 @@ mod job_tests {
         }
     }
 
-    /// [`film_pick`] made with "Pick anyway".
+    /// [`film_pick`] as an older build stored it for a release above its highest resolution.
     fn over_the_cap_pick() -> PickRequest {
         PickRequest {
             over_the_cap: true,
@@ -3763,7 +3729,7 @@ mod job_tests {
         }
     }
 
-    /// The quality a copy of `release` is recorded with: its own resolution, above the cap too.
+    /// The quality a copy of `release` is recorded with: its own resolution, one on "Never" too.
     fn owned_quality(release: &RawCandidate) -> crate::release::QualitySummary {
         crate::release::QualitySummary::of(&crate::release::parse(release))
     }
@@ -3775,27 +3741,29 @@ mod job_tests {
         )
     }
 
-    /// Rule 19 of the numbering design: a pick made above the cap is taken while the search still
-    /// offers the release and the cap alone drops it. The copy is a stopgap: its slot's mark says
-    /// it went over the cap.
+    /// Rules 26 and 32 of the points design: a pick of a release that "Never" on its resolution
+    /// alone drops is taken, and so is one an older build stored as above its highest resolution.
+    /// The mark is that of any pick.
     #[tokio::test]
-    async fn the_job_takes_a_release_the_cap_alone_drops() {
-        let release = uhd_release(true, 50);
-        let (app, store, _, _) = film_app(release, "downloaded", audio("eng")).await;
-        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+    async fn the_job_takes_a_release_that_never_alone_drops() {
+        for pick in [film_pick(), over_the_cap_pick()] {
+            let release = uhd_release(true, 50);
+            let (app, store, _, _) = film_app(release, "downloaded", audio("eng")).await;
+            store.put_pick_request(pick).await.unwrap();
 
-        run_once(&app).await;
+            run_once(&app).await;
 
-        assert_eq!(
-            served(&store, movie_slot(FILM)).await.as_deref(),
-            Some("hpick")
-        );
-        let marks = store.try_live_slot_picks().await.unwrap();
-        assert!(marks[&movie_slot(FILM)].over_the_cap);
-        assert!(requests(&store).await.is_empty());
+            assert_eq!(
+                served(&store, movie_slot(FILM)).await.as_deref(),
+                Some("hpick")
+            );
+            let marks = store.try_live_slot_picks().await.unwrap();
+            assert!(!marks[&movie_slot(FILM)].over_the_cap);
+            assert!(requests(&store).await.is_empty());
+        }
     }
 
-    /// Rule 19: a pick made above the cap whose release the search now drops for something else
+    /// Rule 32: a pick of a ruled-out kind whose release the search now drops for something else
     /// too, here as neither ready nor shared, is no longer offered.
     #[tokio::test]
     async fn the_job_refuses_one_now_dropped_for_something_else() {
@@ -3809,54 +3777,52 @@ mod job_tests {
         assert!(added.lock().unwrap().is_empty());
     }
 
-    /// A pick made with "Pick this release" never takes a release a hard filter drops, the cap
-    /// included.
+    /// A pick never takes a release a hard filter drops for anything but its kind, such as a camera
+    /// recording.
     #[tokio::test]
-    async fn a_plain_pick_never_takes_a_filtered_release() {
-        let (app, store, _, added) =
-            film_app(uhd_release(true, 50), "downloaded", audio("eng")).await;
-        store.put_pick_request(film_pick()).await.unwrap();
+    async fn a_pick_never_takes_a_release_filtered_for_more_than_its_kind() {
+        let camera = RawCandidate {
+            description: "M.2020.2160p.HDCAM.x265\n👤 50 RD+".into(),
+            ..uhd_release(true, 50)
+        };
+        for pick in [film_pick(), over_the_cap_pick()] {
+            let (app, store, _, added) = film_app(camera.clone(), "downloaded", audio("eng")).await;
+            store.put_pick_request(pick).await.unwrap();
 
-        run_once(&app).await;
+            run_once(&app).await;
 
-        assert!(failed_not_offered(&requests(&store).await[0]));
-        assert!(added.lock().unwrap().is_empty());
+            assert!(failed_not_offered(&requests(&store).await[0]));
+            assert!(added.lock().unwrap().is_empty());
+        }
     }
 
-    /// A pick made above the cap whose release the cap no longer drops (the cap was raised, or the
-    /// search reads it at a lower resolution now) is taken as a plain pick: its mark is no
-    /// stopgap's.
+    /// A request an older build stored for a release above its highest resolution is taken when
+    /// nothing rules the release out any more, and its mark is that of any pick.
     #[tokio::test]
-    async fn a_pick_above_the_cap_the_cap_no_longer_drops_is_taken_as_a_plain_pick() {
+    async fn an_older_builds_pick_that_nothing_rules_out_is_taken_as_any_other() {
         let (app, store, _, _) = film_app(film_release(true), "downloaded", audio("eng")).await;
         store.put_pick_request(over_the_cap_pick()).await.unwrap();
 
-        let ((), logs) = crate::test_log::capture_async(tracing::Level::INFO, run_once(&app)).await;
+        run_once(&app).await;
 
         let marks = store.try_live_slot_picks().await.unwrap();
         assert_eq!(marks[&movie_slot(FILM)].hash, "hpick");
         assert!(!marks[&movie_slot(FILM)].over_the_cap);
-        // The log says why the copy is no stopgap.
-        assert!(
-            logs.lines()
-                .any(|line| line.contains("hpick") && line.contains("taken as a plain pick")),
-            "{logs}"
-        );
     }
 
     /// Rule 32 of the points design: a release of a ruled-out kind that an admin picked is taken,
     /// whether the debrid service holds it ready or not, and its mark says nothing of the kind. So
-    /// is one above the cap too, by a pick made above it; one made above a cap that was raised
-    /// since is a plain pick then.
+    /// is one of two such kinds, and one an older build stored a request for.
     #[tokio::test]
     async fn the_job_takes_a_picked_release_of_a_ruled_out_kind() {
-        for (release, pick, above) in [
-            (film_release(true), film_pick(), false),
-            (film_release(false), film_pick(), false),
-            (uhd_release(true, 50), over_the_cap_pick(), true),
-            (film_release(true), over_the_cap_pick(), false),
+        for (release, pick) in [
+            (film_release(true), film_pick()),
+            (film_release(false), film_pick()),
+            (uhd_release(true, 50), film_pick()),
+            (uhd_release(true, 50), over_the_cap_pick()),
+            (film_release(true), over_the_cap_pick()),
         ] {
-            let case = format!("{}, {above}", release.description);
+            let case = format!("{}, {}", release.description, pick.over_the_cap);
             let (mut app, store, deleted, _) = film_app(release, "downloaded", audio("eng")).await;
             let mut config = (*app.config.get()).clone();
             config.acquisition.prefs.points.web.never = true;
@@ -3871,7 +3837,7 @@ mod job_tests {
             let serves = served(&store, movie_slot(FILM)).await;
             assert_eq!(serves.as_deref(), Some("hpick"), "{case}");
             let marks = store.try_live_slot_picks().await.unwrap();
-            assert_eq!(marks[&movie_slot(FILM)].over_the_cap, above, "{case}");
+            assert!(!marks[&movie_slot(FILM)].over_the_cap, "{case}");
         }
     }
 
@@ -3913,14 +3879,14 @@ mod job_tests {
         }
     }
 
-    /// A copy picked above the cap is recorded at its own resolution, as a copy the library holds
-    /// is ([`crate::release::QualitySummary::of`]), whether the debrid service
-    /// held it ready or fetched it and `observe` settled it. Neither rejects it for its resolution.
+    /// A picked copy of a resolution on "Never" is recorded at that resolution, as any copy the
+    /// library holds is ([`crate::release::QualitySummary::of`]), whether the debrid service held it
+    /// ready or fetched it and `observe` settled it. Neither rejects it for its resolution.
     #[tokio::test]
-    async fn a_picked_copy_above_the_cap_keeps_its_resolution() {
+    async fn a_picked_copy_of_a_resolution_on_never_keeps_it() {
         let ready = uhd_release(true, 50);
         let (app, store, _, _) = film_app(ready.clone(), "downloaded", audio("eng")).await;
-        store.put_pick_request(over_the_cap_pick()).await.unwrap();
+        store.put_pick_request(film_pick()).await.unwrap();
         run_once(&app).await;
         let rec = store.get_torrent("hpick".into()).await.expect("recorded");
         let quality = rec.quality_of(MediaKind::Movie, FILM).cloned().unwrap();
@@ -3956,7 +3922,7 @@ mod job_tests {
             Some("hpick")
         );
         let marks = store.try_live_slot_picks().await.unwrap();
-        assert!(marks[&movie_slot(FILM)].over_the_cap);
+        assert!(!marks[&movie_slot(FILM)].over_the_cap);
     }
 
     /// A request and a mark stored before "Pick anyway" existed read as plain picks.

@@ -727,10 +727,9 @@ fn stream(name: &str, hash: &str, sources: u32, size: &str, ready: bool) -> Valu
 
 /// What the release search finds for a stream address `path`: seven releases of [`RELEASES_FILM`]
 /// (the copy the library holds, one not ready, one that failed a check, one turned away, a camera
-/// recording, one above the highest resolution and one in Dolby Vision only, which the household
-/// rules out), three of the episode of [`RELEASES_SHOW`] an admin's page asks for (the episode, a
-/// pack of its season and a release of several seasons), and [`release_stream`] for any other
-/// title.
+/// recording, one at 2160p and one in Dolby Vision only, both kinds the household has on "Never"),
+/// three of the episode of [`RELEASES_SHOW`] an admin's page asks for (the episode, a pack of its
+/// season and a release of several seasons), and [`release_stream`] for any other title.
 fn releases_of(path: &str) -> Vec<Value> {
     if path.contains(&imdb_of(RELEASES_FILM.1)) {
         vec![
@@ -2203,8 +2202,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
     settings.identity.debrid_account = Some(ACCOUNT.to_string());
     // English subtitles are wanted, so a file without them is drawn as one that fails the check.
     settings.quality.subtitle_language = "en".to_string();
-    // One kind is marked "Never": a release of Zwart Hall and a file of Zynd Valley's pack are of
-    // it.
+    // Beside 2160p and 1440p, which start on "Never", one kind more is marked so: a release of Zwart
+    // Hall and a file of Zynd Valley's pack are of it. Another release of Zwart Hall is at 2160p.
     let mut points = crate::points::Points::default();
     points.dolby_vision_only.never = true;
     settings.points = Some(points);
@@ -3750,11 +3749,11 @@ mod tests {
     }
 
     /// The admin's stops of a title's releases draw what the specs check: the film's seven releases,
-    /// the camera recording, the one above the highest resolution and the one of a kind the
-    /// household rules out greyed last, with the copy
-    /// the library holds, the one that failed a check and the one turned away marked; the
-    /// episode's three, the release of several seasons offering no pick; and the film whose pick
-    /// is being fetched saying how far it has got. The member's page of the film lists nothing.
+    /// the camera recording and the two of kinds the household has on "Never", 2160p and Dolby
+    /// Vision only, greyed last, with the copy the library holds, the one that failed a check and the
+    /// one turned away marked; the episode's three, the release of several seasons offering no pick;
+    /// and the film whose pick is being fetched saying how far it has got. The member's page of the
+    /// film lists nothing.
     #[tokio::test]
     async fn the_households_release_stops_draw_what_the_specs_check() {
         let s = household().await;
@@ -3779,16 +3778,16 @@ mod tests {
             "Failed a check on ",
             "Never fetched since ",
             "A camera recording",
-            "2160p, above the 1080p limit set in Settings",
-            "DMM replaces it when a release within the limit turns up.",
+            r#"<span class="mark">Never fetched: 2160p</span>"#,
             "Releases DMM never fetches for this title",
         ] {
             assert!(film.contains(said), "{said}: {film}");
         }
-        // The release above the cap, which the cap alone drops, offers "Pick anyway" (rule 17 of
-        // the episode numbering design), and so does the one of a ruled-out kind (rule 32 of the
-        // points design); the camera recording offers nothing.
+        // Each of the two of a ruled-out kind offers "Pick anyway" (rule 32 of the points design),
+        // with the sentence that DMM replaces it; the camera recording offers nothing.
         assert_eq!(film.matches(">Pick anyway</button>").count(), 2, "{film}");
+        let replaced = "DMM replaces it when a release of a kind you allow turns up.";
+        assert_eq!(film.matches(replaced).count(), 2, "{film}");
         assert!(
             film.rfind("release filtered") > film.rfind(r#"<li class="release">"#),
             "{film}"
