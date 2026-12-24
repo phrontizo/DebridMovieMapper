@@ -421,7 +421,7 @@ pub(crate) const KIND_FIELDS: [KindField; 35] = kind_fields![
 ];
 
 /// The kinds of [`KIND_FIELDS`] in the rows "Sound" and "Channels", its last.
-fn sound_fields() -> &'static [KindField] {
+pub(crate) fn sound_fields() -> &'static [KindField] {
     let every: &'static [KindField] = &KIND_FIELDS;
     &every[every.len() - Sound::ALL.len() - Channels::ALL.len()..]
 }

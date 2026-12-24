@@ -246,7 +246,7 @@ Such a file sets no bar, so with no other copy of the title a lower resolution r
 An unchecked file follows the rule for an unverified copy, and one that lacks the wanted subtitles, or passes only by an assumed language, keeps a source of as many points as well.
 A pack whose every copy has the wrong sound is replaced by one pack when one is ready, and otherwise its wrong files go one episode at a time, as do those of any other pack (rule 26).
 A pack of several seasons, and one a swap could not delete, go one episode at a time from the start.
-While a pack is still being read, with a file due a read and its newest reading under a day old, none of its files is replaced for its sound.
+While a pack is still being read, with a file due a read and another read less than a day ago, none of its files is replaced for its sound.
 Before a swap takes a pack, by pack correction, rule 26 or consolidation, every file of it the scan will place on an episode is read, and each file the swap puts in a slot must pass (rule 28).
 A file in no slot that fails costs the pack nothing.
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack.

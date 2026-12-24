@@ -7998,8 +7998,9 @@ impl Store {
     /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
     /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
     /// video, or was not read for its sound, and has the same tracks, its `at` stays too: the file's
-    /// languages have been known since, and the waits counted from it ([`crate::languages`]) must
-    /// not start again. The format and the channels a track has only now make it no other track.
+    /// languages have been known since, and the day an admin has to keep a dub, which is counted
+    /// from it, must not start again. `last_read_at` then says when this read was. The format and the
+    /// channels a track has only now make it no other track.
     pub async fn put_reading(
         &self,
         hash: String,
@@ -8015,13 +8016,15 @@ impl Store {
             let seen_first = |r: &&Reading| {
                 (r.video.is_none() || !r.sound_read) && same(&r.tracks, &probed.tracks)
             };
+            let first = stored.as_ref().filter(seen_first).map(|r| r.at);
             Some(Reading {
-                at: stored.as_ref().filter(seen_first).map_or(at, |r| r.at),
+                at: first.unwrap_or(at),
                 bytes,
                 searched_at: stored.and_then(|r| r.searched_at),
                 tracks: probed.tracks,
                 video: Some(probed.video),
                 sound_read: true,
+                last_read_at: first.map(|_| at),
             })
         })
         .await
@@ -8039,6 +8042,7 @@ impl Store {
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
+            let last_read_at = stored.is_some().then_some(at);
             let known = stored.unwrap_or(Reading {
                 at,
                 bytes,
@@ -8046,10 +8050,12 @@ impl Store {
                 searched_at: None,
                 video: None,
                 sound_read: false,
+                last_read_at: None,
             });
             Some(Reading {
                 video: known.video.or(Some(Video::default())),
                 sound_read: true,
+                last_read_at,
                 ..known
             })
         })
@@ -8259,9 +8265,9 @@ impl Store {
     /// Name the files of the release `hash` in `kept_files` and `file_languages` as `info`, the
     /// debrid account's listing of it, lists them, whether the release has a record or not: another
     /// debrid service lists the same files under other paths (rules 9 and 36 of the unread-files
-    /// design). Of two rows that name one file the newer stays. A row whose file the listing does
-    /// not hold stays as it is, and so does one that does not decode. With nothing to rename it
-    /// writes nothing.
+    /// design). Of two rows that name one file the newer stays, which of two readings is the one read
+    /// last. A row whose file the listing does not hold stays as it is, and so does one that does not
+    /// decode. With nothing to rename it writes nothing.
     ///
     /// Each table is renamed in a transaction of its own, `kept_files` first, and only that one can
     /// fail the call: readings that cannot be renamed are logged and passed over, and their files
@@ -8275,7 +8281,7 @@ impl Store {
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let kept = |k: &Keep| (k.bytes, k.at);
             name_rows_as_listed(&db, KEPT_FILES_TABLE, &hash, &info, kept)?;
-            let read = |r: &Reading| (r.bytes, r.at);
+            let read = |r: &Reading| (r.bytes, r.last_read());
             if let Err(e) = name_rows_as_listed(&db, FILE_LANGUAGES_TABLE, &hash, &info, read) {
                 error!(
                     "the readings of {} could not be named as the debrid service lists its files ({e}); those files count as unread",
@@ -18803,6 +18809,7 @@ mod tests {
             searched_at: None,
             video: Some(video),
             sound_read: true,
+            last_read_at: None,
         };
         assert_eq!(
             st.all_readings().await,
@@ -18956,6 +18963,7 @@ mod tests {
                 searched_at: Some(6),
                 video: Some(Video::default()),
                 sound_read: true,
+                last_read_at: None,
             }
         );
     }
@@ -18979,6 +18987,7 @@ mod tests {
             searched_at: Some(6),
             video: None,
             sound_read: false,
+            last_read_at: None,
         }
     }
 
@@ -18989,7 +18998,8 @@ mod tests {
     }
 
     /// The read for the picture adds the video. The file's languages have been known since the read
-    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound.
+    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound. When
+    /// this read was is stored apart from it.
     #[tokio::test]
     async fn a_second_reading_keeps_when_it_was_searched_for() {
         let video = Video {
@@ -19008,6 +19018,7 @@ mod tests {
         let with_its_video = Reading {
             video: Some(video),
             sound_read: true,
+            last_read_at: Some(50),
             ..reading_from_before()
         };
         assert_eq!(
@@ -19022,6 +19033,7 @@ mod tests {
             .unwrap();
         let again = Reading {
             at: 60,
+            last_read_at: None,
             ..with_its_video.clone()
         };
         assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], again);
@@ -19034,6 +19046,7 @@ mod tests {
             .unwrap();
         let changed = Reading {
             at: 70,
+            last_read_at: None,
             tracks: other,
             ..with_its_video
         };
@@ -19079,6 +19092,7 @@ mod tests {
                     at,
                     tracks: tracks.clone(),
                     sound_read: true,
+                    last_read_at: (at != now).then_some(now),
                     ..before.clone()
                 };
                 assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], after);
@@ -19101,11 +19115,13 @@ mod tests {
         let known = Reading {
             video: Some(Video::default()),
             sound_read: true,
+            last_read_at: Some(50),
             ..reading_from_before()
         };
         assert_eq!(readings["Film.mkv"], known);
         let unknown = Reading {
             at: 50,
+            last_read_at: None,
             tracks: vec![],
             searched_at: None,
             ..known
@@ -19333,6 +19349,30 @@ mod tests {
             assert_eq!(keeps, after, "{case}");
             assert_eq!(readings, after, "{case}");
         }
+    }
+
+    /// Of two readings of one file the one read last stays, though the file's languages were known
+    /// first by it: the other one does not say what the sound is.
+    #[tokio::test]
+    async fn a_reading_read_again_stays_beside_a_newer_first_one() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let row = r#"{"at":40,"bytes":9,"tracks":[],"video":{"codec":null,"picture":null,"width":0,"height":0}}"#;
+        st.put_raw_row("file_languages", "aaaa|Old/Film.mkv", row.as_bytes());
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, same.into(), 50)
+            .await
+            .unwrap();
+        st.name_languages_as_listed("aaaa".into(), listed_as(&[("Film.mkv", 9)]))
+            .await
+            .unwrap();
+        let readings = &st.all_readings().await["aaaa"];
+        assert_eq!(readings.len(), 1);
+        let left = &readings["Film.mkv"];
+        assert_eq!(
+            (left.at, left.last_read_at, left.sound_read),
+            (5, Some(50), true)
+        );
     }
 
     /// Rule 11: readings that cannot be read or written are no readings, so they fail no renaming.

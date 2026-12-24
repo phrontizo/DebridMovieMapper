@@ -5491,7 +5491,7 @@ mod tests {
         let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
         let mut record: Value = serde_json::from_str(&text).unwrap();
         let points = record["points"].as_object_mut().unwrap();
-        for field in &KIND_FIELDS[20..] {
+        for field in crate::points::sound_fields() {
             points.remove(field.name).expect("a kind of the sound");
         }
         change(&mut record);

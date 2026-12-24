@@ -1497,6 +1497,10 @@ pub struct QualitySummary {
     /// a difference (rule 40), on a quality `languages.rs` judged. `points::Rank::due` asks it.
     #[serde(skip)]
     pub kinds_due: bool,
+    /// What the names of the release say of the sound, on a quality `languages.rs` gave the sound of
+    /// the track that counts. Judged again, the quality then goes by them as it did the first time.
+    #[serde(skip)]
+    pub named_sound: Option<NamedSound>,
 }
 
 /// A [`QualitySummary`] as a record holds it.

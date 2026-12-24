@@ -14,6 +14,10 @@ A `Reading` holds the tracks read from one file, when they were read (`at`), the
 Its tracks stay valid, so the file counts as before until it is read once more (rule 16 of the points design, `a_reading_from_before_is_still_judged_for_its_languages`).
 `sound_read` says whether the tracks were read for the format and the channels of the sound too.
 It is false in a reading written before DMM read those, whose tracks and video stay valid the same way until the file is read once more (rule 39 of the points design).
+Such a second read that finds the same tracks leaves `at` as it was, since the languages were known from then on, and stores its own time in `last_read_at`.
+`Reading::last_read` answers that time, or `at` where there is none, as in every row of 99f926c.
+The day an admin has to keep a dub goes by `at` (`Judged::settled_at`).
+Whether the reading job is still going through a torrent, and which of two readings of one file is the newer, go by the last read.
 A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
 A file whose tracks could not be parsed in three runs of the reading job in a row has a reading with no tracks (`language_check.md`).
 The store keeps the readings in its `file_languages` table (`store.md`), and `Readings` is all of them, by lowercased hash, then path.
@@ -110,6 +114,7 @@ Where a track of the file has the basic format the names give, they speak of tha
 DTS is the exception, since names often give it beside TrueHD: `NamedSound::dts` keeps which kind of DTS they give, and every DTS track of the file is of that kind (`a_dts_track_is_of_the_kind_the_name_gives_beside_another_format`).
 A track whose container says that it is DTS Express or DTS-HD HRA (`Track::plain_dts`) stays DTS.
 The answer holds the track as it was read too, which says what came from a name.
+A quality that has the sound of a track keeps what the names said beside it (`QualitySummary::named_sound`), so that judging it a second time picks the same track (`a_quality_judged_twice_counts_as_one_judged_once`).
 
 ## Which copy may replace which
 
@@ -221,7 +226,7 @@ For the same question `with_a_passed_release` adds the release to the standings,
 It compares the codes `probe::to_iso639_2` gives, so `en` and `eng` are one language while `zh` and `yue` are two, since a file that passes for `zh` can fail for `yue` (`a_change_of_the_code_is_a_change_of_language`).
 `search_due` says whether a file with the wrong sound, or one read and found unchecked, is searched for again (rule 30, ruling AK of the unread-files plan): at once when it never was, `SEARCH_AGAIN_SECS` (a week) after a search that found nothing, or as soon as the day after a change is over.
 A change counts only when its day was still running at the last search, or began after it: a later search already used the new setting.
-`Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and its newest reading is less than `HALF_READ_WAIT_SECS` (a day) old.
+`Judged::still_being_read` says whether the reading job is still going through a torrent: one of its files that nobody keeps is due a read, and one of its files was read last less than `HALF_READ_WAIT_SECS` (a day) ago (`a_file_of_a_pack_read_a_second_time_waits_for_the_rest`).
 The upgrade pass then replaces none of its files for its sound, so a pack in the wrong language throughout is replaced by one pack (planning decision 3 of the unread-files plan, `a_torrent_is_still_being_read_for_a_day_after_its_newest_reading`).
 `still_being_read_for_its_kinds` counts a file due for its picture alone too, or for its sound alone while that can make a difference, and the pass asks it for a file of a ruled-out kind (ruling 54 of the points plan, `upgrade.md`).
 `was_read` says whether a file has a reading at all.

@@ -46,9 +46,18 @@ pub struct Reading {
     /// the points design). A track read for them may still say neither.
     #[serde(default)]
     pub sound_read: bool,
+    /// When the file was read last, where a later read left `at` as it was. `None` when `at` says
+    /// it, and on a row of a build that did not store it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<u64>,
 }
 
 impl Reading {
+    /// When the file was read last, whatever for. `at` is when its languages became known.
+    pub(crate) fn last_read(&self) -> u64 {
+        self.last_read_at.unwrap_or(self.at)
+    }
+
     /// Whether the file was read for everything `points` can judge it by: for its picture, and for
     /// its sound while that can make a difference (rules 19 and 40 of the points design). Until then
     /// nothing is replaced, moved or deleted for what the file counts as.
@@ -438,6 +447,8 @@ struct JudgedFile {
     read: bool,
     /// When it was read ([`Reading::at`]).
     read_at: Option<u64>,
+    /// When it was read last ([`Reading::last_read`]).
+    last_read: Option<u64>,
     /// When a search for a replacement last found nothing ([`Reading::searched_at`]).
     searched_at: Option<u64>,
     /// An admin keeps the file, for every slot but these.
@@ -476,7 +487,9 @@ struct Heard {
 /// picture what was read from it, `video`, then what its path says, `named`, and the release's last
 /// (rules 14 and 15 of the points design). The format and the channels of the sound are those of
 /// the track that counts ([`counted_track`]) among the tracks `heard` holds beside the languages
-/// wanted, and where there is none those of the names (rules 36 to 38). Answers that track.
+/// wanted, and where there is none those of the names (rules 36 to 38). Answers that track. What the
+/// names of the release say of the sound stays on the quality, so that judging it again picks the
+/// same track.
 fn put_kinds<'t>(
     quality: &mut QualitySummary,
     named: NamedKinds,
@@ -484,7 +497,11 @@ fn put_kinds<'t>(
     heard: Option<(&'t [Track], &LangReq)>,
     points: &Points,
 ) -> Option<CountedTrack<'t>> {
-    let named = named.or(NamedKinds::of_quality(quality));
+    let mut of_the_release = NamedKinds::of_quality(quality);
+    if let (Some(_), Some(sound)) = (heard, quality.named_sound) {
+        of_the_release.sound = sound;
+    }
+    let named = named.or(of_the_release);
     quality.codec = video.codec.or(named.codec);
     quality.picture = match video.picture {
         // The probe does not reach the part of a file that tells the two apart.
@@ -501,6 +518,7 @@ fn put_kinds<'t>(
         None => (named.sound.format, named.sound.channels),
     };
     quality.dts = named.sound.dts;
+    quality.named_sound = counted.as_ref().map(|_| of_the_release.sound);
     if quality.resolution == 0 {
         quality.image_resolution = video.resolution();
     }
@@ -848,6 +866,7 @@ impl Stored<'_> {
             standing: reading.map_or(unread, |r| judge(&r.tracks, title)),
             read: reading.is_some(),
             read_at: reading.map(|r| r.at),
+            last_read: reading.map(Reading::last_read),
             searched_at: reading.and_then(|r| r.searched_at),
             kept_but_for: self.kept_but_for(path),
             newly_wrong: false,
@@ -1191,14 +1210,15 @@ impl Judged {
     }
 
     /// Whether one of the files of the torrent `hash` that nobody keeps is `due` and its newest
-    /// reading is under [`HALF_READ_WAIT_SECS`] old at `now`.
+    /// reading is under [`HALF_READ_WAIT_SECS`] old at `now`. A file read a second time, for its
+    /// picture or its sound, counts by that read ([`Reading::last_read`]).
     fn half_read(&self, hash: &str, now: u64, due: impl Fn(&JudgedFile) -> bool) -> bool {
         let Some(torrent) = self.torrents.get(&hash.to_ascii_lowercase()) else {
             return false;
         };
         let files = || torrent.files.values();
         let one_is_due = files().any(|f| due(f) && f.kept_but_for.is_none());
-        let newest = files().filter_map(|f| f.read_at).max();
+        let newest = files().filter_map(|f| f.last_read).max();
         one_is_due && newest.is_some_and(|at| now < at.saturating_add(HALF_READ_WAIT_SECS))
     }
 
@@ -1240,6 +1260,7 @@ impl Judged {
             standing: Standing::Passed { stated },
             read: true,
             read_at: None,
+            last_read: None,
             searched_at: None,
             kept_but_for: None,
             newly_wrong: false,
@@ -1827,6 +1848,7 @@ pub(crate) mod fixtures {
             searched_at: None,
             video: Some(Video::default()),
             sound_read: true,
+            last_read_at: None,
         }
     }
 
@@ -2343,7 +2365,16 @@ mod tests {
         let an_hour_ago = read_at(now - 3600);
         assert!(being_read(vec![("a", "S01E01.mkv", an_hour_ago.clone())]));
         let a_day_ago = read_at(now - HALF_READ_WAIT_SECS);
-        assert!(!being_read(vec![("a", "S01E01.mkv", a_day_ago)]));
+        assert!(!being_read(vec![("a", "S01E01.mkv", a_day_ago.clone())]));
+        // A second read counts here, and not for the day an admin has to keep a dub.
+        let read_again = Reading {
+            last_read_at: Some(now - 3600),
+            ..a_day_ago
+        };
+        let rows = vec![("a", "S01E01.mkv", read_again)];
+        assert!(being_read(rows.clone()));
+        let judged = Judged::of(&records, &readings(rows), &Keeps::new(), &prefs());
+        assert!(!judged.settled_at(now).newly_wrong("a", "S01E01.mkv"));
         let both = vec![
             ("a", "S01E01.mkv", an_hour_ago.clone()),
             ("a", "S01E02.mkv", an_hour_ago),
@@ -3290,7 +3321,7 @@ mod tests {
     #[test]
     fn a_file_waits_for_its_sound_only_while_that_can_make_a_difference() {
         let same_everywhere = with_points(|p| {
-            for field in &crate::points::KIND_FIELDS[20..31] {
+            for field in &crate::points::sound_fields()[..Sound::ALL.len()] {
                 (field.of)(p).points = -7;
             }
         });
@@ -3342,6 +3373,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Judging a quality that was judged already changes nothing: the sound of the track that counts
+    /// never passes for what the names say. The names of these releases give Atmos, DTS:X or the
+    /// channels, their files' own say nothing, and what the names add is worth less than what the
+    /// file says by itself, or is on "Never", so that another track counts.
+    #[test]
+    fn a_quality_judged_twice_counts_as_one_judged_once() {
+        use Sound::{Aac, Dd, DdPlus, Dts, TrueHd};
+        let settings = [
+            prefs(),
+            with_points(|p| (p.truehd_atmos.never, p.truehd.points) = (true, 50)),
+            with_points(|p| (p.truehd_atmos.points, p.truehd.points) = (-30, 50)),
+            with_points(|p| (p.dts_x.never, p.dd.points) = (true, 9)),
+            with_points(|p| (p.seven_one.never, p.stereo.points) = (true, 20)),
+        ];
+        let sounds: [&[(&str, Option<Sound>, u32)]; 5] = [
+            &[("eng", Some(TrueHd), 8), ("eng", Some(Dd), 2)],
+            &[("eng", Some(Dts), 6), ("eng", Some(DdPlus), 6)],
+            &[("eng", None, 0), ("eng", Some(Aac), 2)],
+            &[("rus", Some(TrueHd), 8), ("eng", Some(Dts), 0)],
+            &[],
+        ];
+        let named = |sound, channels| QualitySummary {
+            sound,
+            channels,
+            dts: Some(Sound::DtsX),
+            ..quality(false).unwrap()
+        };
+        let releases = [
+            named(Some(Sound::TrueHdAtmos), Some(Channels::SevenOne)),
+            named(Some(Sound::DtsX), None),
+            named(None, None),
+        ];
+        let mut picked_another = 0;
+        for prefs in &settings {
+            for tracks in &sounds {
+                for release in &releases {
+                    let mut rec = film_added(skyfall(), PATH);
+                    let Files::Read(files) = &mut rec.files else {
+                        unreachable!()
+                    };
+                    files[0].quality = Some(release.clone());
+                    let records = [("a".to_string(), rec)];
+                    let rows = readings(vec![("a", PATH, heard(tracks))]);
+                    let judged = Judged::of(&records, &rows, &Keeps::new(), prefs);
+                    let once = judged.as_judged("a", &records[0].1);
+                    let twice = judged.as_judged("a", &once);
+                    let of = |rec: &TorrentRecord| rec.read_files()[0].quality.clone().unwrap();
+                    let (once, twice) = (of(&once), of(&twice));
+                    let as_the_file = judged.as_the_file("a", PATH, &once);
+                    let case = format!("{tracks:?} named {:?}", release.sound);
+                    assert_eq!(once.kinds(), twice.kinds(), "{case}");
+                    assert_eq!(once.kinds(), as_the_file.kinds(), "{case}");
+                    picked_another += usize::from(once.sound == Some(Dd));
+                }
+            }
+        }
+        assert!(
+            picked_another > 0,
+            "a track the names say nothing of counts"
+        );
     }
 
     /// Rule 17 of the points design, for the sound: a release found again counts by the sound of its
@@ -3570,6 +3663,7 @@ mod tests {
     fn a_stored_reading_reads_back_and_may_lack_the_optional_fields() {
         let mut written = reading(&["eng*", "?"], &["fre"]);
         written.searched_at = Some(9);
+        written.last_read_at = Some(8);
         let json = serde_json::to_string(&written).unwrap();
         assert_eq!(serde_json::from_str::<Reading>(&json).unwrap(), written);
 
@@ -3588,6 +3682,7 @@ mod tests {
                 searched_at: None,
                 video: None,
                 sound_read: false,
+                last_read_at: None,
             }
         );
     }

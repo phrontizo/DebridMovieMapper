@@ -242,7 +242,9 @@ Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|`
 A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
 `put_reading(hash, path, bytes, probed, at)` writes the tracks and the video of a file in place of its earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
-When the earlier reading has no video, or was not read for its sound, and holds the same tracks, its `at` stays too, so the waits counted from it do not start again, such as the day an admin has to keep a dub (`a_second_reading_keeps_when_it_was_searched_for`).
+When the earlier reading has no video, or was not read for its sound, and holds the same tracks, its `at` stays too, so the day an admin has to keep a dub, which is counted from it, does not start again (`a_second_reading_keeps_when_it_was_searched_for`).
+`last_read_at` then holds the time of this read (`languages.md`).
+It is left out of a row whose `at` says it, and 99f926c passes over it.
 Two tracks are the same when their kind and language are (`probe::Track::same_language`), since the read for the sound is what adds the format and the channels (`a_reading_for_the_sound_keeps_when_the_file_was_first_read`).
 `put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when it has none (`an_unparsed_file_keeps_the_languages_it_had`).
 Either write marks the reading as read for its sound (`sound_read`).
@@ -264,6 +266,7 @@ A table that cannot be read fails `try_all_keeps`, and nothing may then be repla
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).
+Of two readings that is the one read last (`a_reading_read_again_stays_beside_a_newer_first_one`).
 A row whose file is not in the listing stays as it is, and so does a row that does not decode, which has no size to match by.
 Each table is renamed in a transaction of its own, `kept_files` first, and with nothing to rename neither opens one to write.
 A `kept_files` table that cannot be read or written fails the call and leaves both tables as they were (`a_renaming_that_fails_leaves_both_tables_as_they_were`).

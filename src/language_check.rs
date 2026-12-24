@@ -1807,11 +1807,14 @@ mod tests {
             run_once(&app, &tries).await;
         }
         assert_eq!(reader.read().len(), 3);
+        let stored = app.store.all_readings().await["h001"]["Film.1.mkv"].clone();
+        assert!(stored.last_read_at.is_some(), "it was read again");
         let after = Reading {
             sound_read: true,
+            last_read_at: stored.last_read_at,
             ..before
         };
-        assert_eq!(app.store.all_readings().await["h001"]["Film.1.mkv"], after);
+        assert_eq!(stored, after);
     }
 
     /// Store a reading in Russian, as the build before the picture was read wrote it, of the film

@@ -18488,6 +18488,56 @@ mod tests {
         }
     }
 
+    /// Rules 24 and 40, for a pack an older build read: its file on "Never" waits for the rest, while
+    /// the reading job reads the pack again for its sound or its picture. A second read counts as one
+    /// though the file goes on holding when its languages were first read. So one pack replaces the
+    /// pack and not a single for each file.
+    #[tokio::test]
+    async fn a_file_of_a_pack_read_a_second_time_waits_for_the_rest() {
+        use crate::points::Sound::{Dd, Dts};
+        for for_the_sound in [true, false] {
+            let held = Shelf::episodes(&[
+                (E1, q1080_bluray(), english()),
+                (E2, q1080_bluray(), english()),
+            ]);
+            let new = || heard(Dd, 6);
+            let offers = vec![
+                offer(episode_wanted(E1), "hsingle", "1080p.WEB-DL", new()),
+                pack_offer(
+                    "hpack",
+                    "1080p.WEB-DL",
+                    &[(E1, Some(new())), (E2, Some(new()))],
+                ),
+            ];
+            let shelf = Shelf::with_slots(vec![held], offers).await;
+            rule_out(&shelf, |p| match for_the_sound {
+                true => p.dts.never = true,
+                false => p.bluray.never = true,
+            })
+            .await;
+            let store = &shelf.app.store;
+            for episode in [E1, E2] {
+                match for_the_sound {
+                    true => read_before_the_sound(store, "hold", &Shelf::old_path(episode)),
+                    false => read_before_the_picture(store, "hold", &Shelf::old_path(episode)),
+                }
+            }
+            for (episode, added) in [(E1, &[][..]), (E2, &["hpack"][..])] {
+                let read = store.put_reading(
+                    "hold".into(),
+                    Shelf::old_path(episode),
+                    9,
+                    heard(Dts, 6).tracks.into(),
+                    now_secs() - 3600,
+                );
+                read.await.unwrap();
+                shelf.pass().await;
+                let case = format!("for the sound: {for_the_sound}, {episode:?} read");
+                assert_eq!(shelf.added(), added, "{case}");
+            }
+        }
+    }
+
     /// Rule 24, for the qualities alone: every episode gains the step or is ruled out. One that
     /// gains less, that has as many points and is unchecked, or that still has to be read keeps the
     /// pack, and so does one at 2160p while that is allowed.

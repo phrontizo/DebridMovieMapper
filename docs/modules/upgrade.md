@@ -403,8 +403,8 @@ A pack with a file at 2160p, on "Never", is judged at each file as well (`a_pack
 This page calls the replacement of a pack by a pack under this rule pack correction (`replace_pack`).
 
 **A pack still being read waits** (planning decision 3 of the unread-files plan, `languages::Judged::still_being_read`).
-While one of a pack's files is due a read and its newest reading is under a day old, neither rule 26 of the unread-files design nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
-Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, `a_ruled_out_file_of_a_pack_half_read_waits_a_day_for_the_rest`, and for a picked pack `a_picked_pack_on_never_half_read_waits_a_day_for_the_rest`).
+While one of a pack's files is due a read and another was read, for the first time or again, less than a day ago, neither rule 26 of the unread-files design nor phase (2) replaces any of its files for their sound or for a ruled-out kind, and pack correction leaves it alone too.
+Once the rest is read and has the wrong sound, one pack replaces it; when the rest is still unread a day later, phase (2) replaces the files read (`a_pack_half_read_waits_a_day_for_the_rest`, `a_ruled_out_file_of_a_pack_half_read_waits_a_day_for_the_rest`, `a_file_of_a_pack_read_a_second_time_waits_for_the_rest`, and for a picked pack `a_picked_pack_on_never_half_read_waits_a_day_for_the_rest`).
 For a file of a ruled-out kind, those due for their picture alone, or for a sound that counts, do so as well, so a pack read before DMM read pictures waits up to a day for the rest (`still_being_read_for_its_kinds`, ruling 54 of the points plan, `a_ruled_out_file_waits_a_day_for_the_pictures_of_its_pack`).
 A file an admin keeps is not waited for.
 

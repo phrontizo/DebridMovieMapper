@@ -94,7 +94,7 @@ A quality written before the codec and the picture were read has neither, and on
 `hdr10_from_disc` says that the picture is `DolbyVisionWithHdr10` for the disc of the release alone, with no name that mentions HDR.
 The record keeps it, since a file of that release whose own name says WEB is `DolbyVisionOnly`.
 A record without it counts as one whose name mentions HDR, and the build before ignores it.
-`image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
+`image_resolution`, `kinds_due` and `named_sound` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
 On those qualities `sound` and `channels` are the ones of the track that counts (`languages.md`).
 `QualitySummary::kinds` gives the six kinds, with `image_resolution` where no name gives a resolution.
 Points are never stored.
