@@ -177,7 +177,9 @@ Its slot still moves at once, and a copy DMM fetched is not held back.
 `selection::DecidedTables::read` calls `settled_at`, and a `Judged` built without it holds nothing back.
 
 `once_read` takes every file that waits to be read for one that was, of the kinds its names give and with languages that pass.
-Only the Settings page uses it, to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`); nothing is moved or removed by it.
+The Settings page uses it to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`), and the upgrade engine to ask whether a release would last before it is staged (`upgrade.md`); nothing is moved or removed by it.
+For the same question `with_a_passed_release` adds the release to the standings, and `keep_only` leaves out the torrents that have no say in it.
+`may_state_the_language` says whether a release may state a wanted language: it may, until DMM has read the file wanted and found that it passes without stating one.
 
 ## Waits
 

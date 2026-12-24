@@ -261,6 +261,7 @@ A search for a wrong-sound file, for one of a ruled-out kind, or for one read an
 A release whose check gives no answer on three passes is passed over for the title for a week, and the releases below it are tried.
 So is one whose add, or the first lookup after it, the debrid service fails with a 408 or a 5xx on three passes, one it cannot find after the add, and one it goes on looking up without listing its files.
 One the debrid service refuses to add, that turned out not to be ready, whose tracks cannot be read, or that has no file for the film or the episode wanted, is passed over for a week for what it was staged for, or the same ones would use up the 60 adds of every pass.
+One whose add is refused with a 403 in place of a copy on "Never" is not asked for in its place again for a week.
 
 For a day after a language setting changed, no slot moves for it, dedup plans nothing, the upgrade pass stages nothing and a swap prunes nothing, so a mistaken setting can be put back (rule 14).
 The same holds for a day after an admin's points, a "Never" or the step changed (rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).

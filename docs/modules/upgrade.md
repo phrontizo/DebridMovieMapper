@@ -343,7 +343,9 @@ The log of a pick put off for a day gives that answer by its status alone (`the_
 A 401, a 402, a 429 and an add that never reached the service count nothing, and nor does a 403 to a lookup (`an_add_that_fails_for_the_account_or_unsent_is_never_counted`).
 A 403 to an add can be about the release or about the account.
 It counts once the pass ends, and only when the debrid service took another add of that pass (`note_what_failed`, ruling 98 of the points plan, `a_refusal_counts_as_a_fault_in_a_pass_that_took_another_add`).
-A pack refused so in place of a pack with a file of a ruled-out kind is not asked for in its place again for a week, since the search for each of the old pack's files would find it again on another day (`a_refused_pack_is_tried_once_a_week_though_the_weeks_are_spread`).
+A release refused so in place of a copy of a ruled-out kind is not asked for in its place again for a week, whether it is a film, a single episode or a pack (`note_a_refusal`, `a_refused_release_waits_a_week_in_place_of_a_copy_on_never`).
+For a pack that also covers the search for each of the old pack's files, which would find it again on another day (`a_refused_pack_is_tried_once_a_week_though_the_weeks_are_spread`).
+In place of an allowed copy it is asked for on every pass.
 The count is the title's alone, and a check that gives an answer ends it (`note_answered`, `the_count_of_faults_is_the_title_s_and_ends_with_an_answer`).
 A pick and a fetch neither count nor ask.
 
@@ -358,7 +360,7 @@ What a release staged as a pack was found to hold stays in `PACKS_FOUND`, `NOT_S
 `rank_changes`, a pack's replacement and consolidation skip it (`passed_over_for_now`, `a_release_that_was_of_no_use_is_not_staged_again_for_a_week`, `a_pack_that_was_not_ready_is_not_staged_again_for_a_week`).
 An add counts as refused for a 4xx by the account move's test (`provider::refused_for_the_release`), and the next release is tried (`a_release_whose_add_is_refused_is_passed_over_for_a_week`).
 A 402 is left out here, though the move takes it for a refusal of the release, since it can be about the account.
-After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered for the week (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`).
+After a 401, a 402, a 403, a 408, a 5xx or no answer the film or episode waits for the next pass with no other release tried, and a 429 ends the pass, with nothing remembered for the week (`an_add_that_fails_for_no_fault_of_the_release_is_not_remembered`), except after a 403 in place of a copy of a ruled-out kind (above).
 A fault that passes says nothing of a release: no lookup after the add was answered, its files could not be selected, it is still being looked up, or it lists no files (`UpgradePass::faulted`, `a_release_nobody_answered_for_is_not_remembered_as_of_no_use`).
 Such a release is not staged again in the visit, and the next pass tries it afresh, until it has met such a fault on three passes (`UNANSWERED`, above).
 A release that lists files and no video among them is no such fault, whatever its status: it is passed over for the title for the week (`a_release_with_no_video_is_not_staged_again_for_a_week`).
@@ -381,7 +383,7 @@ Every episode the old pack serves has to gain at least the step at its own file,
 When one does not, the episodes go one at a time (`a_pack_with_one_better_file_goes_one_episode_at_a_time`).
 Phase (2) asks this with what its search for the sample found, so it costs no search of its own.
 It asks only when the swap could delete the pack (`may_replace_whole`) and every file the pack serves was read, is kept by nobody and is due a search.
-A file of a ruled-out kind counts in its week too: it is not searched for, and it is among the files the new pack must improve on, since the weeks of a pack's files can start on different days (`a_pack_whose_files_wait_from_different_days_is_still_replaced_whole`).
+A file of a ruled-out kind and an unchecked one count in their week too: neither is searched for, and both are among the files the new pack must improve on, since the weeks of a pack's files can start on different days (`a_pack_whose_files_wait_from_different_days_is_still_replaced_whole`, `an_unchecked_file_in_its_week_does_not_hold_its_pack_back`).
 An episode whose slot names another copy in the account does not hold the pack back and keeps its slot (`serves_the_rest_elsewhere`, ruling 53 of the points plan, `a_pack_beside_a_better_single_is_replaced_whole`).
 The swap then deletes the old pack only when its own file of that episode is worth no more than a copy left ("The languages of a replaced copy", above).
 One the pack does not serve for any other reason does (`an_episode_left_out_for_another_reason_keeps_the_pack`).
@@ -471,13 +473,19 @@ So where rule 40 keeps the torrent a swap replaces and dedup ranks its copy at l
 A consolidation pack that ranks no higher than singles that all stay can do this.
 Any other adoption is an `Upgrade`, which always ranks above the copy it replaces.
 Before the film pass, phases (1) and (2), a swap of one pack for another and consolidation stage a candidate, they ask whether it would last (`foresee`, `Foreseen::lasts`).
+Phase (2) asks it for an episode whose file in the pack has the wrong sound too, since another torrent can hold that episode in the right sound at more points (`a_wrong_sound_is_not_replaced_beside_a_better_copy`).
+They ask about one candidate at a time and stop at the first that would last, and the runtime gets its thread back before each question.
+The question looks only at the torrents that share a film or episode with the candidate, and at those that share another with one of them, and so on (`LibraryNow::around`), since dedup compares no other torrent with it.
 The question puts the candidate in the library as if it was staged and swapped in, and runs dedup's own planner on that (`undone_by_dedup`), as the swap asks it again once the candidate is staged (below).
 So the answer is what dedup would do, whatever stands beside the copy that is replaced (`the_question_before_staging_answers_as_dedup_does`).
 A candidate dedup would delete is not staged, and that is logged at debug.
 It counts at its release's quality, or at its file's where DMM read it before, capped by the file the search result names.
-Its languages are not known yet, so it is taken to pass and to state a wanted language.
+It has its own hash, so a tie at equal points falls as dedup would decide it (`a_tie_is_decided_by_the_hash_of_the_release`).
+It has the size the search gives, shared over its episodes where that is the size of a whole pack, so a clip in another torrent is seen as one (`a_clip_beside_the_other_copy_holds_no_release_back`).
+Its languages are not known yet, so it is taken to pass and to state a wanted language, unless DMM read the release before and knows that it states none (`languages::may_state_the_language`).
 A dub by its name and a copy that states no language therefore hold nothing back, since dedup lets neither cost such a release (`a_dub_or_a_copy_of_no_stated_language_holds_no_replacement_back`).
 One that turns out to state none is dropped after its check when dedup would then delete it, and remembered for a week.
+After that week its reading answers the question, so it is not staged again while the copy that stays is there (`a_release_known_to_state_no_language_is_not_staged_again`).
 Nor does a copy hold it back that is turned away for the film or episode, is an open pick's, has the wrong sound or is unchecked (`a_copy_turned_away_that_stays_does_not_hold_back_an_upgrade`, `a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one`).
 A copy whose file nobody has read yet counts as one that will pass, in every phase: dedup would delete the candidate once the file was read, so the visit waits for the read.
 The film pass names the torrents the swap would replace, those the candidate makes redundant among them, phase (1) the singleton, phase (2) the pack when nothing else needs it, and a swap of one pack for another the old pack.
