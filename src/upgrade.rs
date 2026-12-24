@@ -8484,8 +8484,9 @@ async fn replace_pack(
             let episodes = Replacing::Episodes(&rec.provides);
             foreseen = Some(foresee(app, &title, episodes, Taking::Of(pack_hash)).await);
         }
+        let replaced = [pack_hash.to_string()];
         if let Some(foreseen) = &foreseen {
-            if !foreseen.lasts(&cand, &[pack_hash.to_string()]).await {
+            if !foreseen.lasts(&cand, &replaced).await {
                 continue;
             }
         }
