@@ -217,13 +217,14 @@ mod tests {
         const ALLOWED: [(&str, &str); 6] = [
             ("src/acquire.rs", "title_check"),
             ("src/release.rs", "named_seasons"),
-            ("src/upgrade.rs", "is_single_episode_stream"),
-            ("src/upgrade.rs", "is_pack_stream"),
+            ("src/upgrade/candidates.rs", "is_single_episode_stream"),
+            ("src/upgrade/candidates.rs", "is_pack_stream"),
             ("src/jellyfin_sync.rs", "titles_by_path"),
             ("src/ui/pages/copy.rs", "episode_screen"),
         ];
         let root = env!("CARGO_MANIFEST_DIR");
         let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let tests = test_files(&dirs[0]);
         let (mut files, mut allowed, mut found) = (0, Vec::new(), Vec::new());
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
@@ -234,6 +235,7 @@ mod tests {
                 }
                 let file = path.strip_prefix(root).unwrap().display().to_string();
                 if path.extension().is_none_or(|e| e != "rs")
+                    || tests.contains(&path)
                     || file == "src/vfs.rs"
                     || file == "src/numbering.rs"
                 {
@@ -288,6 +290,7 @@ mod tests {
     fn only_points_compares_two_copies() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut dirs = vec![std::path::Path::new(root).join("src")];
+        let tests = test_files(&dirs[0]);
         let (mut files, mut found, mut in_points) = (0, Vec::new(), Vec::new());
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
@@ -297,7 +300,7 @@ mod tests {
                     continue;
                 }
                 let file = path.strip_prefix(root).unwrap().display().to_string();
-                if path.extension().is_none_or(|e| e != "rs") {
+                if path.extension().is_none_or(|e| e != "rs") || tests.contains(&path) {
                     continue;
                 }
                 files += 1;
@@ -396,7 +399,7 @@ mod tests {
             "points::shown_parts(&a, points).0[0].1 > 0",
             "effective_score(&a)",
         ] {
-            assert_ne!(offences("src/upgrade.rs", read), 0, "{read}");
+            assert_ne!(offences("src/upgrade/films.rs", read), 0, "{read}");
         }
         for read in [
             "a.resolution == 0",
@@ -406,7 +409,7 @@ mod tests {
             "copies.max_by_key(|q| q.bytes).map(|q| q.resolution)",
             "f(copies.sort_by_key(|q| q.hash), a.resolution)",
         ] {
-            assert_eq!(offences("src/upgrade.rs", read), 0, "{read}");
+            assert_eq!(offences("src/upgrade/films.rs", read), 0, "{read}");
         }
         for (file, read) in [
             ("src/release.rs", "points.total(&a.kinds())"),
@@ -501,6 +504,62 @@ mod tests {
                 &name[..end]
             })
             .unwrap_or_default()
+    }
+
+    /// The files under `src` that hold a module declared in another file and marked `#[cfg(test)]`
+    /// there.
+    fn test_files(src: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
+        let mut dirs = vec![src.to_path_buf()];
+        let mut found = std::collections::HashSet::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let root = path == src.join("mapper.rs") || path == src.join("main.rs");
+                let children = if root || path.ends_with("mod.rs") {
+                    dir.clone()
+                } else {
+                    path.with_extension("")
+                };
+                for name in test_mods(&std::fs::read_to_string(&path).unwrap()) {
+                    found.insert(children.join(name).with_extension("rs"));
+                }
+            }
+        }
+        found
+    }
+
+    /// The modules that `src` declares under a `#[cfg(test)]` and that have a file of their own.
+    fn test_mods(src: &str) -> Vec<&str> {
+        src.split("#[cfg(test)]\n")
+            .skip(1)
+            .filter_map(|after| {
+                let line = after.lines().next()?.trim_start();
+                let (_, name) = line.split_once("mod ")?;
+                name.strip_suffix(';')
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_test_module_with_a_file_of_its_own_is_known_by_its_mark() {
+        let src = "mod a;\n#[cfg(test)]\nmod b;\n#[cfg(test)]\npub(crate) mod c;\n\
+                   #[cfg(test)]\nmod d {\n}\n#[cfg(test)]\nuse e::F;\nmod g;\n";
+        assert_eq!(test_mods(src), ["b", "c"]);
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let tests = test_files(&src);
+        for file in ["test_log.rs", "ui/browser.rs", "upgrade/films/tests.rs"] {
+            assert!(tests.contains(&src.join(file)), "{file} holds only tests");
+        }
+        for file in ["upgrade/films.rs", "upgrade/mod.rs", "ui/mod.rs"] {
+            assert!(!tests.contains(&src.join(file)), "{file} holds code");
+        }
     }
 
     /// `src` without the items marked `#[cfg(test)]`, each from its mark to its end

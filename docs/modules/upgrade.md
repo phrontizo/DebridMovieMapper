@@ -1,6 +1,30 @@
-# `upgrade.rs`
+# `upgrade`
 
 Daily quality-upgrade + full-season consolidation engine (SP3).
+Its code is in the files of `src/upgrade/`:
+
+| File | Holds |
+|------|-------|
+| `mod.rs` | `UpgradeSkip`, and the names other modules use |
+| `pass.rs` | The pass: `run_upgrade_once`, `UpgradePass`, the order of the queue, the limits of a pass, and what is asked before each add (`may_stage`) |
+| `language_backfill.rs` | `LanguageBackfill`, the one-time fetch of a title's TMDB languages |
+| `copies.rs` | The copies of a title as the pass weighs them, their standing against the language settings, and which of them serves |
+| `checks.rs` | The checks of a staged release (`check_staged`, `check_staged_pack`) and `worth_the_swap` |
+| `library.rs` | `prunable_after_swap`, `LibraryNow` and `foresee`: what a swap may prune, and whether dedup would undo it |
+| `swap.rs` | `apply_upgrade`, the prunes behind a swap, and the roll-back of a staged copy |
+| `picks.rs` | `stage_pick`, `swap_in_pick`, and when a pick gives way (`give_to_a_better_copy`) |
+| `candidates.rs` | `rank_changes`, `rank_cached_pack_candidates`, and how a pack is told from a single |
+| `staging.rs` | Adding a release to be checked (`stage_and_await_cached`), and `sweep_staging_intents` |
+| `memory.rs` | What is remembered of releases between passes, for as long as the process runs |
+| `films.rs` | `try_upgrade_movie` |
+| `episodes.rs` | `try_upgrade_show`, and the upgrade of single episodes |
+| `packs.rs` | Splitting a pack into singles, and replacing one whole (`replace_pack`) |
+| `consolidation.rs` | Gathering a season's single episodes into a pack |
+
+The documentation and the comments of other modules write `upgrade::X` for an item of any of these files.
+Each file's tests are in `tests.rs` in the directory named after it, and what the tests of several files share is in `test_support.rs`.
+A log line's target names the file (`debridmoviemapper::upgrade::films`), and `RUST_LOG=debridmoviemapper::upgrade=debug` covers them all.
+
 A pass reads the configuration once, when it starts, and carries that snapshot to every step in an `UpgradePass`, which reads as the `AppState` it wraps except that its `config` is the snapshot.
 So the languages, the points, `UPGRADE_BUDGET_PER_TICK` and `UPGRADE_IDLE_SECS` stay as they were when the pass started, and the engine's `probe_file` and `audio_unchecked` are given the pass's prefs; a change made during the pass applies from the next one (`an_upgrade_pass_keeps_one_configuration_from_start_to_end`).
 A pass whose snapshot has the engine off (`UPGRADE_INTERVAL_SECS=0`) does nothing; the scheduler runs none while the engine is off (`scheduler.md`).

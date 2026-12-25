@@ -58,7 +58,7 @@ pub fn token(var: &str) -> Option<String> {
 /// How long to wait before each retry of a torrent lookup that answered 404
 /// (`provider::torrent_info_retrying_not_found`). TorBox's `mylist?id=` sometimes answers 404 for
 /// a torrent that exists (the service's staging retries it too, see `STAGED_INFO_BACKOFF` in
-/// `src/upgrade.rs`), which would otherwise fail a live test.
+/// `src/upgrade/staging.rs`), which would otherwise fail a live test.
 pub const INFO_NOT_FOUND_BACKOFF: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -333,7 +333,7 @@ pub async fn find_ids_by_hash(
 /// times, `every` apart, until it returns an id. TorBox's backend can lag right after an add: the
 /// listing may leave out a torrent whose own lookup already reports `downloaded` (the same
 /// inconsistency that makes `mylist?id=` 404 a torrent that exists, see `STAGED_INFO_BACKOFF` in
-/// `src/upgrade.rs`), so one listing can't show the torrent is missing. On giving up, the error
+/// `src/upgrade/staging.rs`), so one listing can't show the torrent is missing. On giving up, the error
 /// says how many listings failed (with the last error) and how many left the torrent out.
 pub async fn poll_until_listed<F, Fut, E>(
     list: F,
