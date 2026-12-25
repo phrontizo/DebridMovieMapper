@@ -184,8 +184,7 @@ pub(crate) struct DueFile {
     /// The title the file is placed on.
     pub kind: MediaKind,
     pub tmdb_id: u64,
-    /// It is due for its languages, and not for its picture or its sound alone.
-    pub for_languages: bool,
+    pub read_for: Group,
 }
 
 /// The files to read, in the order to read them (rules 1 to 3, 5 and 6): those of [`unread`] that
@@ -210,7 +209,7 @@ pub(crate) fn due_files(
         now,
     )
     .into_iter()
-    .filter_map(|(hash, path, title, for_languages)| {
+    .filter_map(|(hash, path, title, read_for)| {
         let listed = emittable_video_files(serving.get(&hash)?)
             .into_iter()
             .find(|f| f.path == path)?;
@@ -220,17 +219,15 @@ pub(crate) fn due_files(
             bytes: listed.bytes,
             kind: title.kind,
             tmdb_id: title.tmdb_id,
-            for_languages,
+            read_for,
         })
     })
     .collect()
 }
 
 /// What the records alone say is to be read: the lowercased hash, the path and the title of each
-/// file the job still has to read, and whether it is due for its languages, unless its title is
-/// leaving, its release's corrections cannot be read, or it waits for its next try. It is due for
-/// its languages when the job reads it for them ([`files_to_read`]) and it has no reading, and else
-/// for its picture or its sound alone ([`files_to_see`]).
+/// file the job still has to read, and what for, unless its title is leaving, its release's
+/// corrections cannot be read, or it waits for its next try.
 ///
 /// The ones due for their languages come first (rule 16 of the points design), but for one that
 /// gave [`TRIES_BEFORE_A_WAIT`] times no answer or a busy one: that one goes behind the ones due
@@ -239,9 +236,9 @@ pub(crate) fn due_files(
 /// ones of torrents added by hand, and then those of the torrent that came to the library last.
 ///
 /// The ones due for their sound alone come after all these, also after one that waited out the day
-/// after its last try. Only a file that was busy again and again goes among them, by its tries, for
-/// an hour or more after the last time ([`Tries::is_too_busy`]): it would end every run before it
-/// reached them.
+/// after its last try, and the ones that may hide a commentary after those. Only a file that was
+/// busy again and again goes among the last ones, by its tries, for an hour or more after the last
+/// time ([`Tries::is_too_busy`]): it would end every run before it reached them.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
     readings: &Readings,
@@ -249,7 +246,7 @@ fn unread<'a>(
     unreadable_corrections: &HashSet<String>,
     tries: &Tries,
     now: u64,
-) -> Vec<(String, &'a str, TitleRef, bool)> {
+) -> Vec<(String, &'a str, TitleRef, Group)> {
     let mut unread = Vec::new();
     for file in still_to_read(records, readings, leaving, unreadable_corrections) {
         let StillToRead {
@@ -257,43 +254,49 @@ fn unread<'a>(
             record,
             path,
             title,
-            picture_alone,
-            sound_alone,
+            read_for,
         } = file;
         if tries.waits(&hash, path, now) {
             continue;
         }
         let place = tries.place(&hash, path);
-        let group = if sound_alone || tries.is_too_busy(&hash, path, now) {
-            Group::Sound
-        } else if picture_alone || place >= TRIES_BEFORE_A_WAIT {
-            Group::Picture
+        let is_too_busy = tries.is_too_busy(&hash, path, now);
+        let group = if is_too_busy {
+            Group::Commentary
+        } else if place >= TRIES_BEFORE_A_WAIT {
+            read_for.max(Group::Picture)
         } else {
-            Group::Languages
+            read_for
         };
         let order = (
             group,
             place,
-            !sound_alone,
-            picture_alone,
-            !picture_alone && record.origin == Origin::Fetched,
+            is_too_busy,
+            read_for,
+            read_for == Group::Languages && record.origin == Origin::Fetched,
             Reverse(record.in_library_since()),
         );
-        unread.push((order, (hash, path, title, !picture_alone)));
+        unread.push((order, (hash, path, title, read_for)));
     }
     unread.sort_by_key(|(order, _)| *order);
     unread.into_iter().map(|(_, file)| file).collect()
 }
 
 /// What a file is read for, in the order of [`unread`]. One that was tried in vain stands in a later
-/// group than its own. The sound comes last for any points: comparisons wait for the other two
-/// whatever the points are, and for the sound only while its points can make a difference (rules 19
-/// and 40 of the points design).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
+/// group than its own. The sound comes after the first two for any points: comparisons wait for
+/// those whatever the points are, and for the sound only while its points can make a difference
+/// (rules 19 and 40 of the points design). None waits for a commentary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Group {
+    /// The job reads it for them ([`files_to_read`]) and it has no reading.
     Languages,
+    /// It has no reading of its picture, and is not due for its languages.
     Picture,
+    /// It was read for its picture and not for its sound.
     Sound,
+    /// It was read for all these, before DMM read which sound track is a commentary, and may hold
+    /// one ([`files_to_see`]).
+    Commentary,
 }
 
 /// A file the job still has to read, by what the records alone say.
@@ -304,10 +307,7 @@ struct StillToRead<'a> {
     path: &'a str,
     /// The title the file is placed on.
     title: TitleRef,
-    /// It is due for its picture or its sound and not for its languages.
-    picture_alone: bool,
-    /// It is due for its sound and for nothing else.
-    sound_alone: bool,
+    read_for: Group,
 }
 
 /// The files of [`unread`] in no order, with those that wait for their next try.
@@ -325,8 +325,7 @@ fn still_to_read<'a>(
         }
         let read = readings.get(&hash);
         let for_languages = files_to_read(record, read);
-        // A file with no reading has no video and no sound either, so these are all the files to
-        // read.
+        // A file with no reading is among these too, so they are all the files to read.
         for file in files_to_see(record, read) {
             let Some(title) = file.placement.title() else {
                 continue;
@@ -334,15 +333,19 @@ fn still_to_read<'a>(
             if leaving.contains(&(media_type_of(title.kind), title.tmdb_id)) {
                 continue;
             }
-            let known = reading_of(readings, &hash, &file.path);
+            let read_for = match reading_of(readings, &hash, &file.path) {
+                None if for_languages.iter().any(|f| f.path == file.path) => Group::Languages,
+                None => Group::Picture,
+                Some(known) if known.video.is_none() => Group::Picture,
+                Some(known) if !known.sound_read => Group::Sound,
+                Some(_) => Group::Commentary,
+            };
             files.push(StillToRead {
                 hash: hash.clone(),
                 record,
                 path: &file.path,
                 title,
-                picture_alone: known.is_some()
-                    || !for_languages.iter().any(|f| f.path == file.path),
-                sound_alone: known.is_some_and(|reading| reading.video.is_some()),
+                read_for,
             });
         }
     }
@@ -482,6 +485,11 @@ where
         }
         waits
     };
+    // How many of the files wait for no more than a read for a commentary.
+    let mut for_a_commentary = (due.iter())
+        .filter(|file| file.read_for == Group::Commentary)
+        .count();
+    let mut still_due = due.len() - for_a_commentary;
     let (mut asked, mut read) = (0, 0);
     let (mut wrong_sound, mut no_subtitles, mut no_picture) = (0, 0, 0);
     let mut silent_in_a_row = 0;
@@ -509,7 +517,7 @@ where
         let known = reading_of(&readings, &file.hash, &file.path);
         let request = if prefs.audio == AudioReq::Original && known.is_none() {
             match titles.request(file).await {
-                Err(NoLanguages::Refused) if !file.for_languages => {
+                Err(NoLanguages::Refused) if file.read_for != Group::Languages => {
                     titles.recorded(file).ok_or(NoLanguages::NotNow)
                 }
                 answer => answer,
@@ -551,6 +559,10 @@ where
                 tries.forget(&file.hash, &file.path);
                 silent_in_a_row = 0;
                 read += 1;
+                match file.read_for {
+                    Group::Commentary => for_a_commentary -= 1,
+                    _ => still_due -= 1,
+                }
                 no_picture += usize::from(probed.video.picture.is_none());
                 let unknown = app.engine.audio_unchecked(prefs, &request);
                 match judge(&probed.tracks, &lang_req(prefs, &request), unknown) {
@@ -580,12 +592,16 @@ where
     // A file that never answers keeps the comparisons of its film or episode waiting (ruling 72 of
     // the points plan), so the log counts them all, those that wait for their next try too. For a
     // file that is due for its sound alone they wait only while the points of the sound can make a
-    // difference (rule 40 of the points design).
-    let sound_matters = prefs.points.sound_matters();
+    // difference (rule 40 of the points design), and for a commentary they never do.
+    let is_waited_for = |file: &StillToRead| match file.read_for {
+        Group::Languages | Group::Picture => true,
+        Group::Sound => prefs.points.sound_matters(),
+        Group::Commentary => false,
+    };
     let silent = || {
         still_to_read(&records, &readings, &leaving, &unreadable)
             .iter()
-            .filter(|file| (sound_matters || !file.sound_alone) && serving.contains_key(&file.hash))
+            .filter(|file| is_waited_for(file) && serving.contains_key(&file.hash))
             .filter(|file| tries.silent_for_a_week(&file.hash, file.path, now))
             .count()
     };
@@ -595,13 +611,16 @@ where
             0 => String::new(),
             silent => format!("; {silent} gave no answer for a week"),
         };
+        let again = match for_a_commentary {
+            0 => String::new(),
+            files => format!(" and {files} to read again for a commentary"),
+        };
         info!(
-            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {} still due{silent}",
+            "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {still_due} still due{again}{silent}",
             read,
             wrong_sound,
             no_subtitles,
             no_picture,
-            due.len() - read
         );
     } else if silent > 0 {
         info!("languages: {silent} file(s) gave no answer for a week");
@@ -836,15 +855,18 @@ mod tests {
             ..fetched_single(2)
         };
         let given = Given::of(vec![("aa", by_hand(1)), ("bb", single)]);
-        let file = |hash: &str, tmdb_id, for_languages| DueFile {
+        let file = |hash: &str, tmdb_id, read_for| DueFile {
             hash: hash.into(),
             path: path_of(tmdb_id),
             bytes: 900 * MB,
             kind: MediaKind::Movie,
             tmdb_id,
-            for_languages,
+            read_for,
         };
-        let due = [file("aa", 1, true), file("bb", 2, false)];
+        let due = [
+            file("aa", 1, Group::Languages),
+            file("bb", 2, Group::Picture),
+        ];
         assert_eq!(given.due_files(), due);
     }
 
@@ -928,9 +950,10 @@ mod tests {
         let [aa, bb, cc, dd] = [1, 2, 3, 4].map(path_of);
         let in_order = [dd.clone(), bb.clone(), aa.clone(), cc.clone()];
         assert_eq!(given.due(), in_order);
-        let for_languages = |f: DueFile| f.for_languages;
-        let of_each: Vec<bool> = given.due_files().into_iter().map(for_languages).collect();
-        assert_eq!(of_each, [true, false, false, false]);
+        let due = given.due_files();
+        let of_each: Vec<Group> = due.iter().map(|f| f.read_for).collect();
+        use Group::{Languages, Picture, Sound};
+        assert_eq!(of_each, [Languages, Picture, Sound, Sound]);
 
         for _ in 0..3 {
             assert_eq!(given.due(), in_order);
@@ -993,6 +1016,173 @@ mod tests {
             given.now += 1;
             assert_eq!(given.due()[2], sound, "{hours} hours");
             given.tries.note_busy("cc", &languages, given.now);
+        }
+    }
+
+    /// Store in `given` what was read of `path` of `hash` by a build that did not read which of its
+    /// two sound tracks is a commentary.
+    fn read_before_commentaries(given: &mut Given, hash: &str, path: &str) {
+        let before = Reading {
+            commentary_read: false,
+            ..reading(&["eng", "eng"], &["eng"])
+        };
+        let rows = given.readings.entry(hash.into()).or_default();
+        rows.insert(path.into(), Some(before));
+    }
+
+    /// The files that are read again for a commentary come after every other, the newest torrent
+    /// first, since no comparison waits for them, and also after one that has waited out its day. A
+    /// file that is busy again and again goes behind them for an hour or more, as it would end every
+    /// run before it reached them.
+    #[test]
+    fn files_that_may_hide_a_commentary_come_after_every_other() {
+        let at = |rec: TorrentRecord, added_at: u64| TorrentRecord { added_at, ..rec };
+        let mut given = Given::of(vec![
+            ("aa", at(by_hand(1), 900)),
+            ("bb", at(by_hand(2), 800)),
+            ("cc", at(by_hand(3), 30)),
+            ("dd", at(by_hand(4), 20)),
+            ("ee", at(by_hand(5), 10)),
+        ]);
+        let [older, newer, sound, picture, languages] = [2, 1, 3, 4, 5].map(path_of);
+        read_before_commentaries(&mut given, "aa", &newer);
+        read_before_commentaries(&mut given, "bb", &older);
+        for (hash, path) in [("cc", &sound), ("dd", &picture)] {
+            given.read(hash, path);
+            let rows = given.readings.get_mut(hash).unwrap();
+            let read = rows.get_mut(path).unwrap().as_mut().unwrap();
+            read.sound_read = false;
+            if path == &picture {
+                read.video = None;
+            }
+        }
+        let others = [&languages, &picture, &sound].map(String::as_str);
+        let again = [&newer, &older].map(String::as_str);
+        assert_eq!(given.due(), [&others[..], &again].concat());
+        let due = given.due_files();
+        let of_each: Vec<Group> = due.iter().map(|f| f.read_for).collect();
+        use Group::{Commentary, Languages, Picture, Sound};
+        let groups = [Languages, Picture, Sound, Commentary, Commentary];
+        assert_eq!(of_each, groups);
+
+        // Tried in vain on six days, the others come first all the same.
+        for day in 0..6 {
+            given.now = NOW + day * DAY;
+            for (hash, path) in [("cc", &sound), ("dd", &picture), ("ee", &languages)] {
+                given.tries.note(hash, path, given.now);
+            }
+        }
+        assert_eq!(given.due(), again, "they wait their day");
+        given.now += DAY;
+        assert_eq!(given.due()[3..], again);
+
+        // Each of these waits a day after three tries too.
+        for _ in 0..3 {
+            given.tries.note("aa", &newer, given.now);
+        }
+        assert_eq!(given.due()[3..], [older.as_str()]);
+        given.now += DAY;
+        assert_eq!(given.due()[3..], [&older, &newer].map(String::as_str));
+
+        for busy in 1..=4 {
+            given.tries.note_busy("cc", &sound, given.now);
+            let last = given.due().pop().unwrap();
+            assert_eq!(last == sound, busy == 4, "busy {busy} times");
+        }
+        given.now += 3_600;
+        assert_eq!(given.due()[3..], [&older, &newer].map(String::as_str));
+    }
+
+    /// Store in `app` what [`read_before_commentaries`] does, for the film `id` of [`films`].
+    fn put_reading_before_commentaries(app: &AppState, id: u64, sound: &[&str]) {
+        let before = Reading {
+            commentary_read: false,
+            ..reading(sound, &["eng"])
+        };
+        let row = serde_json::to_vec(&before).unwrap();
+        let key = format!("h{id:03}|{}", path_of(id));
+        app.store.put_raw_row("file_languages", &key, &row);
+    }
+
+    /// A file read before DMM read commentaries is read once more, when it has two sound tracks. A
+    /// dub that passed by its English commentary then has the wrong sound, and an admin has the day
+    /// after that read to keep it. The line of the run counts such files apart from those due.
+    #[tokio::test]
+    async fn a_file_that_may_hide_a_commentary_is_read_once_more() {
+        let mut reader = Reader::default();
+        let dub = mkv(&["rus", "eng commentary"], &["eng"]);
+        reader.tracks.insert(path_of(1), dub.clone());
+        reader.tracks.insert(path_of(2), mkv(&["eng"; 2], &["eng"]));
+        let reader = Arc::new(reader);
+        let (app, _) = app_with(films(1..=35), unchanged, reader.clone()).await;
+        put_reading_before_commentaries(&app, 1, &["rus", "eng"]);
+        put_reading_before_commentaries(&app, 2, &["eng", "eng"]);
+        put_reading_before_commentaries(&app, 3, &["eng"]);
+        let standing = || async {
+            let records = app.store.all_torrents().await;
+            let readings = app.store.try_all_readings().await.unwrap();
+            let prefs = &app.config.get().acquisition.prefs;
+            let judged = Judged::of(&records, &readings, &Default::default(), prefs);
+            let judged = judged.settled_at(crate::now_unix_secs());
+            let file = judged.standing("h001", "Film.1.mkv", &crate::store::movie_slot(1));
+            (file, judged.newly_wrong("h001", "Film.1.mkv"))
+        };
+        assert_eq!(standing().await, (Standing::Passed { stated: true }, false));
+
+        let tries = Tries::default();
+        let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
+        let (read, logs) = run().await;
+        assert_eq!(read, 30);
+        assert!(
+            logs.contains("; 2 still due and 2 to read again for a commentary\n"),
+            "{logs}"
+        );
+        let (read, logs) = run().await;
+        assert_eq!(read, 4);
+        assert!(logs.contains("4 file(s): 1 with the wrong sound"), "{logs}");
+        assert!(logs.ends_with("; 0 still due\n"), "{logs}");
+        assert_eq!(run().await, (0, String::new()));
+        assert_eq!(reader.read()[32..], ["Film.1.mkv", "Film.2.mkv"]);
+        assert_eq!(standing().await, (Standing::WrongSound, true));
+        let readings = app.store.all_readings().await;
+        assert_eq!(readings["h001"]["Film.1.mkv"].tracks, dub);
+        assert_eq!(readings["h002"]["Film.2.mkv"].at, 1, "nothing new");
+    }
+
+    /// A read for a commentary that fails leaves the file as it was read before: one with no answer
+    /// is asked for again as any other, three times and then once a day, and one that finds nothing
+    /// to parse in three runs ends it. No comparison waits, so the line about files that have given
+    /// no answer for a week leaves such a file out.
+    #[tokio::test]
+    async fn a_read_for_a_commentary_that_fails_keeps_the_reading() {
+        for (failed, reads) in [(ProbeError::Transient, 4), (ProbeError::Corrupt, 3)] {
+            let reader = Arc::new(Reader::default());
+            reader.fail("Film.1.mkv", Some(failed));
+            let (app, _) = app_with(films(1..=1), unchanged, reader.clone()).await;
+            put_reading_before_commentaries(&app, 1, &["rus", "eng"]);
+            let before = app.store.all_readings().await["h001"]["Film.1.mkv"].clone();
+            let tries = Tries::default();
+            let mut said = String::new();
+            for _ in 0..5 {
+                said += &capture_async(tracing::Level::INFO, run_once(&app, &tries))
+                    .await
+                    .1;
+            }
+            assert_eq!(reader.read().len(), 3, "{failed:?}");
+            for tried in tries.all().values_mut() {
+                tried.at -= 8 * DAY;
+                tried.since = tried.since.map(|since| since - 8 * DAY);
+            }
+            for _ in 0..3 {
+                said += &capture_async(tracing::Level::INFO, run_once(&app, &tries))
+                    .await
+                    .1;
+            }
+            assert_eq!(reader.read().len(), reads, "{failed:?}");
+            assert!(!said.contains("gave no answer"), "{failed:?}: {said}");
+            let after = app.store.all_readings().await["h001"]["Film.1.mkv"].clone();
+            assert_eq!((after.at, &after.tracks), (before.at, &before.tracks));
+            assert_eq!(after.commentary_read, failed == ProbeError::Corrupt);
         }
     }
 

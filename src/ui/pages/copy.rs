@@ -467,9 +467,9 @@ fn track_language(track: &Track) -> String {
 }
 
 /// What DMM read of a file's languages, as its line on a copy's page says it (rule 39): "Sound:
-/// English, Russian. Subtitles: English.", each language once, in the order of the tracks; "No
-/// sound." or "No subtitles." for a file without such a track; and that DMM could not read them
-/// for a file whose tracks could not be parsed.
+/// English, Russian. Subtitles: English.", each language once, in the order of the tracks, and a
+/// commentary as "English (commentary)"; "No sound." or "No subtitles." for a file without such a
+/// track; and that DMM could not read them for a file whose tracks could not be parsed.
 fn languages_line(reading: &Reading) -> String {
     if reading.tracks.is_empty() {
         return "DMM could not read its languages.".to_string();
@@ -477,7 +477,10 @@ fn languages_line(reading: &Reading) -> String {
     let said = |kind: TrackKind, label: &str, none: &str| {
         let mut names: Vec<String> = Vec::new();
         for track in reading.tracks.iter().filter(|t| t.kind == kind) {
-            let name = track_language(track);
+            let mut name = track_language(track);
+            if track.commentary {
+                name += " (commentary)";
+            }
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -748,10 +751,11 @@ impl FileLanguages {
     }
 
     /// Which sound track `file` of the copy `hash` counts by (rule 38 of the points design), by its
-    /// language: "DMM counts its English sound track.". `None` for a file with fewer than two.
+    /// language: "DMM counts its English sound track.". `None` for a file with fewer than two, a
+    /// commentary not counted.
     fn track_line(&self, hash: &str, file: &FileRecord) -> Option<String> {
         let tracks = &self.readings.get(&file.path)?.as_ref()?.tracks;
-        let sounds = tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+        let sounds = tracks.iter().filter(|t| t.is_sound());
         let languages: Vec<String> = sounds.map(track_language).collect();
         if languages.len() < 2 {
             return None;
@@ -4099,6 +4103,55 @@ mod tests {
             ] {
                 assert_eq!(languages_line(&reading(sound, subtitles)), said);
             }
+        }
+
+        /// A commentary is named as one, apart from the sound of the film in the same language.
+        #[test]
+        fn the_line_names_a_commentary() {
+            use crate::languages::fixtures::reading;
+            for (sound, said) in [
+                (
+                    &["eng", "eng commentary", "eng commentary", "rus"][..],
+                    "Sound: English, English (commentary), Russian. No subtitles.",
+                ),
+                (
+                    &["rus", "? commentary"],
+                    "Sound: Russian, not stated (commentary). No subtitles.",
+                ),
+            ] {
+                assert_eq!(languages_line(&reading(sound, &[])), said);
+            }
+        }
+
+        /// The line of the points says which sound track counts of those the film can be watched
+        /// by, so one track beside its commentary is the only one.
+        #[tokio::test]
+        async fn no_commentary_is_among_the_tracks_that_can_count() {
+            let read = |sound: &[&str]| crate::probe::Probed {
+                tracks: crate::languages::fixtures::mkv(sound, &["eng"]),
+                video: crate::probe::Video {
+                    codec: Some(crate::points::Codec::H264),
+                    picture: Some(crate::points::Picture::Sdr),
+                    ..Default::default()
+                },
+            };
+            let one = "Pack/One.S01E01.mkv";
+            let two = "Pack/Two.S01E02.mkv";
+            let files = [
+                (one, bluray(), Some(read(&["eng", "eng commentary"]))),
+                (two, bluray(), Some(read(&["eng", "eng commentary", "rus"]))),
+            ];
+            let body = scored_pack_read_as(&files, |_| {}).await;
+            let scored = with_no_sound("1080p, BluRay, H.264, SDR: 1,140 points.");
+            assert_eq!(kinds_of(&body, one), Some(scored.clone()));
+            let counts = format!("{scored} DMM counts its English sound track.");
+            assert_eq!(kinds_of(&body, two), Some(counts));
+            let block = file_block(&body, one);
+            assert!(
+                block.contains("Sound: English, English (commentary). Subtitles: English."),
+                "{block}"
+            );
+            assert_wording(&body);
         }
 
         /// Rule 39 and ruling G: a track with no language, one the probe assumes is English, and

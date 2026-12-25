@@ -16,6 +16,9 @@ Its tracks stay valid, so the file counts as before until it is read once more (
 It is false in a reading written before DMM read those, whose tracks and video stay valid the same way until the file is read once more (rule 39 of the points design).
 Such a second read that finds the same tracks leaves `at` as it was, since the languages were known from then on, and stores its own time in `last_read_at`.
 `Reading::last_read` answers that time, or `at` where there is none, as in every row of 99f926c.
+`commentary_read` says whether the tracks were read for which of them is a commentary (`probe.md`).
+It is false in a reading written before DMM read that, and `Reading::may_hide_a_commentary` says whether the file is therefore read once more: an MKV with two sound tracks or more is.
+A read for this that marks a track finds other tracks than before, so `at` becomes the time of that read, and an admin has the day from then to keep a dub that had passed by its commentary (`a_reading_for_a_commentary_starts_the_day_again_only_when_it_finds_one`).
 The day an admin has to keep a dub goes by `at` (`Judged::settled_at`).
 Whether the reading job is still going through a torrent, and which of two readings of one file is the newer, go by the last read.
 A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
@@ -36,6 +39,8 @@ They are the same files and the single copies DMM fetched, each with no reading 
 A file due for its sound alone holds a comparison back only while the sound can make a difference (`kinds_due`, below).
 A file is never `Due` for its picture or its sound alone, so a fetched single counts as its fetch left it until the job reads it.
 Then its languages are stored too, and it is judged by them like any other file.
+It also gives the files that may hide a commentary.
+Those hold back nothing, whatever the points are: until the read such a file counts by the reading it has, with every sound track as a sound of the film (`a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back`).
 
 ## A decision to keep a file
 
@@ -88,6 +93,9 @@ Any other tag may stand for the wanted language: `fil` on a film TMDB lists as `
 One such track is enough to leave a failing file unchecked, so a Russian dub with a music track tagged `zxx` is unchecked too, and so is a dub in a rare language outside the probe's tables, such as `haw`.
 A fetch is stricter: `verify` still rejects a release for these tags.
 
+A sound track in this table is one the film can be watched by (`Track::is_sound`).
+A commentary is not, so its language neither makes a dub pass nor makes a file fail, and one that names no language leaves no dub in doubt (`a_commentary_says_nothing_of_the_language_of_the_film`).
+
 `stated` is about the sound only: a subtitle track with no language passes, as it does for a fetch, and changes nothing else.
 
 A silent title (TMDB's `xx`) asks for no sound language, so none of its copies has the wrong sound, whatever its tracks say.
@@ -106,6 +114,7 @@ It looks at the tracks that state a wanted language, by the test `judge` uses fo
 Where none does, it looks at those that state no language, an assumed one and a tag the probe does not know among them, and where there are none of those either, at all of them.
 Of these the one with the most points for its format and its channels together counts, one with neither on "Never" before any other, and the first of equal ones.
 What a format and a channel count are worth comes from `Points::of_a_track` (`points.md`).
+A commentary is never looked at, so an AAC one keeps no DTS file from being ruled out (`a_commentary_has_no_points`).
 
 A track counts as what the file says, with what the names add (rule 37, `a_name_adds_to_a_track_only_what_the_file_leaves_out`).
 A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.

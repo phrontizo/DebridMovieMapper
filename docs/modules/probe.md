@@ -101,3 +101,15 @@ An entry of QuickTime's second layout is read without its boxes, and one of the 
 
 Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).
 Both are stored with the track, so the rule about renamed fields and variants holds for `points::Sound` too (`a_stored_track_may_lack_its_sound`).
+
+### A commentary
+
+`Track::commentary` is set on a sound track of an MKV that is a commentary: its `FlagCommentary` (0x55AF) is 1, or its `Name` (0x536E) holds the word "commentary" in any case (`an_mkv_says_which_sound_is_a_commentary`).
+Only the whole word counts, so "Commentaryless" and "Commentaries" do not, and a flag of 0 does not outweigh the name.
+A broken flag or a name that is no text says nothing.
+The name is neither stored nor logged.
+Where every sound track of a file says it is a commentary, none is taken as one (`a_file_of_commentaries_alone_has_none`).
+A subtitle track is never marked, nor is a track of an MP4.
+
+`Track::is_sound` is the test for a sound track to watch the film by, which a commentary is not.
+`verify` asks it, so a Russian release with an English commentary fails the check of a film wanted in English (`a_commentary_passes_no_check`), and so do `languages.rs` and a copy's page wherever they look for the sound of a file.
