@@ -426,6 +426,10 @@ pub struct AcquisitionEngine {
     /// endpoint persistently errors) is still reaped + re-scraped instead of stranding Pending forever.
     /// In-memory (best-effort), pruned to live listing ids each tick.
     info_fail_since: Arc<Mutex<HashMap<String, Instant>>>,
+    /// When a link to each torrent listed as lost was last asked for ([`Self::has_no_link`]), by id.
+    lost_asked_at: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Whether the last listing showed too many torrents lost ([`Self::too_many_lost`]).
+    many_lost: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the engine may start a fetch (see [`Self::set_fetching_enabled`]). On by default.
     fetching_enabled: std::sync::atomic::AtomicBool,
     /// The lowercased hashes whose file lists showed a torrent of several films (rule 35): a fetch
@@ -940,6 +944,13 @@ pub(crate) fn episode_files_as_corrected(
     out
 }
 
+/// How many torrents may lose their files at the debrid service before a larger share than a tenth
+/// of the account counts as a fault of the service ([`AcquisitionEngine::too_many_lost`]).
+const MANY_LOST: usize = 5;
+
+/// How long after a link to a lost torrent was asked for it is asked for again.
+const LOST_ASKED_EVERY: Duration = Duration::from_secs(3600);
+
 /// The size floor of a feature-length video: smaller ones are samples / extras / featurettes.
 /// `pub(crate)` so every movie-pack / collection check counts features against the same floor.
 pub(crate) const FEATURE_MIN_BYTES: u64 = 700_000_000;
@@ -1115,6 +1126,8 @@ impl AcquisitionEngine {
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
+            lost_asked_at: Arc::new(Mutex::new(HashMap::new())),
+            many_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
             known_sets: std::sync::Mutex::new(HashSet::new()),
             sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
@@ -1376,6 +1389,7 @@ impl AcquisitionEngine {
         self.downloads().clear();
         self.unfinished.clear();
         self.info_fail_since.lock().await.clear();
+        self.lost_asked_at.lock().await.clear();
         self.verify_attempts.lock().await.clear();
         self.validate_fails.lock().await.clear();
     }
@@ -3005,8 +3019,9 @@ impl AcquisitionEngine {
         // the first-seen). Ranking by health (not just "downloaded vs not") is essential: otherwise a
         // newest `error`/`dead` duplicate masks an older but LIVE `downloading` one, and `observe`
         // then reaps+blacklists the hash (`fail_and_reacquire`), abandoning the in-flight download.
-        fn dup_rank(status: &str) -> u8 {
-            match status {
+        fn dup_rank(t: &crate::rd_client::Torrent) -> u8 {
+            match t.status.as_str() {
+                "downloaded" if t.lost => 0,
                 "downloaded" => 2,
                 "magnet_error" | "dead" | "error" | "virus" => 0,
                 _ => 1, // downloading / queued / waiting_files_selection / …
@@ -3026,7 +3041,7 @@ impl AcquisitionEngine {
             match by_hash.get(&key) {
                 // Keep the existing entry only when it ranks at least as healthy (first-seen = newest
                 // wins ties); a strictly-healthier incoming entry replaces it.
-                Some(existing) if dup_rank(&existing.status) >= dup_rank(&t.status) => {}
+                Some(existing) if dup_rank(existing) >= dup_rank(t) => {}
                 _ => {
                     by_hash.insert(key, t);
                 }
@@ -3141,6 +3156,7 @@ impl AcquisitionEngine {
         } else {
             Some(HashMap::new())
         };
+        let too_many_lost = self.too_many_lost(torrents);
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
         for (hash, rec) in &records {
@@ -3244,7 +3260,9 @@ impl AcquisitionEngine {
             // Rule 5: a torrent not complete that the scan's listings have shown stuck for the
             // stall timeout is given up as a dead one is, whatever the record's status or origin.
             // The time survives a restart (`Unfinished::restore`), so it is not counted again.
-            let stuck_since = if dead || t.status == "downloaded" {
+            // One listed as finished whose files the service has lost counts as stuck too.
+            let lost = t.status == "downloaded" && t.lost;
+            let stuck_since = if dead || (t.status == "downloaded" && !lost) {
                 None
             } else {
                 self.unfinished
@@ -3275,6 +3293,14 @@ impl AcquisitionEngine {
                         "observe: tmdb {} hash {} {state} but no IMDB id to re-scrape — leaving in place",
                         req.tmdb_id, short_hash(hash)
                     );
+                    continue;
+                }
+                if lost {
+                    if !too_many_lost && self.has_no_link(t).await {
+                        let why = Removal::SetAside("has lost its files at the debrid service");
+                        self.remove(config, hash, ids, &settling, why, &mut deleted)
+                            .await;
+                    }
                     continue;
                 }
                 debug!(
@@ -4104,6 +4130,69 @@ impl AcquisitionEngine {
             self.reconcile_nudge.send_modify(|n| *n = n.wrapping_add(1));
         }
         removed
+    }
+
+    /// Whether so many finished torrents of the listing `torrents` have lost their files at once
+    /// ([`crate::rd_client::Torrent::lost`]) that the debrid service itself is at fault: more than
+    /// [`MANY_LOST`] and more than a tenth. None of them is removed then. Logged when it begins.
+    fn too_many_lost(&self, torrents: &[crate::rd_client::Torrent]) -> bool {
+        let finished = torrents.iter().filter(|t| t.status == "downloaded");
+        let (all, lost) = finished.fold((0usize, 0usize), |(all, lost), t| {
+            (all + 1, lost + usize::from(t.lost))
+        });
+        let too_many = lost > MANY_LOST && lost * 10 > all;
+        let already = (self.many_lost).swap(too_many, std::sync::atomic::Ordering::SeqCst);
+        if too_many && !already {
+            warn!("observe: the debrid service says it has lost the files of {lost} of {all} torrents; removing none of them for that");
+        }
+        too_many
+    }
+
+    /// Whether the debrid service refuses a link to the largest video file of the torrent `t`, whose
+    /// files it says it has lost. Asked at most once in [`LOST_ASKED_EVERY`]; in between, and when
+    /// the answer says nothing of the torrent, it is `false` and the torrent stays.
+    async fn has_no_link(&self, t: &crate::rd_client::Torrent) -> bool {
+        {
+            let mut asked = self.lost_asked_at.lock().await;
+            asked.retain(|_, at| at.elapsed() < LOST_ASKED_EVERY);
+            if asked.contains_key(&t.id) {
+                return false;
+            }
+            asked.insert(t.id.clone(), Instant::now());
+        }
+        let info = match self.provider.get_torrent_info(&t.id).await {
+            Ok(info) => info,
+            Err(e) => {
+                debug!(
+                    "observe: the files of {}, which the debrid service lost, could not be listed ({e}); asking again later",
+                    short_hash(&t.hash)
+                );
+                return false;
+            }
+        };
+        let videos = crate::vfs::emittable_video_files(&info);
+        let Some(video) = videos.iter().max_by_key(|f| f.bytes) else {
+            return true;
+        };
+        let locator = locator_for(&info, &t.hash, &video.path);
+        self.provider.invalidate(&locator).await;
+        match self.provider.resolve_url(&locator).await {
+            Err(AppError::Unavailable) => true,
+            Ok(_) => {
+                debug!(
+                    "observe: {} is listed as lost but still gives a link; leaving it",
+                    short_hash(&t.hash)
+                );
+                false
+            }
+            Err(e) => {
+                debug!(
+                    "observe: a link to {}, which is listed as lost, could not be asked for ({e}); asking again later",
+                    short_hash(&t.hash)
+                );
+                false
+            }
+        }
     }
 
     /// Remove the torrent `hash` that `observe` settles as `settling`: delete it from the provider
@@ -6220,6 +6309,98 @@ mod tests {
             && seen.added.is_empty()
             && seen.scraper.call_count() == 0
             && st.get_torrent("hstuck".into()).await.map(|r| r.status) == Some(status)
+    }
+
+    /// One `observe` with a stall timeout of [`DAY`] over a listing of `hstuck`, finished but lost,
+    /// and `others` more torrents lost with it, once `prepare` has set the stuck times. The debrid
+    /// service gives a link to it only when `plays`.
+    async fn observe_lost(
+        st: &Store,
+        plays: bool,
+        others: usize,
+        prepare: impl FnOnce(&crate::unfinished::Unfinished),
+    ) -> (Vec<String>, Vec<String>) {
+        let lost = |id: &str, hash: &str| crate::rd_client::Torrent {
+            lost: true,
+            ..torrent(id, hash, "downloaded", 100.0)
+        };
+        let provider = MockProvider {
+            torrent_info_by_id: HashMap::from([(
+                "t-hstuck".to_string(),
+                TI {
+                    id: "t-hstuck".into(),
+                    hash: "hstuck".into(),
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: "Movie.2023.1080p.x265.mkv".into(),
+                        bytes: 10,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            unavailable_torrent_ids: (!plays)
+                .then(|| "t-hstuck".to_string())
+                .into_iter()
+                .collect(),
+            resolved_url: Some("http://cdn/x".into()),
+            ..Default::default()
+        };
+        let (deleted, added) = (provider.deleted.clone(), provider.added.clone());
+        let eng = AcquisitionEngine::new(
+            Arc::new(provider),
+            Arc::new(MockScraper {
+                candidates: vec![cand("h1", true)],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            config_with(prefs(), 5, DAY, 600),
+        );
+        eng.set_fetching_enabled(true);
+        prepare(eng.unfinished());
+        let mut listing = vec![lost("t-hstuck", "hstuck")];
+        listing.extend((0..others).map(|n| lost(&format!("t-o{n}"), &format!("o{n}"))));
+        eng.observe(&listing).await;
+        let deleted = deleted.lock().unwrap().clone();
+        let added = added.lock().unwrap().clone();
+        (deleted, added)
+    }
+
+    /// A settled copy whose files the debrid service has lost for the stall timeout, and gives no
+    /// link to, is deleted and another release fetched. The release itself did nothing wrong, so it
+    /// is not blacklisted.
+    #[tokio::test]
+    async fn a_copy_lost_for_the_timeout_is_replaced() {
+        let st = store();
+        put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+        let (deleted, added) = observe_lost(&st, false, 0, stuck_for(DAY)).await;
+        assert_eq!(deleted, ["t-hstuck"]);
+        assert_eq!(added, ["h1"]);
+        assert!(st.get_torrent("hstuck".into()).await.is_none());
+        assert!(
+            !st.is_blacklisted(MediaKind::Movie, 27205, "hstuck".into())
+                .await
+        );
+    }
+
+    /// It stays before that time is up, while a link to it still works, and while so many others
+    /// are lost with it that the debrid service itself is at fault.
+    #[tokio::test]
+    async fn a_lost_copy_stays_while_it_may_come_back() {
+        for (case, plays, others, secs) in [
+            ("a minute early", false, 0, DAY - 60),
+            ("it still gives a link", true, 0, DAY),
+            ("many are lost", false, MANY_LOST, DAY),
+        ] {
+            let st = store();
+            put_stuck_copy(&st, req(), OwnedStatus::Verified, 1).await;
+            let (deleted, added) = observe_lost(&st, plays, others, stuck_for(secs)).await;
+            assert!(deleted.is_empty() && added.is_empty(), "{case}");
+            assert!(st.get_torrent("hstuck".into()).await.is_some(), "{case}");
+        }
     }
 
     /// Rule 5: a `Pending` copy stuck for the stall timeout is deleted, blacklisted as stalled,

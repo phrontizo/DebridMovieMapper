@@ -195,6 +195,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   A copy stays when its title's details are incomplete, for want of the IMDB id a search needs, and a checked copy (`Verified`, ready to watch) stays until first-start setup is finished, as a dead one does (`docs/modules/acquire.md`).
   A copy that is still arriving, however slowly, is left alone: one whose listing shows more arrived than the listing before, or a speed above 0, whatever it says of seeders.
   A torrent whose status begins with "paused", which only TorBox gives, is never stuck (`docs/modules/unfinished.md`).
+  A finished copy whose files the debrid service has lost is replaced after the same time (`docs/modules/acquire.md`).
   The default was 1800 before the build of 12 December 2026, when the timeout timed only a copy DMM was still fetching.
   A record that holds a value below 86400 is raised to 86400 at the first start of that build, once, with a warning in the log that names the old value, and a stored value of 86400 or more stays (`settings::load_or_seed`, `docs/modules/settings.md`).
   An admin who sets a lower value afterwards keeps it.

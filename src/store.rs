@@ -8263,6 +8263,28 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Drop the readings of the files `paths` of the release `hash`, whose files are read again.
+    pub(crate) async fn forget_readings(
+        &self,
+        hash: String,
+        paths: Vec<String>,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
+                for path in &paths {
+                    let key = file_key(&hash, path);
+                    table.remove(key.as_str()).map_err(db_err)?;
+                }
+            }
+            txn.commit().map_err(db_err)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Name the files of the release `hash` in `kept_files` and `file_languages` as `info`, the
     /// debrid account's listing of it, lists them, whether the release has a record or not: another
     /// debrid service lists the same files under other paths (rules 9 and 36 of the unread-files

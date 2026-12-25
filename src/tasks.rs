@@ -945,6 +945,136 @@ async fn refresh_fileless_infos(
     state.info_refresh = next;
 }
 
+/// The file list of a torrent as its listing `listed` gives it now, when it differs from `held`, the
+/// one DMM holds.
+struct NewFileList {
+    info: crate::rd_client::TorrentInfo,
+    /// The paths in `held` of the video files that have another number now: what was read of them
+    /// may be another file's.
+    renumbered: Vec<String>,
+    /// Whether a file has another path now, came or went.
+    renamed: bool,
+}
+
+/// The new file list of the torrent `held` ([`NewFileList`]), or `None` while the listing gives the
+/// same one or none that can be taken up: no file at all, as Real-Debrid's listing and a lapsed
+/// TorBox entry, no video file, or a video file with no size yet. A held list with no video file is
+/// left to [`refresh_fileless_infos`].
+fn new_file_list(held: &crate::rd_client::TorrentInfo, listed: &Torrent) -> Option<NewFileList> {
+    let as_sorted = |files: &[crate::rd_client::TorrentFile]| {
+        let mut files: Vec<(String, u32, u64)> = (files.iter())
+            .map(|f| (f.path.clone(), f.id, f.bytes))
+            .collect();
+        files.sort();
+        files
+    };
+    if listed.files.is_empty() || !held.hash.eq_ignore_ascii_case(&listed.hash) {
+        return None;
+    }
+    let (before, now) = (as_sorted(&held.files), as_sorted(&listed.files));
+    if before == now {
+        return None;
+    }
+    let info = crate::rd_client::TorrentInfo {
+        files: listed.files.clone(),
+        ..held.clone()
+    };
+    let videos = crate::vfs::emittable_video_files(&info);
+    if videos.is_empty()
+        || videos.iter().any(|f| f.bytes == 0)
+        || crate::vfs::emittable_video_files(held).is_empty()
+    {
+        return None;
+    }
+    let files: Vec<(&str, u64)> = (held.files.iter())
+        .map(|f| (f.path.as_str(), f.bytes))
+        .collect();
+    let renumbered = (held.files.iter())
+        .zip(crate::torrents::pair_with_listing(&info, &files))
+        .filter(|(f, _)| crate::vfs::is_video_file(&f.path))
+        .filter(|(f, at)| at.is_some_and(|i| info.files[i].id != f.id))
+        .map(|(f, _)| f.path.clone())
+        .collect();
+    let paths = |files: &[(String, u32, u64)]| -> Vec<String> {
+        files.iter().map(|(path, _, _)| path.clone()).collect()
+    };
+    let renamed = paths(&before) != paths(&now);
+    Some(NewFileList {
+        info,
+        renumbered,
+        renamed,
+    })
+}
+
+/// Take up the file list of each `downloaded` torrent of `torrents` whose listing gives another one
+/// than DMM holds ([`new_file_list`]). TorBox numbers a torrent's files anew, and can name them
+/// otherwise, when it fetches the torrent again, and a file is asked for by its number: until the
+/// new list is taken up a read is given another file of the torrent, or none.
+///
+/// The readings of the renumbered files are dropped, since the job may have read another file for
+/// them, and those files are read again. The kept files, the readings and the files of the record
+/// are then named as listed, each keeping its placement, and the list is stored. Runs before the
+/// tick reads the records. When a write fails the list held stays, and the next tick tries again.
+async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: &[&Torrent]) {
+    for torrent in torrents {
+        if torrent.status != "downloaded" || torrent.files.is_empty() {
+            continue;
+        }
+        let id = &torrent.id;
+        let new = match (state.seen_torrents.get(id)).map(|(held, _)| held) {
+            Some(held) => new_file_list(held, torrent),
+            None => match state.tmdb_retry.get(id).map(|(_, held)| held) {
+                Some(held) => new_file_list(held, torrent),
+                None => (store.get_info(id.clone()).await)
+                    .and_then(|held| new_file_list(&held, torrent)),
+            },
+        };
+        let Some(new) = new else {
+            continue;
+        };
+        let read_again = new.renumbered.len();
+        let hash = new.info.hash.to_ascii_lowercase();
+        let written = async {
+            if !new.renumbered.is_empty() {
+                store.forget_readings(hash.clone(), new.renumbered).await?;
+            }
+            if new.renamed {
+                store
+                    .name_languages_as_listed(hash.clone(), new.info.clone())
+                    .await?;
+                store
+                    .name_files_as_listed(hash.clone(), new.info.clone())
+                    .await?;
+            }
+            store.put_infos(vec![(id.clone(), new.info.clone())]).await
+        };
+        if let Err(e) = written.await {
+            warn!(
+                "scan: the new file list of torrent {} ({}) could not be stored ({e}); trying again at the next scan",
+                id,
+                short_hash(&hash)
+            );
+            continue;
+        }
+        info!(
+            "scan: the debrid service lists the files of torrent {} ({}) under other numbers or names; took them up, {} file(s) to be read again",
+            id,
+            short_hash(&hash),
+            read_again
+        );
+        if let Some((_, held)) = state.tmdb_retry.get_mut(id) {
+            *held = new.info.clone();
+        }
+        // What the scan remembers of a torrent with no record names its files by their old paths,
+        // so one whose files are named otherwise is placed again.
+        if new.renamed {
+            state.seen_torrents.remove(id);
+        } else if let Some((held, _)) = state.seen_torrents.get_mut(id) {
+            *held = new.info;
+        }
+    }
+}
+
 /// How a [`scan_tick`] ended.
 enum TickEnd {
     /// Shutdown was requested during the identity reads (nothing was recorded) or while the tick
@@ -1371,6 +1501,9 @@ async fn scan_tick(
             );
         }
     }
+
+    // Before the records are read, since a file the debrid service names otherwise is renamed there.
+    take_up_new_file_lists(store, state, &deduped_torrents).await;
 
     // What each listed torrent is shown as comes from its record, read once here: a record whose
     // files are read is shown as it is, and only the files of the others are placed.
@@ -4508,8 +4641,8 @@ pub(crate) fn fresh_dedup_groups(
 /// that the instant repair does not hide (`hidden_ids`, `RepairManager::hidden_torrent_ids`:
 /// `Broken`/`Failed`), and a file list of it in `infos` shows an emittable video file
 /// ([`crate::vfs::emittable_video_files`]). A copy left only as a hidden or not-yet-downloaded
-/// torrent, or whose file list shows no video (a lapsed TorBox entry) or is not at hand, serves
-/// nothing, so it never makes a playable copy look replaceable. Of several file lists of one hash
+/// torrent, one whose files the debrid service has lost ([`Torrent::lost`]), or whose file list
+/// shows no video (a lapsed TorBox entry) or is not at hand, serves nothing, so it never makes a playable copy look replaceable. Of several file lists of one hash
 /// that show a video (one per torrent id the hash was listed under), the one whose torrent id sorts
 /// first is taken, whatever order `infos` comes in.
 pub(crate) fn serving_torrents<'a>(
@@ -4519,7 +4652,7 @@ pub(crate) fn serving_torrents<'a>(
 ) -> HashMap<String, &'a crate::rd_client::TorrentInfo> {
     let playable: std::collections::HashSet<String> = listing
         .iter()
-        .filter(|t| t.status == "downloaded" && !hidden_ids.contains(&t.id))
+        .filter(|t| t.status == "downloaded" && !t.lost && !hidden_ids.contains(&t.id))
         .map(|t| t.hash.to_ascii_lowercase())
         .collect();
     let mut serving: HashMap<String, &crate::rd_client::TorrentInfo> = HashMap::new();
@@ -24053,6 +24186,150 @@ mod scan_tick_tests {
             !state.info_refresh.contains_key("t1"),
             "a refreshed torrent is no longer watched"
         );
+    }
+
+    /// The two episodes of a show (TMDB id 11) in one torrent added directly, their files read, as
+    /// TorBox first listed them, with a store that holds its listing, its record and its readings.
+    async fn two_episodes_held() -> (Store, TorrentInfo) {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let store = Store::in_memory();
+        let held = info(
+            "t1",
+            "h1",
+            &[
+                ("S/Love & War S01E01.mkv", 2_000_000_000),
+                ("S/Love & War S01E02.mkv", 1_900_000_000),
+            ],
+        );
+        let files = (held.files.iter().zip([1, 2]))
+            .map(|(f, episode)| episode_file(&f.path, f.bytes, 11, &[(1, episode)]))
+            .collect();
+        let record = added_directly(vec![show(11, "Love & War", "2001")], files);
+        store.put_torrent("h1".into(), record).await.unwrap();
+        store
+            .put_infos(vec![("t1".into(), held.clone())])
+            .await
+            .unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
+        (store, held)
+    }
+
+    /// One scan over `store` whose listing gives the torrent the files `files`: `(number, path,
+    /// size)`. Returns what it shows.
+    async fn scan_listing_files(store: &Store, files: &[(u32, &str, u64)]) -> ShownTorrent {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let files: Vec<TorrentFile> = (files.iter())
+            .map(|(id, path, bytes)| TorrentFile {
+                id: *id,
+                path: (*path).into(),
+                bytes: *bytes,
+                selected: 1,
+            })
+            .collect();
+        let provider = MockProvider {
+            torrents: vec![Torrent {
+                files,
+                ..listed("t1", "h1")
+            }],
+            ..Default::default()
+        };
+        let calls = provider.info_calls.clone();
+        let app = app(store.clone(), Arc::new(provider), None, false).await;
+        let mut state = start_scan_state(&app).await;
+        let mut shown = done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(calls.lock().unwrap().is_empty(), "the listing is enough");
+        shown.remove(0)
+    }
+
+    /// TorBox numbers a torrent's files anew when it fetches it again, and a file is asked for by
+    /// its number: the scan takes the new numbers up, so no episode plays as another. What was read
+    /// of a file under its old number may be another file's, so it is read again.
+    #[tokio::test]
+    async fn a_scan_takes_up_the_new_numbers_of_a_torrents_files() {
+        let (store, held) = two_episodes_held().await;
+        let (one, two) = (&held.files[0], &held.files[1]);
+        let same = [(0, one.path.as_str(), one.bytes), (1, &two.path, two.bytes)];
+        scan_listing_files(&store, &same).await;
+        assert_eq!(store.try_all_readings().await.unwrap()["h1"].len(), 2);
+
+        let new = [
+            (0, "S/cover.jpg", 5),
+            (1, one.path.as_str(), one.bytes),
+            (2, &two.path, two.bytes),
+        ];
+        let before = store.get_torrent("h1".into()).await.unwrap();
+        let shown = scan_listing_files(&store, &new).await;
+        let numbers = |i: &TorrentInfo| -> Vec<(u32, String)> {
+            i.files.iter().map(|f| (f.id, f.path.clone())).collect()
+        };
+        let expected: Vec<_> = new
+            .iter()
+            .map(|(id, path, _)| (*id, path.to_string()))
+            .collect();
+        assert_eq!(numbers(&shown.info), expected);
+        assert_eq!(
+            numbers(&store.get_info("t1".into()).await.unwrap()),
+            expected
+        );
+        assert!(!store.try_all_readings().await.unwrap().contains_key("h1"));
+        assert_eq!(store.get_torrent("h1".into()).await.unwrap(), before);
+    }
+
+    /// TorBox can name the files otherwise too. Each keeps its episode, and one that kept its number
+    /// keeps what was read of it, under its new name.
+    #[tokio::test]
+    async fn a_scan_takes_up_the_new_names_of_a_torrents_files() {
+        let (store, held) = two_episodes_held().await;
+        let named = |f: &TorrentFile| f.path.replace('&', "and");
+        let (one, two) = (named(&held.files[0]), named(&held.files[1]));
+        let new = [
+            (0, one.as_str(), held.files[0].bytes),
+            (7, two.as_str(), held.files[1].bytes),
+        ];
+        let shown = scan_listing_files(&store, &new).await;
+        let record = store.get_torrent("h1".into()).await.unwrap();
+        let files: Vec<_> = (record.read_files().iter())
+            .map(|f| (f.path.clone(), f.placement.clone()))
+            .collect();
+        let episode = |episode| crate::torrents::Placement::Episodes {
+            tmdb_id: 11,
+            episodes: vec![(1, episode)],
+        };
+        assert_eq!(files, [(one.clone(), episode(1)), (two, episode(2))]);
+        assert_eq!(shown.info.files[1].path, files[1].0);
+        let readings = store.try_all_readings().await.unwrap();
+        assert_eq!(readings["h1"].keys().collect::<Vec<_>>(), [&one]);
+    }
+
+    /// A listing with no files, none of them a video or a video of no size yet is not taken up.
+    #[tokio::test]
+    async fn a_listing_that_lacks_the_files_changes_nothing() {
+        let (store, held) = two_episodes_held().await;
+        let path = held.files[0].path.as_str();
+        for files in [&[][..], &[(3, "S/cover.jpg", 5)], &[(3, path, 0)]] {
+            let shown = scan_listing_files(&store, files).await;
+            assert_eq!(shown.info.files.len(), 2, "{files:?}");
+            assert_eq!(shown.info.files[0].id, 0, "{files:?}");
+            assert_eq!(store.try_all_readings().await.unwrap()["h1"].len(), 2);
+        }
+    }
+
+    /// A copy whose files the debrid service has lost serves nothing, so it makes no other copy look
+    /// redundant.
+    #[test]
+    fn a_lost_torrent_serves_nothing() {
+        let film = info("t1", "h1", &[("Film.2001.mkv", 2_000_000_000)]);
+        let hidden = std::collections::HashSet::new();
+        let whole = listed("t1", "h1");
+        assert_eq!(
+            serving_torrents(std::slice::from_ref(&whole), &hidden, [&film]).len(),
+            1
+        );
+        let lost = Torrent {
+            lost: true,
+            ..whole
+        };
+        assert!(serving_torrents(&[lost], &hidden, [&film]).is_empty());
     }
 
     /// One TMDB circuit breaker covers a tick's file-less refreshes and its identification batch: a

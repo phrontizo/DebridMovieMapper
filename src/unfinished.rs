@@ -100,7 +100,9 @@ impl Unfinished {
     /// from the first listing of its present run of stuck listings: a torrent seen for the first
     /// time has no listing before it, so with a speed of 0 or none it is stuck from this one. Less
     /// of it than before, or the hash listed under another id, is another add of the hash, so its
-    /// run starts again. A torrent the listing shows complete, or does not show, is forgotten. Two
+    /// run starts again. A torrent the listing shows complete, or does not show, is forgotten; one
+    /// whose files the debrid service has lost ([`Torrent::lost`]) counts as stuck though it is
+    /// listed as finished, so its run lasts as long as it stays lost. Two
     /// torrents with the same hash count as one: complete when either is, with the larger
     /// progress, not stuck when either is moving or paused, and the same torrent as before when
     /// either has the id it had.
@@ -110,7 +112,7 @@ impl Unfinished {
         for t in torrents.iter().filter(|t| !t.hash.is_empty()) {
             let hash = t.hash.to_ascii_lowercase();
             let not_stuck = figures_moving(t) || paused(&t.status);
-            let complete = t.status == COMPLETE;
+            let complete = t.status == COMPLETE && !t.lost;
             match index.get(&hash) {
                 Some(&i) => {
                     let l = &mut listed[i].1;
@@ -407,6 +409,27 @@ mod tests {
         let u = Unfinished::new();
         u.note_listing(&[t("a", "unpaused", 40.0, Some(0), Some(0))], 1000);
         assert_eq!(u.stuck_since("a"), Some(1000));
+    }
+
+    /// A finished torrent whose files the debrid service has lost is stuck from the first listing
+    /// that says so, and no longer once they are back.
+    #[test]
+    fn a_lost_torrent_is_stuck_until_its_files_are_back() {
+        let whole = t("a", "downloaded", 100.0, Some(0), Some(0));
+        let lost = Torrent {
+            lost: true,
+            ..whole.clone()
+        };
+        let u = Unfinished::new();
+        assert_eq!(u.note_listing(std::slice::from_ref(&whole), 1000), vec![]);
+        assert_eq!(
+            u.note_listing(std::slice::from_ref(&lost), 2000),
+            vec![put("a", 2000, 100.0)]
+        );
+        assert_eq!(u.note_listing(&[lost], 90_000), vec![]);
+        assert_eq!(u.stuck_since("a"), Some(2000));
+        assert_eq!(u.note_listing(&[whole], 90_060), vec![Remove("a".into())]);
+        assert_eq!(u.stuck_since("a"), None);
     }
 
     #[test]

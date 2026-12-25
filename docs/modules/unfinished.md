@@ -8,6 +8,7 @@ Every time is in unix seconds and comes from the caller, so nothing here reads a
 ## Stuck and moving
 
 A torrent is complete when its status is `"downloaded"`, the test the scan already uses.
+One whose files the debrid service has lost (`Torrent::lost`) is not complete whatever its status says, and it is stuck from the first listing that shows it lost until its files are back (`a_lost_torrent_is_stuck_until_its_files_are_back`).
 A listing shows an unfinished torrent moving when more of it has arrived than at the listing before, or when it gives a speed above 0, whatever it gives of seeders (`Torrent::speed`, `figures_moving`).
 Any other listing shows it stuck: a speed of 0, or no speed, with nothing more arrived; seeders alone do not make it moving.
 A torrent seen for the first time has no listing before it, so one with a speed of 0 or none is stuck from that listing.
