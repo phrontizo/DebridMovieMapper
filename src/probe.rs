@@ -1,17 +1,18 @@
 use crate::config::{AudioReq, SubReq};
-use crate::points::{Codec, Picture, Resolution};
+use crate::points::{Codec, Picture, Resolution, Sound};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
     Subtitle,
     Video,
+    #[default]
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Track {
     pub kind: TrackKind,
     pub language: Option<String>,
@@ -20,6 +21,26 @@ pub struct Track {
     /// language is.
     #[serde(default)]
     pub assumed: bool,
+    /// The format of a sound track, as far as the container says it, which is seldom that it is
+    /// Atmos, DTS:X or DTS-HD MA (rule 37 of the points design). `None` where it says nothing, for
+    /// any other track, and in a reading made before DMM read it (`languages::Reading::sound_read`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<Sound>,
+    /// How many channels a sound track has, the one for low sounds counted, and `None` as `format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
+    /// The container says that the DTS of a sound track is neither DTS-HD MA nor DTS:X, but HRA or
+    /// Express, so a name that says one of the two does not speak of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_dts: bool,
+}
+
+impl Track {
+    /// Whether `other` is a track of the same kind in the same language, whatever the format and
+    /// the channels of either.
+    pub fn same_language(&self, other: &Track) -> bool {
+        self.kind == other.kind && self.language == other.language && self.assumed == other.assumed
+    }
 }
 
 /// What the container says of the picture; each `None` where it says nothing.
@@ -630,9 +651,9 @@ fn ebml_end(base: usize, size: u64) -> Option<usize> {
     usize::try_from(size).ok().and_then(|s| base.checked_add(s))
 }
 
-/// Parse an MKV's track languages and its video. `Corrupt` on a structurally-broken header,
-/// `TracksNotFound` if no `Tracks` element is present in the buffer. Whatever is wrong inside the
-/// description of the video costs only the video.
+/// Parse an MKV's tracks and its video. `Corrupt` on a structurally-broken header, `TracksNotFound`
+/// if no `Tracks` element is present in the buffer. Whatever is wrong inside the description of the
+/// video costs only the video, and inside that of a sound only its format and its channels.
 pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     if detect_container(buf) != Some(ContainerKind::Mkv) {
         return Err(ProbeError::Corrupt);
@@ -747,6 +768,59 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
     }
     video.picture = picture_of(transfer, dolby_vision);
     Ok(Some(video))
+}
+
+/// What a container says of the sound of one track; each `None` where it says nothing.
+#[derive(Clone, Copy, Default)]
+struct TrackSound {
+    format: Option<Sound>,
+    channels: Option<u32>,
+    /// [`Track::plain_dts`].
+    plain_dts: bool,
+}
+
+/// What the sound TrackEntry with the payload `entry` says of its sound. An error when any part of
+/// that is broken.
+fn mkv_sound(entry: &[u8]) -> Result<TrackSound, ProbeError> {
+    let mut sound = TrackSound::default();
+    for element in ebml_children(entry) {
+        match element? {
+            (0x86, id) => {
+                let id = ebml_string(id).unwrap_or_default();
+                sound.format = mkv_sound_format(id);
+                sound.plain_dts = id == "A_DTS/EXPRESS";
+            }
+            (0xE1, audio) => {
+                // An `Audio` element that leaves its `Channels` out has one.
+                sound.channels = Some(1);
+                for element in ebml_children(audio) {
+                    if let (0x9F, value) = element? {
+                        let count = u32::try_from(ebml_uint(value)?);
+                        sound.channels = Some(count.map_err(|_| ProbeError::Corrupt)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(sound)
+}
+
+/// The format the `CodecID` `id` of a sound track stands for. Two of them say that another field
+/// names it, which is not read.
+fn mkv_sound_format(id: &str) -> Option<Sound> {
+    let (codec, variant) = id.split_once('/').unwrap_or((id, ""));
+    match codec {
+        "" | "A_MS" | "A_QUICKTIME" => None,
+        "A_TRUEHD" => Some(Sound::TrueHd),
+        "A_EAC3" => Some(Sound::DdPlus),
+        "A_AC3" => Some(Sound::Dd),
+        "A_DTS" if variant == "LOSSLESS" => Some(Sound::DtsHdMa),
+        "A_DTS" => Some(Sound::Dts),
+        "A_AAC" => Some(Sound::Aac),
+        "A_FLAC" | "A_ALAC" | "A_PCM" | "A_MLP" | "A_TTA1" | "A_WAVPACK4" => Some(Sound::Lossless),
+        _ => Some(Sound::Another),
+    }
 }
 
 /// The child elements of an element with the payload `data`, each its id and its payload. One that
@@ -959,6 +1033,10 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         pos = p_end;
     }
     let assumed = bcp47.is_none() && !saw_language;
+    let sound = match kind {
+        TrackKind::Audio => mkv_sound(&buf[start..end]).unwrap_or_default(),
+        _ => TrackSound::default(),
+    };
     Ok(Track {
         kind,
         // LanguageBCP47 wins when present. Otherwise, Matroska spec: a track with NO Language
@@ -970,6 +1048,9 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
             None => Some("eng".to_string()),
         },
         assumed,
+        format: sound.format,
+        channels: sound.channels,
+        plain_dts: sound.plain_dts,
     })
 }
 
@@ -1013,7 +1094,7 @@ fn read_box_header(buf: &[u8], pos: usize) -> Result<([u8; 4], usize, usize), Pr
 }
 
 /// Walk top-level boxes for `moov`; parse its `trak`s. `TracksNotFound` if no `moov` here. As in
-/// [`parse_mkv_tracks`], a broken description of the video costs only the video.
+/// [`parse_mkv_tracks`], a broken description of the video or of a sound costs only that.
 pub fn parse_mp4_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     let mut pos = 0;
     while pos + 8 <= buf.len() {
@@ -1104,6 +1185,20 @@ fn parse_mp4_moov(buf: &[u8], start: usize, end: usize) -> Result<Probed, ProbeE
     })
 }
 
+/// The first sample entry of the track with the `trak` payload `trak`, or `None` when it has none.
+fn first_sample_entry(trak: &[u8]) -> Result<Option<Mp4Box<'_>>, ProbeError> {
+    let mut table = trak;
+    for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
+        match mp4_children(table).find(|child| !matches!(child, Ok((k, _)) if k != kind)) {
+            Some(child) => table = child?.1,
+            None => return Ok(None),
+        }
+    }
+    // The table's version, its flags and the count of its entries come before them.
+    let entries = table.get(8..).ok_or(ProbeError::Corrupt)?;
+    mp4_children(entries).next().transpose()
+}
+
 /// The bytes of a visual sample entry before its child boxes: its width is at 24 and its height at
 /// 26, 16 bits each.
 const MP4_SAMPLE_ENTRY_HEAD: usize = 78;
@@ -1111,19 +1206,9 @@ const MP4_SAMPLE_ENTRY_HEAD: usize = 78;
 /// What the video track with the `trak` payload `trak` says of its picture, by its first sample
 /// entry, or `None` when it holds a still image. An error when any part of that is broken.
 fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
-    let mut table = trak;
-    for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
-        match mp4_children(table).find(|child| !matches!(child, Ok((k, _)) if k != kind)) {
-            Some(child) => table = child?.1,
-            None => return Ok(Some(Video::default())),
-        }
-    }
-    // The table's version, its flags and the count of its entries come before them.
-    let entries = table.get(8..).ok_or(ProbeError::Corrupt)?;
-    let Some(entry) = mp4_children(entries).next() else {
+    let Some((kind, entry)) = first_sample_entry(trak)? else {
         return Ok(Some(Video::default()));
     };
-    let (kind, entry) = entry?;
     let codec = match &kind {
         b"jpeg" | b"png " => return Ok(None),
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Codec::Hevc,
@@ -1152,6 +1237,195 @@ fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
         width: be_u16(entry, 24)?.into(),
         height: be_u16(entry, 26)?.into(),
     }))
+}
+
+/// The bytes of a sound sample entry before its child boxes: its version is at 8 and its channel
+/// count at 16, 16 bits each.
+const MP4_SOUND_ENTRY_HEAD: usize = 28;
+
+/// What the sound track with the `trak` payload `trak` says of its sound, by its first sample
+/// entry. An error when any part of that is broken.
+///
+/// The channel count of an entry is often 2 whatever the track has, so a box of the format's own
+/// comes before it. Where that does not say them, a count of 1 or 2 says nothing for a format that
+/// has more as a rule. The format is not stated for an encrypted track (`enca`), whose own is in
+/// another box, nor for a type that is not known here: a name can still say it, and could not
+/// correct a wrong one.
+fn mp4_sound(trak: &[u8]) -> Result<TrackSound, ProbeError> {
+    let Some((kind, entry)) = first_sample_entry(trak)? else {
+        return Ok(TrackSound::default());
+    };
+    let mut sound = TrackSound {
+        plain_dts: &kind == b"dtse",
+        ..TrackSound::default()
+    };
+    sound.format = match &kind {
+        b"ac-3" => Some(Sound::Dd),
+        b"ec-3" => Some(Sound::DdPlus),
+        b"mp4a" => Some(Sound::Aac),
+        b"mlpa" => Some(Sound::TrueHd),
+        b"dtsc" | b"dtse" | b"dtsh" => Some(Sound::Dts),
+        b"dtsl" => Some(Sound::DtsHdMa),
+        b"dtsx" | b"dtsy" => Some(Sound::DtsX),
+        b"alac" | b"fLaC" | b"lpcm" | b"ipcm" | b"fpcm" | b"sowt" | b"twos" | b"in24" | b"in32"
+        | b"fl32" | b"fl64" | b"raw " | b"NONE" => Some(Sound::Lossless),
+        b"Opus" | b".mp3" | b"ac-4" | b"mha1" | b"mhm1" | b"samr" | b"sawb" => Some(Sound::Another),
+        _ => None,
+    };
+    let version = be_u16(entry, 8)?;
+    // QuickTime puts more numbers before the boxes of an entry of version 1 or 2.
+    if version == 0 {
+        let children = entry
+            .get(MP4_SOUND_ENTRY_HEAD..)
+            .ok_or(ProbeError::Corrupt)?;
+        for child in mp4_children(children) {
+            match child? {
+                (kind, config) if &kind == b"dac3" => sound.channels = Some(dd_channels(config)?),
+                (kind, config) if &kind == b"dec3" => {
+                    let (count, atmos) = dd_plus_channels(config)?;
+                    sound.channels = Some(count);
+                    if atmos {
+                        sound.format = Some(Sound::DdPlusAtmos);
+                    }
+                }
+                (kind, config) if &kind == b"esds" => sound = mpeg4_sound(config)?,
+                _ => {}
+            }
+        }
+    }
+    if sound.channels.is_none() && version < 2 {
+        let count = be_u16(entry, 16)?;
+        let is_kept = matches!(sound.format, Some(Sound::Lossless | Sound::Another));
+        sound.channels = (is_kept || count > 2).then_some(count.into());
+    }
+    Ok(sound)
+}
+
+/// The channels of a coding mode of DD and DD+ (its `acmod`), with the one for low sounds when it
+/// has that.
+fn coded_channels(acmod: u8, low: bool) -> u32 {
+    const OF_THE_MODE: [u32; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+    OF_THE_MODE[usize::from(acmod & 7)] + u32::from(low)
+}
+
+/// The channels a `dac3` box with the payload `config` says.
+fn dd_channels(config: &[u8]) -> Result<u32, ProbeError> {
+    let byte = config.get(1).ok_or(ProbeError::Corrupt)?;
+    Ok(coded_channels(byte >> 3, byte & 4 != 0))
+}
+
+/// The channels a `dec3` box with the payload `config` says, those of its first programme, and
+/// whether its flag for Atmos is set.
+fn dd_plus_channels(config: &[u8]) -> Result<(u32, bool), ProbeError> {
+    let programmes = config.get(1).ok_or(ProbeError::Corrupt)? & 7;
+    let mut first = None;
+    let mut rest = &config[2..];
+    for _ in 0..=programmes {
+        let &[_, mode, dependent, ..] = rest else {
+            return Err(ProbeError::Corrupt);
+        };
+        let mut channels = coded_channels(mode >> 1, mode & 1 != 0);
+        rest = &rest[3..];
+        if (dependent >> 1) & 15 != 0 {
+            let (&low, after) = rest.split_first().ok_or(ProbeError::Corrupt)?;
+            rest = after;
+            let further = u16::from(dependent & 1) << 8 | u16::from(low);
+            // Bits 0, 1, 4, 5 and 6 each stand for a pair of channels.
+            channels += further.count_ones() + (further & 0b0_0111_0011).count_ones();
+        }
+        first.get_or_insert(channels);
+    }
+    let atmos = rest.first().is_some_and(|flags| flags & 1 != 0);
+    Ok((first.ok_or(ProbeError::Corrupt)?, atmos))
+}
+
+/// What an `esds` box with the payload `config` says of the sound: MPEG-4's description of a stream,
+/// which can hold more formats than AAC.
+fn mpeg4_sound(config: &[u8]) -> Result<TrackSound, ProbeError> {
+    let broken = ProbeError::Corrupt;
+    let stream = descriptor(3, config.get(4..).ok_or(broken)?)?;
+    // The stream's id and its flags, which say which of three more fields follow.
+    let flags = stream.get(2).ok_or(broken)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*stream.get(at).ok_or(broken)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let decoder = descriptor(4, stream.get(at..).ok_or(broken)?)?;
+    let object = decoder.first().ok_or(broken)?;
+    let format = match object {
+        0x40 | 0x66..=0x68 => Some(Sound::Aac),
+        0xA5 => Some(Sound::Dd),
+        0xA6 => Some(Sound::DdPlus),
+        // DTS, DTS-HD HRA and DTS Express; then DTS-HD MA.
+        0xA9 | 0xAA | 0xAC => Some(Sound::Dts),
+        0xAB => Some(Sound::DtsHdMa),
+        // MP3, Opus, AC-4 and Vorbis.
+        0x69 | 0x6B | 0xAD | 0xAE | 0xDD => Some(Sound::Another),
+        _ => None,
+    };
+    let own = decoder.get(13..).ok_or(broken)?;
+    let channels = if format == Some(Sound::Aac) && !own.is_empty() {
+        aac_channels(descriptor(5, own)?)
+    } else {
+        None
+    };
+    Ok(TrackSound {
+        format,
+        channels,
+        plain_dts: matches!(object, 0xAA | 0xAC),
+    })
+}
+
+/// The payload of the MPEG-4 descriptor `data` starts with, which must be of the type `tag`. Its
+/// length is written in up to four bytes of seven bits, the high bit of each saying that another
+/// one follows.
+fn descriptor(tag: u8, data: &[u8]) -> Result<&[u8], ProbeError> {
+    if data.first() != Some(&tag) {
+        return Err(ProbeError::Corrupt);
+    }
+    let mut length = 0;
+    for at in 1..=4 {
+        let byte = *data.get(at).ok_or(ProbeError::Corrupt)?;
+        length = length << 7 | usize::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            let payload = data.get(at + 1..at + 1 + length);
+            return payload.ok_or(ProbeError::Corrupt);
+        }
+    }
+    Err(ProbeError::Corrupt)
+}
+
+/// The channels an AAC configuration (`AudioSpecificConfig`) says, and `None` where it leaves them
+/// to the stream.
+fn aac_channels(config: &[u8]) -> Option<u32> {
+    let mut bits = config
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |at| u32::from(byte >> at & 1)));
+    let mut take = |count: u32| (0..count).try_fold(0, |sum, _| Some(sum << 1 | bits.next()?));
+    let kind = match take(5)? {
+        31 => 32 + take(6)?,
+        kind => kind,
+    };
+    // The sampling frequency: a line of a table, or the number itself.
+    if take(4)? == 15 {
+        take(24)?;
+    }
+    match take(4)? {
+        // Parametric stereo: one channel that is played as two. HE-AAC (5) with one channel can
+        // hold it too, and only the stream shows whether it does.
+        1 if kind == 29 => Some(2),
+        1 if kind == 5 => None,
+        count @ 1..=6 => Some(count),
+        7 | 12 | 14 => Some(8),
+        11 => Some(7),
+        _ => None,
+    }
 }
 
 /// The big-endian 16-bit number at `at` in `data`.
@@ -1192,11 +1466,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
     let (m_start, m_end) = match mdia {
         Some(r) => r,
         None => {
-            return Ok(Track {
-                kind: TrackKind::Other,
-                language: None,
-                assumed: false,
-            })
+            return Ok(Track::default());
         }
     };
     let mut kind = TrackKind::Other;
@@ -1222,10 +1492,17 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         }
         pos = b_end;
     }
+    let sound = match kind {
+        TrackKind::Audio => mp4_sound(&buf[start..end]).unwrap_or_default(),
+        _ => TrackSound::default(),
+    };
     Ok(Track {
         kind,
         language,
         assumed: false,
+        format: sound.format,
+        channels: sound.channels,
+        plain_dts: sound.plain_dts,
     })
 }
 
@@ -2736,11 +3013,13 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("jpn".into()),
                 assumed: false,
+                ..Default::default()
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             },
         ];
         let req = LangReq {
@@ -2776,11 +3055,13 @@ mod tests {
                 kind: TrackKind::Video,
                 language: None,
                 assumed: false,
+                ..Default::default()
             },
             Track {
                 kind: TrackKind::Audio,
                 language: None,
                 assumed: false,
+                ..Default::default()
             },
         ];
         let req = LangReq {
@@ -2881,6 +3162,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: language.map(str::to_string),
             assumed,
+            ..Default::default()
         }
     }
 
@@ -3284,15 +3566,400 @@ mod tests {
         for (file, parse) in [(mkv, parse_mkv_tracks as Parse), (mp4, parse_mp4_tracks)] {
             let whole = parse(&file).expect("parse").video;
             assert_eq!(whole.picture, Some(Picture::DolbyVisionWithHdr10));
-            for at in 0..file.len() {
-                let _ = parse(&file[..at]);
-                for value in [0, 1, 0x40, 0x7F, 0x80, 0xFF] {
-                    let mut changed = file.clone();
-                    changed[at] = value;
-                    let _ = parse(&changed);
-                }
+            change_each_byte(&file, parse);
+        }
+        let mkv = mkv_with_sounds(&[("A_DTS", Some(&mkv_audio(Some(6))))]);
+        let entries = [
+            mp4_sound_entry(b"ec-3", 2, &dec3(7, true, Some(2), &[1, 16])),
+            mp4_sound_entry(b"ac-3", 2, &dac3(7, true)),
+            mp4_sound_entry(b"mp4a", 2, &esds(0x40, &aac(2, 6))),
+        ];
+        let mp4 = mp4_with_sounds(&entries.map(|entry| stsd(&entry)));
+        for (file, parse) in [(mkv, parse_mkv_tracks as Parse), (mp4, parse_mp4_tracks)] {
+            assert!(parse(&file).expect("parse").tracks[0].format.is_some());
+            change_each_byte(&file, parse);
+        }
+    }
+
+    /// Parse `file` cut at each of its bytes, and with each of them changed.
+    fn change_each_byte(file: &[u8], parse: fn(&[u8]) -> Result<Probed, ProbeError>) {
+        for at in 0..file.len() {
+            let _ = parse(&file[..at]);
+            for value in [0, 1, 0x40, 0x7F, 0x80, 0xFF] {
+                let mut changed = file.to_vec();
+                changed[at] = value;
+                let _ = parse(&changed);
             }
         }
+    }
+
+    // ── the sound ────────────────────────────────────────────────────────────
+
+    /// An MKV whose sound tracks, all in Japanese, have the codecs and the children of the `Audio`
+    /// element given, with no such element for `None`.
+    fn mkv_with_sounds(sounds: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let tracks: Vec<u8> = sounds
+            .iter()
+            .flat_map(|(codec, audio)| {
+                let mut entry = ebml_elem(0x83, &[2]);
+                entry.extend(ebml_elem(0x22B59C, b"jpn"));
+                entry.extend(ebml_elem(0x86, codec.as_bytes()));
+                entry.extend(audio.map_or(vec![], |audio| ebml_elem(0xE1, audio)));
+                ebml_elem(0xAE, &entry)
+            })
+            .collect();
+        let mut file = ebml_elem(0x1A45DFA3, &[]);
+        file.extend(ebml_elem(0x18538067, &ebml_elem(0x1654AE6B, &tracks)));
+        file
+    }
+
+    /// The children of an MKV's `Audio` element: its sampling frequency, and its channels when they
+    /// are given.
+    fn mkv_audio(channels: Option<u8>) -> Vec<u8> {
+        let mut audio = ebml_elem(0xB5, &48_000f32.to_be_bytes());
+        if let Some(channels) = channels {
+            audio.extend(ebml_elem(0x9F, &[channels]));
+        }
+        audio
+    }
+
+    /// The format and the channels of each track.
+    fn sounds(probed: &Probed) -> Vec<(Option<Sound>, Option<u32>)> {
+        let read = |t: &Track| (t.format, t.channels);
+        probed.tracks.iter().map(read).collect()
+    }
+
+    #[test]
+    fn an_mkv_says_the_format_and_the_channels_of_its_sound() {
+        use Sound::{Aac, Another, Dd, DdPlus, Dts, DtsHdMa, Lossless, TrueHd};
+        for (id, format) in [
+            ("A_AC3", Some(Dd)),
+            ("A_AC3\0", Some(Dd)),
+            ("A_AC3/BSID9", Some(Dd)),
+            ("A_EAC3", Some(DdPlus)),
+            ("A_TRUEHD", Some(TrueHd)),
+            ("A_DTS", Some(Dts)),
+            ("A_DTS/EXPRESS", Some(Dts)),
+            ("A_DTS/LOSSLESS", Some(DtsHdMa)),
+            ("A_AAC", Some(Aac)),
+            ("A_AAC/MPEG4/LC", Some(Aac)),
+            ("A_AAC/MPEG2/LC/SBR", Some(Aac)),
+            ("A_FLAC", Some(Lossless)),
+            ("A_ALAC", Some(Lossless)),
+            ("A_PCM/INT/LIT", Some(Lossless)),
+            ("A_PCM/FLOAT/IEEE", Some(Lossless)),
+            ("A_OPUS", Some(Another)),
+            ("A_VORBIS", Some(Another)),
+            ("A_MPEG/L3", Some(Another)),
+            // What these hold stands in another field.
+            ("A_MS/ACM", None),
+            ("A_QUICKTIME", None),
+            ("", None),
+        ] {
+            let file = mkv_with_sounds(&[(id, Some(&mkv_audio(Some(6))))]);
+            let probed = parse_mkv_tracks(&file).expect("parse");
+            assert_eq!(sounds(&probed), [(format, Some(6))], "{id}");
+            assert_eq!(probed.tracks[0].language.as_deref(), Some("jpn"), "{id}");
+        }
+        // Each track has its own, and one that leaves its channels out has one, as the format says.
+        let file = mkv_with_sounds(&[
+            ("A_TRUEHD", Some(&mkv_audio(Some(8)))),
+            ("A_AAC", Some(&mkv_audio(None))),
+            ("A_AC3", None),
+        ]);
+        let probed = parse_mkv_tracks(&file).expect("parse");
+        let each = [
+            (Some(TrueHd), Some(8)),
+            (Some(Aac), Some(1)),
+            (Some(Dd), None),
+        ];
+        assert_eq!(sounds(&probed), each);
+
+        // No other track has either.
+        let mut film = mkv_audio(Some(2));
+        film.extend(mkv_image(1920, 1080, None));
+        let video = mkv_video_track("V_AV1", &film, &ebml_elem(0xE1, &mkv_audio(Some(2))));
+        let probed = parse_mkv_tracks(&mkv_with_videos(&[video])).expect("parse");
+        assert_eq!(sounds(&probed), [(None, None); 2]);
+    }
+
+    /// An MP4 sample entry of the type `kind` for a sound of `count` channels, with the boxes
+    /// `children`.
+    fn mp4_sound_entry(kind: &[u8; 4], count: u16, children: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0; 16];
+        entry.extend(count.to_be_bytes());
+        entry.extend([0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0]);
+        entry.extend_from_slice(children);
+        mp4_box(kind, &entry)
+    }
+
+    /// An MP4 with a sound track in Japanese for each of `tables`, its `stsd`.
+    fn mp4_with_sounds(tables: &[Vec<u8>]) -> Vec<u8> {
+        let mut moov = Vec::new();
+        for table in tables {
+            let mut media = hdlr(b"soun");
+            media.extend(mdhd(packed("jpn")));
+            media.extend(mp4_box(b"minf", &mp4_box(b"stbl", table)));
+            moov.extend(mp4_box(b"trak", &mp4_box(b"mdia", &media)));
+        }
+        let mut file = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+        file.extend(mp4_box(b"moov", &moov));
+        file
+    }
+
+    /// The box of a DD track with the coding mode `acmod`, and a channel for low sounds or none.
+    fn dac3(acmod: u8, low: bool) -> Vec<u8> {
+        let second = acmod << 3 | u8::from(low) << 2 | 1;
+        mp4_box(b"dac3", &[0x10, second, 0xE0])
+    }
+
+    /// The box of a DD+ track, whose further channels are at `more`, and `after` it.
+    fn dec3(acmod: u8, low: bool, more: Option<u16>, after: &[u8]) -> Vec<u8> {
+        let mut config = vec![0x18, 0, 0x20, acmod << 1 | u8::from(low)];
+        match more {
+            Some(more) => config.extend((1 << 9 | more).to_be_bytes()),
+            None => config.push(0),
+        }
+        config.extend_from_slice(after);
+        mp4_box(b"dec3", &config)
+    }
+
+    /// The `esds` of an MPEG-4 sound track of the type `object` with the decoder's own
+    /// configuration `config`. Its lengths are written in four bytes, as many programs write them.
+    fn esds(object: u8, config: &[u8]) -> Vec<u8> {
+        let descriptor = |tag: u8, payload: &[u8]| {
+            let mut out = vec![tag, 0x80, 0x80, 0x80, payload.len() as u8];
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut decoder = vec![object, 0x15];
+        decoder.extend([0; 11]);
+        if !config.is_empty() {
+            decoder.extend(descriptor(5, config));
+        }
+        let mut stream = vec![0, 1, 0];
+        stream.extend(descriptor(4, &decoder));
+        stream.extend(descriptor(6, &[2]));
+        let mut out = vec![0; 4];
+        out.extend(descriptor(3, &stream));
+        mp4_box(b"esds", &out)
+    }
+
+    /// An AAC configuration of the object type `kind` and the channel configuration `channels`, at
+    /// 48 kHz.
+    fn aac(kind: u16, channels: u16) -> [u8; 2] {
+        (kind << 11 | 3 << 7 | channels << 3).to_be_bytes()
+    }
+
+    #[test]
+    fn an_mp4_says_the_format_and_the_channels_of_its_sound() {
+        use Sound::{Aac, Another, Dd, DdPlus, DdPlusAtmos, Dts, DtsHdMa, DtsX, Lossless, TrueHd};
+        let aac_of = |channels| esds(0x40, &aac(2, channels));
+        type Case<'a> = (&'a [u8; 4], u16, Vec<u8>, Sound, Option<u32>);
+        let cases: Vec<Case> = vec![
+            // The entries of these say 2 whatever the track has, and a box of their own says more.
+            (b"ac-3", 2, dac3(7, true), Dd, Some(6)),
+            (b"ac-3", 2, dac3(2, false), Dd, Some(2)),
+            (b"ac-3", 2, dac3(1, false), Dd, Some(1)),
+            (b"ec-3", 2, dec3(7, true, None, &[]), DdPlus, Some(6)),
+            (b"ec-3", 2, dec3(7, true, Some(2), &[]), DdPlus, Some(8)),
+            (b"ec-3", 2, dec3(7, true, None, &[0, 0]), DdPlus, Some(6)),
+            (
+                b"ec-3",
+                2,
+                dec3(7, true, None, &[1, 16]),
+                DdPlusAtmos,
+                Some(6),
+            ),
+            (
+                b"ec-3",
+                2,
+                dec3(7, true, Some(2), &[1, 16]),
+                DdPlusAtmos,
+                Some(8),
+            ),
+            (b"mp4a", 2, aac_of(6), Aac, Some(6)),
+            (b"mp4a", 2, aac_of(7), Aac, Some(8)),
+            (b"mp4a", 2, aac_of(1), Aac, Some(1)),
+            (b"mp4a", 2, aac_of(2), Aac, Some(2)),
+            // One channel that is played as two (HE-AAC v2).
+            (b"mp4a", 2, esds(0x40, &aac(29, 1)), Aac, Some(2)),
+            // MP3 and DD in the same entry.
+            (b"mp4a", 6, esds(0x6B, &[]), Another, Some(6)),
+            (b"mp4a", 6, esds(0xA5, &[]), Dd, Some(6)),
+            // DTS, and its HD kinds: HRA, MA and Express.
+            (b"mp4a", 6, esds(0xA9, &[]), Dts, Some(6)),
+            (b"mp4a", 8, esds(0xAA, &[]), Dts, Some(8)),
+            (b"mp4a", 8, esds(0xAB, &[]), DtsHdMa, Some(8)),
+            (b"mp4a", 6, esds(0xAC, &[]), Dts, Some(6)),
+            // HE-AAC with one channel: only the stream shows whether it is played as two.
+            (b"mp4a", 1, esds(0x40, &aac(5, 1)), Aac, None),
+            (b"mp4a", 2, esds(0x40, &aac(5, 1)), Aac, None),
+            (b"mp4a", 2, esds(0x40, &aac(5, 2)), Aac, Some(2)),
+            // Without the box a count of 2 says nothing, and any greater one does.
+            (b"mp4a", 2, vec![], Aac, None),
+            (b"mp4a", 6, vec![], Aac, Some(6)),
+            (b"mp4a", 6, aac_of(0), Aac, Some(6)),
+            (b"ac-3", 2, vec![], Dd, None),
+            (b"dtsc", 2, vec![], Dts, None),
+            (b"dtsc", 6, vec![], Dts, Some(6)),
+            (b"dtsh", 6, vec![], Dts, Some(6)),
+            (b"dtsl", 8, vec![], DtsHdMa, Some(8)),
+            (b"dtsx", 8, vec![], DtsX, Some(8)),
+            (b"mlpa", 8, vec![], TrueHd, Some(8)),
+            (b"alac", 2, vec![], Lossless, Some(2)),
+            (b"fLaC", 6, vec![], Lossless, Some(6)),
+            (b"lpcm", 2, vec![], Lossless, Some(2)),
+            (b"raw ", 2, vec![], Lossless, Some(2)),
+            (b"NONE", 1, vec![], Lossless, Some(1)),
+            (b"ac-4", 6, vec![], Another, Some(6)),
+            (b"Opus", 2, vec![], Another, Some(2)),
+            (b"Opus", 6, vec![], Another, Some(6)),
+            (b".mp3", 2, vec![], Another, Some(2)),
+        ];
+        for (kind, count, children, format, channels) in cases {
+            let file = mp4_with_sounds(&[stsd(&mp4_sound_entry(kind, count, &children))]);
+            let probed = parse_mp4_tracks(&file).expect("parse");
+            let case = String::from_utf8_lossy(kind);
+            let case = format!("{case} {count} {children:?}");
+            assert_eq!(sounds(&probed), [(Some(format), channels)], "{case}");
+            assert_eq!(probed.tracks[0].language.as_deref(), Some("jpn"), "{case}");
+        }
+        // An encrypted track names its format in another box, and a type nobody knows says none.
+        for kind in [b"enca", b"zzzz"] {
+            let entry = |count| stsd(&mp4_sound_entry(kind, count, &[]));
+            let probed = parse_mp4_tracks(&mp4_with_sounds(&[entry(6), entry(2)])).expect("parse");
+            assert_eq!(sounds(&probed), [(None, Some(6)), (None, None)], "{kind:?}");
+        }
+        // QuickTime's second layout of an entry puts its boxes, and in the third the channels too,
+        // elsewhere.
+        for (version, channels) in [(1, Some(6)), (2, None)] {
+            let mut entry = mp4_sound_entry(b"mp4a", 6, &[0; 40]);
+            entry[8 + 9] = version;
+            let probed = parse_mp4_tracks(&mp4_with_sounds(&[stsd(&entry)])).expect("parse");
+            assert_eq!(sounds(&probed), [(Some(Aac), channels)], "{version}");
+        }
+        // A file with no sample table says nothing.
+        let probed = parse_mp4_tracks(&mp4_with_sounds(&[vec![]])).expect("parse");
+        assert_eq!(sounds(&probed), [(None, None)]);
+    }
+
+    /// Only DTS whose container says it is HRA or Express is no other kind for certain. The core of
+    /// DTS-HD MA is written as plain DTS.
+    #[test]
+    fn dts_express_and_hra_say_which_dts_they_are() {
+        for (id, plain) in [
+            ("A_DTS/EXPRESS", true),
+            ("A_DTS/EXPRESS\0", true),
+            ("A_DTS", false),
+            ("A_DTS/LOSSLESS", false),
+            ("A_AC3", false),
+        ] {
+            let probed = parse_mkv_tracks(&mkv_with_sounds(&[(id, None)])).expect("parse");
+            assert_eq!(probed.tracks[0].plain_dts, plain, "{id}");
+        }
+        for (kind, children, plain) in [
+            (b"dtse", vec![], true),
+            (b"dtsc", vec![], false),
+            (b"dtsh", vec![], false),
+            (b"dtsl", vec![], false),
+            (b"mp4a", esds(0xA9, &[]), false),
+            (b"mp4a", esds(0xAA, &[]), true),
+            (b"mp4a", esds(0xAB, &[]), false),
+            (b"mp4a", esds(0xAC, &[]), true),
+        ] {
+            let file = mp4_with_sounds(&[stsd(&mp4_sound_entry(kind, 6, &children))]);
+            let probed = parse_mp4_tracks(&file).expect("parse");
+            assert_eq!(probed.tracks[0].plain_dts, plain, "{kind:?} {children:?}");
+        }
+    }
+
+    /// Whatever is wrong inside the description of a sound track, the languages of the file and the
+    /// sound of its other tracks are read, and nothing is said of the sound of that one.
+    #[test]
+    fn a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read() {
+        let good = mkv_audio(Some(6));
+        for (case, audio) in [
+            ("channels longer than the element", &[0x9F, 0x88, 6][..]),
+            ("a header cut after its id", &[0x9F]),
+            ("a frequency cut in two", &[0xB5, 0x84, 0x47]),
+            ("an element of unknown size", &[0x9F, 0xFF, 6]),
+            (
+                "channels of nine bytes",
+                &[0x9F, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 6],
+            ),
+            ("channels past 32 bits", &[0x9F, 0x85, 1, 0, 0, 0, 0]),
+        ] {
+            let file = mkv_with_sounds(&[("A_DTS", Some(audio)), ("A_AC3", Some(&good))]);
+            let probed = parse_mkv_tracks(&file).expect(case);
+            let read = [(None, None), (Some(Sound::Dd), Some(6))];
+            assert_eq!(sounds(&probed), read, "{case}");
+            let japanese = |t: &Track| t.language.as_deref() == Some("jpn");
+            assert!(probed.tracks.iter().all(japanese), "{case}");
+        }
+
+        let entry = |kind, children: &[u8]| stsd(&mp4_sound_entry(kind, 2, children));
+        let cut = |kind, whole: Vec<u8>, to: usize| entry(kind, &mp4_box(b"dec3", &whole[8..to]));
+        let named = |name: &[u8; 4], whole: Vec<u8>, to: usize| {
+            entry(b"mp4a", &mp4_box(name, &whole[8..to]))
+        };
+        let mut endless = esds(0x40, &aac(2, 6));
+        endless[8 + 5..8 + 9].fill(0xFF);
+        for (case, broken) in [
+            (
+                "an entry too short for its channels",
+                stsd(&mp4_box(b"ac-3", &[0; 17])),
+            ),
+            (
+                "a child that overruns the entry",
+                entry(b"ac-3", &[0, 0, 1, 0, b'd', b'a', b'c', b'3']),
+            ),
+            (
+                "a DD box of one byte",
+                entry(b"ac-3", &mp4_box(b"dac3", &[0x10])),
+            ),
+            (
+                "a DD+ box cut",
+                cut(b"ec-3", dec3(7, true, Some(2), &[]), 13),
+            ),
+            (
+                "a descriptor cut",
+                named(b"esds", esds(0x40, &aac(2, 6)), 30),
+            ),
+            (
+                "a descriptor with no end to its length",
+                entry(b"mp4a", &endless),
+            ),
+        ] {
+            let sound = entry(b"ec-3", &dec3(7, true, None, &[]));
+            let probed = parse_mp4_tracks(&mp4_with_sounds(&[broken, sound])).expect(case);
+            let read = [(None, None), (Some(Sound::DdPlus), Some(6))];
+            assert_eq!(sounds(&probed), read, "{case}");
+            let japanese = |t: &Track| t.language.as_deref() == Some("jpn");
+            assert!(probed.tracks.iter().all(japanese), "{case}");
+        }
+    }
+
+    /// A reading of the build before holds tracks with neither, which decode, and what this build
+    /// writes holds what that build looks for under the same names.
+    #[test]
+    fn a_stored_track_may_lack_its_sound() {
+        let before = r#"{"kind":"Audio","language":"jpn","assumed":false}"#;
+        let track: Track = serde_json::from_str(before).unwrap();
+        assert_eq!(track, audio_track(Some("jpn"), false));
+        assert_eq!(serde_json::to_string(&track).unwrap(), before);
+        let with_its_sound = Track {
+            format: Some(Sound::DdPlusAtmos),
+            channels: Some(6),
+            ..track
+        };
+        let json = serde_json::to_string(&with_its_sound).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"Audio","language":"jpn","assumed":false,"format":"DdPlusAtmos","channels":6}"#
+        );
+        let read: Track = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, with_its_sound);
     }
 
     /// The higher of what the width and the height stand for: a wide film is stored without its
@@ -3420,11 +4087,13 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("ita".into()),
                 assumed: false,
+                ..Default::default()
             },
             Track {
                 kind: TrackKind::Audio,
                 language: None,
                 assumed: false,
+                ..Default::default()
             },
         ];
         let req = LangReq {
@@ -3450,11 +4119,13 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: None,
                 assumed: false,
+                ..Default::default()
             },
         ];
         assert_eq!(verify(&untagged_sub, &req), Verify::Pass);
@@ -3464,11 +4135,13 @@ mod tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             },
             Track {
                 kind: TrackKind::Subtitle,
                 language: Some("fre".into()),
                 assumed: false,
+                ..Default::default()
             },
         ];
         assert_eq!(verify(&wrong_sub, &req), Verify::FailSubtitle);
@@ -3564,6 +4237,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("deu".into()),
             assumed: false,
+            ..Default::default()
         }];
         let req = LangReq {
             audio: AudioReq::Original,
@@ -3579,6 +4253,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("eng".into()),
             assumed: false,
+            ..Default::default()
         }]
     }
 
@@ -3598,6 +4273,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("ger".into()),
             assumed: false,
+            ..Default::default()
         }];
         assert_eq!(verify(&ger, &req), Verify::FailAudio);
     }
@@ -3618,6 +4294,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some(lang.into()),
             assumed: false,
+            ..Default::default()
         }]
     }
 
@@ -3699,6 +4376,7 @@ mod tests {
             kind: TrackKind::Audio,
             language: Some("deu".into()),
             assumed: false,
+            ..Default::default()
         }];
         assert_eq!(verify(&ger, &req), Verify::FailAudio);
     }

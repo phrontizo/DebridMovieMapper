@@ -16,11 +16,12 @@ pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 pub const UNKNOWN_TITLE: &str = "Title not known yet";
 
 /// What a record fetched by this build holds. Version 1 added the next episode and the trailer,
-/// version 2 the aired episode count, version 3 the season of the last episode to air, and
-/// version 4 whether TMDB lists the season after it. A record below it was written before the
-/// details a title's own page shows were all fetched, so that page fetches it again
-/// ([`ensure_title_for_page`]), and so does the daily refresh ([`refresh_titles`]).
-pub const TITLE_DETAILS_VERSION: u8 = 4;
+/// version 2 the aired episode count, version 3 the season of the last episode to air, version 4
+/// whether TMDB lists the season after it, and version 5 the collection a film is in. A record
+/// below it was written before the details a title's own page shows were all fetched, so that page
+/// fetches it again ([`ensure_title_for_page`]), and so does the daily refresh
+/// ([`refresh_titles`]).
+pub const TITLE_DETAILS_VERSION: u8 = 5;
 
 /// TMDB details of one title, cached by `Store`. A movie and a show share this shape.
 ///
@@ -54,6 +55,10 @@ pub struct TitleRecord {
     /// The YouTube id of the title's trailer, when TMDB lists one.
     #[serde(default)]
     pub trailer_key: Option<String>,
+    /// The TMDB collection a film is in. `None` for a film in none, for a show, and in a row
+    /// written before the field.
+    #[serde(default)]
+    pub collection: Option<crate::tmdb_client::CollectionRef>,
     /// [`TITLE_DETAILS_VERSION`] in a record fetched from TMDB; 0 in a row written before the
     /// field existed and in a record made without a fetch.
     #[serde(default)]
@@ -139,6 +144,7 @@ async fn store_card(
         fetched_at: now,
         next_episode: card.next_episode,
         trailer_key: card.trailer_key,
+        collection: card.collection,
         details_version: TITLE_DETAILS_VERSION,
     };
     if let Err(e) = store.put_title(media_type, tmdb_id, rec.clone()).await {
@@ -173,11 +179,11 @@ pub async fn ensure_title_within(
     ensure(store, tmdb, media_type, tmdb_id, now, young, Some(wait)).await
 }
 
-/// [`ensure_title_within`] for a title's own page, which shows the next episode, the season
-/// coming, the trailer and the watched count out of the aired episodes. It also fetches again a
-/// record written before those were fetched, and one whose next episode has aired since
-/// (`current_for_page`). The list rules and the other pages use [`ensure_title`] or
-/// [`ensure_title_within`], so neither costs them a request.
+/// [`ensure_title_within`] for a title's own page, which needs the next episode, the season
+/// coming, the trailer, the aired episodes the watched count is out of and the collection a film
+/// is in. It also fetches again a record written before those were fetched, and one whose next
+/// episode has aired since (`current_for_page`). The list rules and the other pages use
+/// [`ensure_title`] or [`ensure_title_within`], so neither costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
     tmdb: &TmdbClient,
@@ -957,6 +963,74 @@ mod tests {
             .unwrap();
         assert_eq!(server.hits("/tv/9"), 1);
         assert_eq!(rec.last_season.map(|l| l.next_season_listed), Some(true));
+    }
+
+    /// TMDB's answer for film 45745 when it is in a collection.
+    const IN_A_COLLECTION: &str = r#"{"title":"Eagles of the Republic","release_date":"2025-08-15",
+        "belongs_to_collection":{"id":1729197,"name":"The Cairo Trilogy","poster_path":null}}"#;
+
+    fn the_cairo_trilogy() -> Option<crate::tmdb_client::CollectionRef> {
+        Some(crate::tmdb_client::CollectionRef {
+            id: 1729197,
+            name: "The Cairo Trilogy".into(),
+        })
+    }
+
+    /// A row the build before collections wrote (details version 4) for film 45745, fetched at
+    /// `fetched_at`.
+    fn row_before_collections(fetched_at: u64) -> TitleRecord {
+        serde_json::from_str(&format!(
+            r#"{{"title":"Old","year":"2025","status":null,"overview":"","poster_path":null,
+                "imdb_id":null,"episode_count":null,"aired_episode_count":null,"last_season":null,
+                "fetched_at":{fetched_at},"next_episode":null,"trailer_key":null,
+                "details_version":4}}"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_films_record_keeps_its_collection() {
+        let server = spawn(vec![(MOVIE, Reply::json(IN_A_COLLECTION))]).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        ensure_title(&store, &tmdb, MediaType::Movie, 45745, 1000)
+            .await
+            .unwrap();
+        let stored = store.get_title(MediaType::Movie, 45745).await.unwrap();
+        assert_eq!(stored.collection, the_cairo_trilogy());
+    }
+
+    #[test]
+    fn a_row_written_before_the_field_reads_with_no_collection() {
+        let old = row_before_collections(1000);
+        assert_eq!((old.collection, old.details_version), (None, 4));
+    }
+
+    /// Rule 2 of the collections design: a film's own page fetches a young record of the build
+    /// before again, once, and the list rules go on using it.
+    #[tokio::test]
+    async fn a_record_from_before_collections_is_fetched_when_its_page_opens() {
+        let server = spawn(vec![(MOVIE, Reply::json(IN_A_COLLECTION))]).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        store
+            .put_title(MediaType::Movie, 45745, row_before_collections(1000))
+            .await
+            .unwrap();
+
+        let rec = ensure_title(&store, &tmdb, MediaType::Movie, 45745, 1060)
+            .await
+            .unwrap();
+        assert_eq!((rec.title.as_str(), rec.collection), ("Old", None));
+        assert_eq!(server.hits("/movie/45745"), 0);
+
+        for now in [1060, 1120] {
+            let rec = ensure_title_for_page(&store, &tmdb, MediaType::Movie, 45745, now, WAIT)
+                .await
+                .unwrap();
+            assert_eq!(rec.collection, the_cairo_trilogy());
+            assert_eq!(server.hits("/movie/45745"), 1);
+        }
     }
 
     /// The daily refresh fetches again a record a week old, and also a younger one written before

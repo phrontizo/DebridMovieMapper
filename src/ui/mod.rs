@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod browser;
+pub(crate) mod collection_search;
 pub(crate) mod html;
 pub(crate) mod http;
 pub(crate) mod model;

@@ -1069,6 +1069,7 @@ mod job_tests {
             kind: TrackKind::Audio,
             language: Some(language.into()),
             assumed: false,
+            ..Default::default()
         }])))
     }
 
@@ -2029,6 +2030,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -2194,6 +2196,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some(self.language.into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -2289,6 +2292,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -2358,6 +2362,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -2620,6 +2625,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -3629,6 +3635,7 @@ mod job_tests {
                 kind: TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }

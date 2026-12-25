@@ -1,6 +1,6 @@
 // A Settings save that the page refuses marks the refused field and says why beside it. A change of
 // the points that reaches copies in the library says what it does and asks before it is saved, and
-// its four tables can be used on a window of 320 pixels.
+// its six tables can be used on a window of 320 pixels.
 import { test, expect } from '@playwright/test';
 import { reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep, shotPath } from '../lib/measure.js';
@@ -140,7 +140,7 @@ test('a change of the points says what it does to the library, and is saved once
   await expect(page.getByRole('checkbox', { name: 'Never: 1080p' })).toBeChecked();
 });
 
-test('the four tables of the points can be used on a window of 320 pixels', async ({ page, context }, testInfo) => {
+test('the six tables of the points can be used on a window of 320 pixels', async ({ page, context }, testInfo) => {
   const h = await start('household');
   await signIn(context, h, 'admin');
   const size = page.viewportSize();
@@ -155,7 +155,7 @@ test('the four tables of the points can be used on a window of 320 pixels', asyn
     await expect(refused).toHaveAccessibleDescription(
       'Many players cannot play it. Type a whole number from -10,000 to 10,000.',
     );
-    await expect(group.getByRole('table')).toHaveCount(4);
+    await expect(group.getByRole('table')).toHaveCount(6);
     // Not read through `group`: in Playwright 1.65.1 its Firefox crashes when one locator found by
     // the role of a region is both counted and read with `evaluateAll`, on any page.
     const rows = await page.locator('table.points tbody tr:not(.under)').evaluateAll((rows) =>
@@ -180,7 +180,7 @@ test('the four tables of the points can be used on a window of 320 pixels', asyn
       await group.screenshot({ path: shotPath(testInfo, scheme, `settings-points-group-${width}`) });
     }
     await theme(page, 'light');
-    expect(rows).toHaveLength(20);
+    expect(rows).toHaveLength(35);
     for (const row of rows) {
       expect(row.inOrder, JSON.stringify(row)).toBe(true);
       expect(row.kind, JSON.stringify(row)).toBeGreaterThanOrEqual(80);

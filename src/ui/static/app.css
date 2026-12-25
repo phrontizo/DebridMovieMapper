@@ -380,6 +380,7 @@ p.alone > a,
 .holds li > a,
 .availability > a,
 .trailer > a,
+.collections h3 > a,
 .about-page section > a,
 .releases summary {
   min-height: var(--target-mouse);
@@ -406,6 +407,7 @@ p.alone > a,
   .holds li > a,
   .availability > a,
   .trailer > a,
+  .collections h3 > a,
   .about-page section > a,
   .releases summary {
     min-height: var(--target-thumb);
@@ -424,6 +426,7 @@ p.alone > a,
 .holds li > a,
 .availability > a,
 .trailer > a,
+.collections h3 > a,
 .about-page section > a {
   display: inline-flex;
   align-items: center;
@@ -1083,7 +1086,7 @@ code {
   margin: 0;
 }
 
-/* The points of the kinds: three narrow columns, so the four tables stay tables on a phone, and as
+/* The points of the kinds: three narrow columns, so the six tables stay tables on a phone, and as
    wide in each of them, so the numbers stand under one another. The first column takes what is left
    and its words wrap. */
 table.points {
@@ -1205,7 +1208,8 @@ table.points .under p {
   scroll-margin-top: var(--space-4);
 }
 
-.titles .poster {
+.titles .poster,
+.collections .poster {
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
@@ -1213,15 +1217,17 @@ table.points .under p {
   background: var(--poster-bg);
 }
 
-/* The poster links to the title's page when the title has one. */
-.titles .poster a {
+/* The poster links to the title's page when the title has one, and to a collection's. */
+.titles .poster a,
+.collections .poster a {
   display: block;
   height: 100%;
   color: inherit;
   text-decoration: none;
 }
 
-.titles .poster img {
+.titles .poster img,
+.collections .poster img {
   display: block;
   width: 100%;
   height: 100%;
@@ -1245,7 +1251,8 @@ table.points .under p {
   display: flex;
 }
 
-.titles .poster.noposter img {
+.titles .poster.noposter img,
+.collections .poster.noposter img {
   display: none;
 }
 
@@ -1580,12 +1587,14 @@ table.points .under p {
 
 .title-page .year,
 .title-page .kind,
+.title-page .part-of,
 .title-page .next-episode {
   color: var(--text-dim);
   font-weight: 400;
 }
 
 .title-page .kind,
+.title-page .part-of,
 .title-page .progress,
 .title-page .next-episode,
 .title-page .status {
@@ -1604,6 +1613,79 @@ table.points .under p {
 
 .title-page .overview {
   max-width: 44rem;
+}
+
+/* The collections a search found, above its titles: rows as the rows view draws a title, each a
+   small poster, the name and a dim line, in a list the Grid and Rows switch leaves alone. The
+   name is as high as a target, which the poster beside it leaves room for. */
+.collections {
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  list-style: none;
+}
+
+.collections li {
+  display: grid;
+  grid-template-columns: 3rem 1fr;
+  gap: var(--space-3);
+  align-items: center;
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.collections h3 {
+  margin: 0;
+  font-size: var(--size-small);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.collections h3 > a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.collections h3 > a:hover {
+  text-decoration: underline;
+}
+
+.collections p {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--size-small);
+}
+
+/* A collection's page: under its name how many films it has, dim as a card's secondary lines are,
+   then TMDB's summary, as wide as a title's, then the films. */
+.collection h1 {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.collection > .notice {
+  margin-top: var(--space-3);
+}
+
+.collection .count {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--size-small);
+}
+
+/* The button that adds the rest of the films, and what stands in its place when the viewer's
+   progress cannot be read: as far under the line above as a title's add button. */
+.collection > .buttons,
+.collection > .problem {
+  margin: var(--space-3) 0 0;
+}
+
+.collection .overview {
+  max-width: 44rem;
+  margin: var(--space-3) 0 0;
+}
+
+.collection .toolbar {
+  margin-top: var(--space-4);
 }
 
 .box {

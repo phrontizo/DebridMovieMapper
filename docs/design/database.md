@@ -40,7 +40,7 @@ Authoritative tables hold what exists nowhere else:
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
-- `ui_settings` holds the settings record, the setup draft, the designated user, the webhook secret, the times a language setting and the points last changed (`languages_changed_at`, `points_changed_at`), a second copy of the record's points (`points_kept`), which survives a build that does not know them, and the `stall_timeout_raised` row, which records the stall timeout's one raise (`docs/modules/settings.md`), and the `meta` table holds the time setup finished.
+- `ui_settings` holds the settings record, the setup draft, the designated user, the webhook secret, the times a language setting and the points last changed (`languages_changed_at`, `points_changed_at`), two copies of the record's points (`points_kept`, which survives a build that does not know them, and `points_kept_with_the_sound`, which survives one that does not know those of the sound), and the `stall_timeout_raised` row, which records the stall timeout's one raise (`docs/modules/settings.md`), and the `meta` table holds the time setup finished.
   The settings record holds every setting but the six that stay in the environment, so losing it loses them (`docs/modules/settings.md`).
   It is stored as text, not encrypted (rule 29 of the settings design), so `metadata.db` and every copy or backup of it carry the provider token, the TMDB key, the Jellyfin key, the release search address, which can hold the provider token, and the proxy address, which can hold a user name and a password.
   The copy the v9 to v10 step saves carries them too.
@@ -50,7 +50,7 @@ The rest can be rebuilt.
 `episode_plans` holds what the episode monitor last planned to fetch for each listed show, and its next run writes it again.
 `numbering` holds each show's translation between the search's episode numbers and TMDB's, and the reconcile job reads a show with no row again.
 It was added without a schema bump too.
-`file_languages` holds the sound and subtitle languages read from each file, also added without a schema bump; a file with no row, or whose row does not decode, counts as unread.
+`file_languages` holds the sound and subtitle languages read from each file, with the picture and the format and channels of the sound, also added without a schema bump; a file with no row, or whose row does not decode, counts as unread.
 `titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
 `stuck_since` keeps since when each unfinished torrent has been stuck, so a restart does not start the time again; losing it starts every stuck torrent's time again from the next listing.

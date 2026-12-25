@@ -107,7 +107,7 @@ A copy of a resolution on "Never" gets no slot beside an allowed copy and gives 
 For a day after a language setting or the points changed (`DecidedTables::settling`) the executor moves no slot and makes none for a film, so a mistaken setting can be put back (rule 14, `no_slot_moves_for_a_day_after_a_language_setting_changed`; rule 27 of the points design, `for_a_day_after_the_points_changed_nothing_moves_and_nothing_goes`).
 After a change of language a pick's mark also holds for that day whatever its file's sound; a change of the points leaves a mark on a file with the wrong sound void (`a_change_of_the_points_is_no_change_of_a_language`).
 It still gives an episode that several copies hold its missing slot meanwhile, but not one that a single torrent holds twice, which the tree shows once already.
-Where the languages, a pick and a turned-away copy decide nothing, the points do, once both files were read for their picture (rules 19 and 20 of the points design).
+Where the languages, a pick and a turned-away copy decide nothing, the points do, once both files were read for their picture, and for their sound while that can make a difference (rules 19, 20 and 40 of the points design, `a_slot_moves_for_the_sound_that_was_read`).
 Until then the slot stays, and so it does between two copies of equal rank.
 An `Upgrade` always ranks above the copy it replaced, so the repoint never moves its slot back (`points.md`).
 A pack that gathers a season may rank lower than a single by less than the step, and there consolidation leaves the slot of an episode whose better copy stays in the account, so the repoint has nothing to move back (ruling 38 of the points plan, `upgrade.md`).
@@ -144,7 +144,7 @@ So none judges a torrent by another file than the one its slot names or would na
 
 - It is the file the slot names, when the slot names this torrent and a file placed on the episode.
 - Otherwise it is the file a slot would be given among those that carry the episode first, or among all when none does: a kept file, else one that is no dub by its path, then by the class of its languages, its `points::rank` and its size (`one_function_says_which_file_a_torrent_serves_an_episode_from`).
-- While one of those files is still due to be read, for its languages or its picture, it is the largest, and the copy counts as due.
+- While one of those files is still due to be read, for its languages, its picture or a sound that counts, it is the largest, and the copy counts as due.
   With a slot the file stays the slot's, and the copy counts as due as well.
 - With no slot of its own on the torrent, an episode of a double file is served by the version its neighbour's slot names.
 - A copy also counts as due while its slot names a file that the next repoint moves it off, to another of the same torrent.

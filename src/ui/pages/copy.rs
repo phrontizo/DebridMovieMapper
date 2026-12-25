@@ -28,9 +28,9 @@ use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
-use crate::languages::{slots_of, Judged, Keep, KindsFrom, Reading, Standing, Why};
+use crate::languages::{slots_of, Judged, Keep, Reading, Standing, Why};
 use crate::numbering::FileNumbering;
-use crate::points::{self, AKind, Codec, Points};
+use crate::points::{self, AKind, Channels, Codec, Points, Sound};
 use crate::probe::{to_iso639_2, Track, TrackKind};
 use crate::rd_client::TorrentInfo;
 use crate::release::QualitySummary;
@@ -683,21 +683,34 @@ impl FileLanguages {
         self.shown_standing(hash, file) == Some(Standing::Kept)
     }
 
-    /// What `file` of the copy `hash` scores (rule 33 of the points design): "1080p, BluRay, HEVC,
-    /// SDR: 1,155 points.", then what of it only its names say, and which of the kinds is marked
-    /// "Never". None for a file placed on no film or episode, and for one with no quality on
-    /// record, which has not been judged by its name yet.
+    /// What `file` of the copy `hash` scores (rules 33 and 42 of the points design): "1080p, BluRay,
+    /// HEVC, SDR, DD+, 5.1: 1,155 points.", then what of it only its names say, whether its sound is
+    /// still to be read, which of several sound tracks counts, and which of the kinds is marked
+    /// "Never". None for a file placed on no film or episode, and for one with no quality on record,
+    /// which has not been judged by its name yet.
     fn kinds_line(&self, hash: &str, file: &FileRecord) -> Option<String> {
         let quality = self.weighed.get(&file.path)?;
         let (parts, ruled_out) = points::shown_parts(quality, &self.points);
         // The words stand in one sentence, so after the first those that are no name start small.
-        let another = points::kind_words(AKind::Codec(Codec::Another));
-        let kinds: Vec<String> = points::part_words(&parts)
+        let no_names = [
+            AKind::Codec(Codec::Another),
+            AKind::Sound(Sound::Another),
+            AKind::Channels(Channels::Stereo),
+            AKind::Channels(Channels::Mono),
+        ]
+        .map(points::kind_words);
+        let from = self.judged.kinds_from(hash, file);
+        let mut words = points::part_words(&parts, from.sound_unread);
+        if let Some(AKind::Channels(channels)) = parts[5].0 {
+            words[5] = super::releases::channels_in_a_line(channels);
+        }
+        let kinds: Vec<String> = words
             .into_iter()
             .enumerate()
             .map(|(i, words)| {
-                let unnamed = words.ends_with(" not stated") || words.ends_with(" not known");
-                if i > 0 && (unnamed || words == another) {
+                let unnamed = [" not stated", " not known", " not read yet"];
+                let unnamed = unnamed.iter().any(|end| words.ends_with(end));
+                if i > 0 && (unnamed || no_names.contains(&words)) {
                     words.to_lowercase()
                 } else {
                     words.to_string()
@@ -711,17 +724,22 @@ impl FileLanguages {
             kinds.join(", "),
             super::releases::signed(total, false)
         );
-        let by_name = match self.judged.kinds_from(hash, &file.path, quality) {
-            KindsFrom::TheFile => None,
-            KindsFrom::ButTheCodec => Some("Its codec by its name only."),
-            KindsFrom::ButThePicture => Some("Its picture by its name only."),
-            KindsFrom::ButBoth => Some("Its codec and picture by its name only."),
-            KindsFrom::ButThePlus => Some(super::releases::plus_by_name(false)),
-            KindsFrom::ButTheCodecAndThePlus => Some(super::releases::plus_by_name(true)),
-            KindsFrom::TheName => Some("By its name only."),
+        let by_name = match super::releases::by_name_only(&from, quality.sound) {
+            _ if !from.has_the_file() => Some("By its name only.".to_string()),
+            (None, in_part) if in_part.is_empty() => None,
+            (Some(whole), in_part) if in_part.is_empty() => {
+                Some(format!("Its {whole} by its name only."))
+            }
+            _ => super::releases::from_the_file(&from, quality.sound),
         };
         if let Some(by_name) = by_name {
             line += &format!(" {by_name}");
+        }
+        if from.names_an_unread_sound() {
+            line += &format!(" {}", super::releases::SOUND_UNREAD);
+        }
+        if let Some(track) = self.track_line(hash, file).filter(|_| !from.sound_unread) {
+            line += &format!(" {track}");
         }
         if let Some(kind) = ruled_out {
             line += &format!(" You ruled out this kind: {}.", points::kind_words(kind));
@@ -729,7 +747,28 @@ impl FileLanguages {
         Some(line)
     }
 
-    /// Whether `file` is of a kind marked "Never" and was read for its picture, so that the upgrade
+    /// Which sound track `file` of the copy `hash` counts by (rule 38 of the points design), by its
+    /// language: "DMM counts its English sound track.". `None` for a file with fewer than two.
+    fn track_line(&self, hash: &str, file: &FileRecord) -> Option<String> {
+        let tracks = &self.readings.get(&file.path)?.as_ref()?.tracks;
+        let sounds = tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+        let languages: Vec<String> = sounds.map(track_language).collect();
+        if languages.len() < 2 {
+            return None;
+        }
+        let counted = track_language(self.judged.track_counted(hash, file)?);
+        let alike = languages.iter().filter(|of| **of == counted).count();
+        Some(match (counted == NOT_STATED, alike > 1) {
+            (true, false) => "DMM counts its sound track that states no language.".to_string(),
+            (true, true) => {
+                "DMM counts one of its sound tracks that state no language.".to_string()
+            }
+            (false, false) => format!("DMM counts its {counted} sound track."),
+            (false, true) => format!("DMM counts one of its {counted} sound tracks."),
+        })
+    }
+
+    /// Whether `file` is of a kind marked "Never" and was read for its kinds, so that the upgrade
     /// pass takes any allowed release in its place (`points::improvement`).
     fn rules_out(&self, file: &FileRecord) -> bool {
         self.weighed.get(&file.path).is_some_and(|quality| {
@@ -4365,7 +4404,41 @@ mod tests {
             )],
             set: impl FnOnce(&mut crate::points::Points),
         ) -> String {
-            use crate::languages::fixtures::{in_english, mkv};
+            let tracks = || crate::languages::fixtures::mkv(&["eng"], &["eng"]);
+            let read = |video: crate::probe::Video| crate::probe::Probed {
+                tracks: tracks(),
+                video,
+            };
+            let files: Vec<_> = (files.iter())
+                .map(|(path, quality, video)| (*path, quality.clone(), video.map(read)))
+                .collect();
+            scored_pack_read_as(&files, set).await
+        }
+
+        /// [`scored_pack`] of files each with all that DMM read of it.
+        async fn scored_pack_read_as(
+            files: &[(
+                &str,
+                crate::release::QualitySummary,
+                Option<crate::probe::Probed>,
+            )],
+            set: impl FnOnce(&mut crate::points::Points),
+        ) -> String {
+            scored_pack_with_rows(files, set, &[]).await
+        }
+
+        /// [`scored_pack_read_as`], with `rows`, each a path and the reading an older build stored
+        /// of it.
+        async fn scored_pack_with_rows(
+            files: &[(
+                &str,
+                crate::release::QualitySummary,
+                Option<crate::probe::Probed>,
+            )],
+            set: impl FnOnce(&mut crate::points::Points),
+            rows: &[(&str, &str)],
+        ) -> String {
+            use crate::languages::fixtures::in_english;
             let r = rig().await;
             set_languages(&r, true);
             let mut config = (*r.app.config.get()).clone();
@@ -4380,18 +4453,176 @@ mod tests {
                 .collect();
             let titles = vec![in_english(show(1396, "Breaking Bad", "2008"))];
             hold(&r.store, PACK, added_directly(titles, records), None).await;
-            for (path, _, video) in files {
-                let Some(video) = *video else { continue };
-                let read = crate::probe::Probed {
-                    tracks: mkv(&["eng"], &["eng"]),
-                    video,
-                };
+            for (path, _, read) in files {
+                let Some(read) = read.clone() else { continue };
                 r.store
                     .put_reading(PACK.into(), path.to_string(), GB, read, 1)
                     .await
                     .unwrap();
             }
+            for (path, row) in rows {
+                let key = format!("{PACK}|{path}");
+                r.store.put_raw_row("file_languages", &key, row.as_bytes());
+            }
             copy_page_of(&r, PACK_ID).await
+        }
+
+        /// Rules 40 and 42 of the points design: 99f926c read a file for its picture and not for its
+        /// sound. Its line says that the sound is not read yet where the name gives none, and where
+        /// the name gives it, that it is the name's and that DMM has yet to read it.
+        #[tokio::test]
+        async fn a_file_not_read_for_its_sound_says_so() {
+            const ROW: &str = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"eng"},{"kind":"Audio","language":"rus"}],"video":{"codec":"H264","picture":"Sdr","width":0,"height":0}}"#;
+            const YET: &str = "DMM has not read the format of its sound yet.";
+            let cases = [
+                (
+                    "Pack/One.S01E01.mkv",
+                    "1080p, BluRay, H.264, SDR, sound not read yet, channels not read yet: 1,140 points.".to_string(),
+                ),
+                (
+                    "Pack/Two.S01E02.TrueHD.7.1.mkv",
+                    format!("1080p, BluRay, H.264, SDR, TrueHD, 7.1: 1,140 points. Its sound and channels by its name only. {YET}"),
+                ),
+                (
+                    "Pack/Three.S01E03.DTS.mkv",
+                    format!("1080p, BluRay, H.264, SDR, DTS, channels not read yet: 1,140 points. Its sound by its name only. {YET}"),
+                ),
+            ];
+            let files = cases.each_ref().map(|(path, _)| (*path, bluray(), None));
+            let rows = cases.each_ref().map(|(path, _)| (*path, ROW));
+            // Whether or not the points weigh the sound.
+            for truehd in [0, 1] {
+                let set = |points: &mut crate::points::Points| points.dts_x.points = truehd;
+                let body = scored_pack_with_rows(&files, set, &rows).await;
+                for (path, said) in &cases {
+                    assert_eq!(kinds_of(&body, path).as_ref(), Some(said), "{path}");
+                }
+                assert_wording(&body);
+            }
+        }
+
+        /// `said`, the line of a file whose sound neither it nor its names state, given without that.
+        fn with_no_sound(said: &str) -> String {
+            said.replacen(": ", ", sound not stated, channels not stated: ", 1)
+        }
+
+        /// Rules 38 and 42 of the points design: the line of a file names the sound and the channels
+        /// of the track that counts, and says which of the two came from its name only, and that
+        /// Atmos, DTS:X or DTS-HD MA did. Of several sound tracks it says which one counted.
+        #[tokio::test]
+        async fn a_file_says_its_sound_and_its_channels() {
+            use crate::points::{Channels, Codec, Picture, Sound};
+            let heard = |tracks: &[(&str, Option<Sound>, Option<u32>)], codec| {
+                let languages: Vec<&str> = tracks.iter().map(|(language, ..)| *language).collect();
+                let mut read = crate::languages::fixtures::mkv(&languages, &["eng"]);
+                for (track, (_, format, channels)) in read.iter_mut().zip(tracks) {
+                    (track.format, track.channels) = (*format, *channels);
+                }
+                let video = crate::probe::Video {
+                    codec,
+                    picture: Some(Picture::Sdr),
+                    ..Default::default()
+                };
+                Some(crate::probe::Probed {
+                    tracks: read,
+                    video,
+                })
+            };
+            let named = |sound, channels| crate::release::QualitySummary {
+                sound: Some(sound),
+                channels: Some(channels),
+                ..bluray()
+            };
+            let h264 = Some(Codec::H264);
+            let (dts, aac) = (
+                ("eng", Some(Sound::Dts), Some(6)),
+                ("eng", Some(Sound::Aac), Some(1)),
+            );
+            let body = scored_pack_read_as(
+                &[
+                    (
+                        "Pack/One.S01E01.mkv",
+                        named(Sound::TrueHdAtmos, Channels::SevenOne),
+                        heard(
+                            &[
+                                ("rus", Some(Sound::TrueHd), Some(8)),
+                                ("eng", Some(Sound::Dd), Some(2)),
+                            ],
+                            h264,
+                        ),
+                    ),
+                    (
+                        "Pack/Two.S01E02.mkv",
+                        named(Sound::DdPlusAtmos, Channels::FiveOne),
+                        heard(&[("eng", Some(Sound::DdPlus), Some(6))], h264),
+                    ),
+                    ("Pack/Three.S01E03.DTS-X.mkv", bluray(), heard(&[dts], None)),
+                    (
+                        "Pack/Four.S01E04.mkv",
+                        named(Sound::Dd, Channels::FiveOne),
+                        heard(&[("eng", None, None)], h264),
+                    ),
+                    (
+                        "Pack/Five.S01E05.avi",
+                        named(Sound::Another, Channels::Stereo),
+                        None,
+                    ),
+                    ("Pack/Six.S01E06.mkv", bluray(), heard(&[dts, aac], h264)),
+                    ("Pack/Seven.S01E07.mkv", bluray(), heard(&[dts], h264)),
+                    (
+                        "Pack/Eight.S01E08.mkv",
+                        bluray(),
+                        heard(
+                            &[
+                                ("rus", Some(Sound::Dd), Some(2)),
+                                ("?", Some(Sound::TrueHd), Some(8)),
+                            ],
+                            h264,
+                        ),
+                    ),
+                ],
+                |points| {
+                    points.mono.points = -40;
+                    points.dts.never = true;
+                },
+            )
+            .await;
+            for (path, said) in [
+                (
+                    "Pack/One.S01E01.mkv",
+                    "1080p, BluRay, H.264, SDR, DD, stereo: 1,140 points. DMM counts its English sound track.",
+                ),
+                (
+                    "Pack/Two.S01E02.mkv",
+                    "1080p, BluRay, H.264, SDR, DD+ Atmos, 5.1: 1,140 points. From the file itself, but the Atmos of its sound from its name only.",
+                ),
+                (
+                    "Pack/Three.S01E03.DTS-X.mkv",
+                    "1080p, BluRay, H.264, SDR, DTS:X, 5.1: 1,140 points. From the file itself, but its codec and the X of DTS:X from its name only.",
+                ),
+                (
+                    "Pack/Four.S01E04.mkv",
+                    "1080p, BluRay, H.264, SDR, DD, 5.1: 1,140 points. Its sound and channels by its name only.",
+                ),
+                (
+                    "Pack/Five.S01E05.avi",
+                    "1080p, BluRay, H.264, SDR (not stated), another sound format, stereo: 1,140 points. By its name only.",
+                ),
+                (
+                    "Pack/Six.S01E06.mkv",
+                    "1080p, BluRay, H.264, SDR, AAC, mono: 1,100 points. DMM counts one of its English sound tracks.",
+                ),
+                (
+                    "Pack/Seven.S01E07.mkv",
+                    "1080p, BluRay, H.264, SDR, DTS, 5.1: 1,140 points. You ruled out this kind: DTS.",
+                ),
+                (
+                    "Pack/Eight.S01E08.mkv",
+                    "1080p, BluRay, H.264, SDR, TrueHD, 7.1: 1,140 points. DMM counts its sound track that states no language.",
+                ),
+            ] {
+                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+            }
         }
 
         /// What the page says of the kinds and the points of the file `path`.
@@ -4412,7 +4643,7 @@ mod tests {
             }
         }
 
-        /// Rules 15 and 33: under a file's languages the page says the four kinds it counts as, its
+        /// Rules 15 and 33: under a file's languages the page says the kinds it counts as, its
         /// codec and picture from the file itself, and their sum, as DMM weighs the file: one named
         /// 720p in a 1080p pack is 720p. A kind nothing states says so.
         #[tokio::test]
@@ -4479,7 +4710,7 @@ mod tests {
                     "1080p, BluRay, another codec, SDR: 1 point.",
                 ),
             ] {
-                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+                assert_eq!(kinds_of(&body, path), Some(with_no_sound(said)), "{path}");
             }
             let block = file_block(&body, "Pack/One.S01E01.mkv");
             assert!(
@@ -4544,7 +4775,7 @@ mod tests {
                 "Pack/Two.S01E02.avi",
                 "Pack/Three.S01E03.mkv",
             ] {
-                let by_name = format!("{SAID} By its name only.");
+                let by_name = with_no_sound(&format!("{SAID} By its name only."));
                 assert_eq!(kinds_of(&body, path), Some(by_name), "{path}");
             }
             const DOLBY_VISION: &str =
@@ -4565,7 +4796,7 @@ mod tests {
                     format!("{DOLBY_VISION} Its codec and picture by its name only."),
                 ),
             ] {
-                assert_eq!(kinds_of(&body, path), Some(said), "{path}");
+                assert_eq!(kinds_of(&body, path), Some(with_no_sound(&said)), "{path}");
             }
         }
 
@@ -4611,7 +4842,7 @@ mod tests {
                     "1080p, BluRay, H.264, HDR10: 1,140 points.",
                 ),
             ] {
-                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+                assert_eq!(kinds_of(&body, path), Some(with_no_sound(said)), "{path}");
             }
         }
 
@@ -4656,7 +4887,7 @@ mod tests {
                     "1080p, BluRay, H.264, SDR (not stated): 1,140 points. By its name only.",
                 ),
             ] {
-                assert_eq!(kinds_of(&body, path).as_deref(), Some(said), "{path}");
+                assert_eq!(kinds_of(&body, path), Some(with_no_sound(said)), "{path}");
             }
         }
 

@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-72 pages, 1276 controls on them, 760 presses.
+74 pages, 1319 controls on them, 785 presses.
 
 ## signin
 
@@ -346,6 +346,46 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbours&pages=2&did=added&title=m.303#card-m-303 | "Search"; notice: "Harbour of Glass is on your list."; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Done: says the title is on the list |
 | Link "More results" | GET /ui/search?q=harbours&pages=2&again=1 | 200 | /ui/search?q=harbours&pages=2&again=1#card-m-303 | "Search"; refusal: "Search got no answer from TMDB for more results. Try again in a minute." | Refused (asks TMDB again for more of what was found) |
 
+## search-collection
+
+In the `household` scenario, signed in as the admin: 17 controls, 8 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Search" (Search for a film or show) | GET /ui/search (q) | 200 | /ui/search?q=harbour collection | "Search" | Done: shows what was found |
+| Link "Harbour Collection" (Harbour Collection Collection · 4 films, 1998 to 2019, hidden from a screen reader) | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
+| Link "Harbour Collection" (Harbour Collection Collection · 4 films, 1998 to 2019) | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
+| Button "Grid" | nothing |  | /ui/search?q=harbour collection | "Search" | Done: shows the titles in its view |
+| Button "Rows" | nothing |  | /ui/search?q=harbour collection | "Search" | Done: shows the titles in its view |
+| Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Link "Harbour Master (2018)" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour collection&did=added&title=m.301#card-m-301 | "Search"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
+
+## collection
+
+In the `household` scenario, signed in as the admin: 25 controls, 16 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Button "Add the 3 films not on your list" | POST /ui/collection/9001/add (films) | 303, 200 | /ui/collection/9001?added=303,304,301 | "Harbour Collection"; notice: "Added 3 films to your list." | Done: says how many films it added |
+| Button "Grid" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
+| Button "Rows" | nothing |  | /ui/collection/9001 | "Harbour Collection" | Done: shows the titles in its view |
+| Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Link "Harbour of Glass (1998)" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.303#card-m-303 | "Harbour Collection"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
+| Link "Harbour Bells Not in the library" (Harbour Bells (2011), hidden from a screen reader) | GET /ui/title/m/304 | 200 | /ui/title/m/304 | "Harbour Bells (2011)" | Done: shows the page it names |
+| Link "Harbour Bells (2011)" (Harbour Bells (2011)) | GET /ui/title/m/304 | 200 | /ui/title/m/304 | "Harbour Bells (2011)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Bells (2011)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.304#card-m-304 | "Harbour Collection"; notice: "Harbour Bells is on your list." | Done: says the title is on the list |
+| Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Link "Harbour Master (2018)" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=added&title=m.301#card-m-301 | "Harbour Collection"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
+| Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/collection/9001?did=kept&title=m.101#card-m-101 | "Harbour Collection"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/collection/9001?did=removed&title=m.101#card-m-101 | "Harbour Collection"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+
 ## title-listed
 
 In the `household` scenario, signed in as the admin: 17 controls, 8 controls pressed here.
@@ -575,11 +615,12 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 ## title-search-only
 
-In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
+| Link "Harbour Collection" | GET /ui/collection/9001 | 200 | /ui/collection/9001 | "Harbour Collection" | Done: shows the page it names |
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/301?did=added&title=m.301 | "Harbour Master (2018)"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/301?did=added&title=m.301&user=James | "Harbour Master (2018)"; notice: "Harbour Master is on James's list." | Done: says the title is on the list |
 | Button "Show the releases" (Releases) | GET /ui/title/m/301 (releases) | 200 | /ui/title/m/301?releases=1#releases | "Harbour Master (2018)" | Done: shows the releases found |
@@ -921,7 +962,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save languages" (Languages) | POST /ui/settings/quality (audio_language, subtitle_language, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the language settings was changed, so nothing was saved." | Done: says whether the settings were saved |
-| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_truehd_atmos, points_dd_plus_atmos, points_dts_x, points_truehd, points_dts_hd_ma, points_lossless, points_dd_plus, points_dts, points_dd, points_aac, points_another_sound, points_seven_one, points_five_one, points_stereo, points_mono, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |
@@ -971,7 +1012,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Save" | POST /ui/settings/points (points_step, points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, never_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_drawn, counted_under, confirmed) | 303, 200 | /ui/settings?saved=points | "Settings"; notice: "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." | Done: says whether the settings were saved |
+| Button "Save" | POST /ui/settings/points (points_step, points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, never_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_truehd_atmos, points_dd_plus_atmos, points_dts_x, points_truehd, points_dts_hd_ma, points_lossless, points_dd_plus, points_dts, points_dd, points_aac, points_another_sound, points_seven_one, points_five_one, points_stereo, points_mono, points_drawn, counted_under, confirmed) | 303, 200 | /ui/settings?saved=points | "Settings"; notice: "The points are saved. They apply to what DMM fetches from now, and to the copies in the library in a day." | Done: says whether the settings were saved |
 | Link "Back to the settings" | GET /ui/settings | 200 | /ui/settings | "Settings" | Done: shows the page it names |
 
 ## users-jellyfin
@@ -1026,7 +1067,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save languages" (Languages) | POST /ui/settings/quality (audio_language, subtitle_language, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the language settings was changed, so nothing was saved." | Done: says whether the settings were saved |
-| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save points" (Points) | POST /ui/settings/points (points_p2160, never_p2160, points_p1440, never_p1440, points_p1080, points_p720, points_p576, points_p480, points_remux, points_bluray, points_web, points_hdtv, points_hevc, points_av1, points_h264, points_another, points_sdr, points_hdr10, points_hdr10_plus, points_hlg, points_dolby_vision_with_hdr10, points_dolby_vision_only, never_dolby_vision_only, points_truehd_atmos, points_dd_plus_atmos, points_dts_x, points_truehd, points_dts_hd_ma, points_lossless, points_dd_plus, points_dts, points_dd, points_aac, points_another_sound, points_seven_one, points_five_one, points_stereo, points_mono, points_step, points_drawn) | 303, 200 | /ui/settings?unchanged=points | "Settings"; notice: "Nothing in the points settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |

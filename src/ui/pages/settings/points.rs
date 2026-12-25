@@ -1,4 +1,4 @@
-//! The Settings page's points: the four tables of the kinds, their save, and the screen that says
+//! The Settings page's points: the six tables of the kinds, their save, and the screen that says
 //! what a change does to the copies in the library before it is saved. The rule numbers are those of
 //! the design `docs/superpowers/specs/2026-12-21-points-design.md`.
 //!
@@ -17,7 +17,8 @@ use crate::error::AppError;
 use crate::keeping::TitleKey;
 use crate::languages::Judged;
 use crate::points::{
-    kind_words, revalued, AKind, Codec, Picture, Points, Rank, Resolution, Source, KIND_FIELDS,
+    kind_words, revalued, AKind, Channels, Codec, Picture, Points, Rank, Resolution, Sound, Source,
+    KIND_FIELDS,
 };
 use crate::rd_client::{Torrent, TorrentInfo};
 use crate::scraper::MediaKind;
@@ -52,9 +53,9 @@ const COUNTED_UNDER: &str = "counted_under";
 
 /// Under the group's heading.
 pub(super) const LEAD: &str =
-    "DMM adds up the points of a release's resolution, source, codec and \
-     picture. It takes a release that is ready before one that is not, and then the one with the \
-     most points. The upgrade engine replaces a copy in the library when a ready release scores \
+    "DMM adds up the points of a release's resolution, source, codec, picture, \
+     sound and channels. It takes a release that is ready before one that is not, and then the one \
+     with the most points. The upgrade engine replaces a copy in the library when a ready release scores \
      enough more. The languages and what an admin chose for a title come before the points.";
 /// Above the tables, for the ticks (rule 34).
 const NEVER_HINT: &str = "Never fetch this kind. A title that has no other release keeps the copy \
@@ -67,6 +68,11 @@ const AV1_HINT: &str = "Many players cannot play it.";
 /// Beside the two kinds of Dolby Vision.
 const DOLBY_VISION_HINT: &str = "With an HDR10 picture, a player without Dolby Vision shows that \
      picture instead. Without one, the colours come out wrong on such a player.";
+
+/// Above the table of the sound, for that and the one of the channels (rule 38).
+const SOUND_HINT: &str = "DMM counts one sound track of a file: of those in a language you want, \
+     the one with the most points for its sound and its channels together. A file with none in \
+     such a language counts by one that states no language, or else by any.";
 
 /// The heading of the screen that asks, and its title.
 const ASKS: &str = "Change the points?";
@@ -106,7 +112,7 @@ pub(super) fn form_values(points: &Points) -> Vec<(&'static str, String)> {
     values
 }
 
-/// The four tables of the kinds, a row for each with its number and its tick, under the sentence
+/// The six tables of the kinds, a row for each with its number and its tick, under the sentence
 /// of the ticks. `values` and `error` give what a field holds and what is wrong with it.
 pub(super) fn tables<'e>(
     values: &dyn Fn(&str) -> Option<String>,
@@ -121,6 +127,8 @@ pub(super) fn tables<'e>(
         ("Source", Source::ALL.map(AKind::Source).to_vec()),
         ("Codec", Codec::ALL.map(AKind::Codec).to_vec()),
         ("Picture", Picture::ALL.map(AKind::Picture).to_vec()),
+        ("Sound", Sound::ALL.map(AKind::Sound).to_vec()),
+        ("Channels", Channels::ALL.map(AKind::Channels).to_vec()),
     ];
     // Both go through the kinds in the order of the page.
     let mut fields = KIND_FIELDS.iter();
@@ -128,7 +136,12 @@ pub(super) fn tables<'e>(
         p.hint id="never-hint" { (NEVER_HINT) }
         @for (heading, kinds) in rows {
             @let id = format!("points-{}", heading.to_lowercase());
-            table.list.points aria-labelledby=(id) aria-describedby="never-hint" {
+            @let of_the_sound = matches!(kinds[0], AKind::Sound(_) | AKind::Channels(_));
+            @if matches!(kinds[0], AKind::Sound(_)) {
+                p.hint id=(SOUND_HINT_ID) { (SOUND_HINT) }
+            }
+            table.list.points aria-labelledby=(id)
+                aria-describedby=(if of_the_sound { "never-hint sound-hint" } else { "never-hint" }) {
                 thead {
                     tr {
                         th scope="col" id=(id) { (heading) }
@@ -190,6 +203,7 @@ pub(super) fn tables<'e>(
 const RESOLUTION_HINT_ID: &str = "resolution-hint";
 const AV1_HINT_ID: &str = "av1-hint";
 const DOLBY_VISION_HINT_ID: &str = "dolby-vision-hint";
+const SOUND_HINT_ID: &str = "sound-hint";
 
 /// The id of the sentence that is said of `kind`.
 fn hint_id(kind: AKind) -> Option<&'static str> {
@@ -239,10 +253,15 @@ struct Preview {
     served_from_another: usize,
     /// The torrents dedup removes; 0 while it removes none.
     duplicates: usize,
-    /// The copies whose file waits to be read for its picture (rule 19). What a copy is worth is
-    /// told by its names until then, and it moves no title and makes no duplicate, so the two
-    /// counts above leave it out.
+    /// The copies whose file waits to be read for its picture, or for its sound while the new points
+    /// make a difference there (rules 19 and 40). What a copy is worth is told by its names until
+    /// then, and it moves no title and makes no duplicate, so the two counts above leave it out.
     by_name_only: usize,
+    /// How many of those wait for their sound alone.
+    for_the_sound: usize,
+    /// One of the kinds of sound or channels the new points put on "Never" can turn up as those
+    /// files are read, which no count above tells.
+    can_find_ruled_out: bool,
     /// How many more titles can be played from another copy once those files are read, if each is
     /// what its names say (ruling 64).
     more_titles: usize,
@@ -347,7 +366,8 @@ impl Library {
         Ok((records, library))
     }
 
-    /// The same library as `config` judges it. The points of `config` play no part.
+    /// The same library as `config` judges it. The points of `config` play no part: [`affected`]
+    /// judges it under those it is asked about.
     async fn judged_under(
         self,
         app: &AppState,
@@ -507,7 +527,8 @@ impl Affected {
     /// Whether it does something `other` does not, both judged on one library and `other` under
     /// settings with the upgrade engine as `engine_was_on` says.
     fn reaches_more_than(&self, other: &Affected, engine_on: bool, engine_was_on: bool) -> bool {
-        let by_the_engine = self.counts.changes_a_copy() || self.counts.more_win;
+        let by_the_engine =
+            self.counts.changes_a_copy() || self.counts.more_win || self.counts.can_find_ruled_out;
         !self.titles.is_subset(&other.titles)
             || !self.duplicates.is_subset(&other.duplicates)
             || !self.replaceable.is_subset(&other.replaceable)
@@ -520,7 +541,9 @@ impl Affected {
 ///
 /// The admin is asked when a copy changes, when the new points move or delete something the old
 /// ones do not, when releases can now beat the library (ruling 65), and in a day of hold whenever
-/// the new points move or delete anything (ruling 63).
+/// the new points move or delete anything (ruling 63). While a file is not read for its sound, the
+/// admin is also asked when the new points put a kind of the sound or the channels on "Never", or
+/// first tell the kinds of one of these rows apart: names seldom say them, so no count can.
 fn affected(
     records: &[(String, TorrentRecord)],
     library: &Library,
@@ -530,20 +553,47 @@ fn affected(
     let mut counts = Preview::default();
     let mut copies = 0;
     let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord)> = Vec::new();
+    // The points say which sound track of a file counts, and whether a file waits to be read for
+    // its sound, so the library is judged under each of the two.
+    let under = |tables: &DecidedTables, prefs: &QualityPrefs| {
+        let mut tables = tables.clone();
+        tables.judged = tables.judged.under(&prefs.points);
+        tables
+    };
+    let [tables, tables_then] = [old, new].map(|prefs| under(&library.tables, prefs));
+    let once_read_then = under(&library.once_read, new);
+    // A file waits to be read before something of what the new points do can happen.
+    let mut one_waits = false;
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
-        let judged = &library.tables.judged;
-        let rec_as_judged = judged.as_judged(hash, rec);
-        for played in copies_in(judged, hash, &rec_as_judged, old) {
+        let [was, is] = [&tables, &tables_then].map(|tables| tables.judged.as_judged(hash, rec));
+        let of_the_file = |file: &FileRecord| served_quality(file.quality.as_ref(), &file.path);
+        let plays_then = copies_in(&tables_then.judged, hash, &is, new);
+        one_waits |= (plays_then.iter())
+            .any(|played| played.is_unread() || Rank::due(of_the_file(played.file).as_ref()));
+        for played in copies_in(&tables.judged, hash, &was, old) {
             copies += 1;
             let file = played.file;
-            let quality = served_quality(file.quality.as_ref(), &file.path);
-            let change = revalued(quality.as_ref(), &old.points, &new.points);
+            let quality = of_the_file(file);
+            let same_file = |other: &&FileRecord| other.path == file.path;
+            let quality_then = is.read_files().iter().find(same_file).and_then(of_the_file);
+            let change = revalued(
+                (quality.as_ref(), &old.points),
+                (quality_then.as_ref(), &new.points),
+            );
             counts.lose += usize::from(change.points == Ordering::Less);
             counts.gain += usize::from(change.points == Ordering::Greater);
-            let unread = played.is_unread() || Rank::due(quality.as_ref());
+            let waits_then =
+                |other: &EpisodeFile<'_>| other.file.path == file.path && other.is_unread();
+            let unread = played.is_unread()
+                || Rank::due(quality_then.as_ref())
+                || plays_then.iter().any(waits_then);
             counts.by_name_only += usize::from(unread);
+            let for_the_sound = tables_then
+                .judged
+                .waits_for_its_sound_alone(hash, &file.path);
+            counts.for_the_sound += usize::from(unread && for_the_sound);
             if change.ruled_out {
                 ruled_out.push((hash, rec, file.clone()));
             }
@@ -551,17 +601,22 @@ fn affected(
     }
     counts.ruled_out = ruled_out.len();
     counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
+    // A file that waits to be read for anything has not been read for its sound.
+    let waits = counts.by_name_only > 0;
+    counts.can_find_ruled_out = waits && old.points.rules_out_another_sound(&new.points);
+    let sound_is_open = waits && old.points.asks_more_of_the_sound(&new.points);
 
-    let plan = |tables: &DecidedTables| {
-        let [old, new] = [old, new].map(|prefs| library.plan(records, tables, prefs));
+    let plan = |tables: &DecidedTables, tables_then: &DecidedTables| {
+        let old = library.plan(records, tables, old);
+        let new = library.plan(records, tables_then, new);
         (new.does_more_than(&old, library.remove_duplicates), new)
     };
-    let (more_now, now) = plan(&library.tables);
+    let (more_now, now) = plan(&tables, &tables_then);
     // With every file read there is no later to tell apart.
-    let (more_then, once_read) = if counts.by_name_only == 0 {
+    let (more_then, once_read) = if counts.by_name_only == 0 && !one_waits {
         (more_now, now.clone())
     } else {
-        plan(&library.once_read)
+        plan(&under(&library.once_read, old), &once_read_then)
     };
 
     // A duplicate goes, or stays beside the copy that serves, and nothing is fetched in its place.
@@ -575,7 +630,7 @@ fn affected(
             records,
             (&library.on_a_list, &library.leaving),
             &library.corrections,
-            &library.once_read,
+            &once_read_then,
             (library.slots_after(&once_read), library.present()),
         );
         for (hash, rec, file) in &ruled_out {
@@ -596,6 +651,7 @@ fn affected(
     counts.more_duplicates = duplicates.len() - counts.duplicates;
     let asks = counts.changes_a_copy()
         || counts.more_win
+        || sound_is_open
         || more_now
         || more_then
         || (library.holding && counts.does_something());
@@ -765,24 +821,38 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
     // Rule 19: such a file is neither replaced, moved nor deleted for its points before it is read,
     // so it is in the first counts and not in the last two.
     if p.by_name_only > 0 {
-        let n = p.by_name_only;
-        let (files, whose, them) = if n == 1 {
-            (
-                "1 file has not been read yet, so it is counted by its name.".to_string(),
-                "its",
-                "it",
+        let (n, for_the_sound) = (p.by_name_only, p.for_the_sound);
+        let (whose, them) = (of(n, "its", "their"), of(n, "it", "them"));
+        let have = of(n, "file has", "files have");
+        let names = of(n, "name", "names");
+        let mut line = if for_the_sound == n {
+            format!(
+                "{n} {have} not been read for {whose} sound yet, so {whose} sound is counted by \
+                 {whose} {names}."
             )
         } else {
-            (
-                format!("{n} files have not been read yet, so they are counted by their names."),
-                "their",
-                "them",
-            )
+            let are = of(n, "it is", "they are");
+            format!("{n} {have} not been read yet, so {are} counted by {whose} {names}.")
         };
-        let mut line = format!(
-            "{files} Until DMM reads {them}, nothing in the library is replaced or deleted for \
-             {whose} points."
+        if for_the_sound > 0 && for_the_sound < n {
+            line += &format!(" For {for_the_sound} of them only the sound is still to be read.");
+        }
+        line += &format!(
+            " Until DMM reads {them}, nothing in the library is replaced or deleted for {whose} \
+             points."
         );
+        if p.can_find_ruled_out {
+            line += of(
+                n,
+                " DMM can then find that it is of a kind you rule out",
+                " DMM can then find copies of a kind you rule out among them",
+            );
+            if engine_on {
+                let those = of(n, "it", "those");
+                line += &format!(", and replaces {those} when it finds a release you allow");
+            }
+            line += ".";
+        }
         let (titles, duplicates) = (p.more_titles, p.more_duplicates);
         let played = format!(
             "up to {titles} more {} can be played from another copy",
@@ -1137,10 +1207,14 @@ mod tests {
         assert!(languages < at && at < page.find(">Library</h2>").unwrap());
         let group = &page[at..page.find(">Library</h2>").unwrap()];
         for sentence in [
-            "DMM adds up the points of a release's resolution, source, codec and picture. It takes \
-             a release that is ready before one that is not, and then the one with the most \
-             points. The upgrade engine replaces a copy in the library when a ready release scores \
-             enough more. The languages and what an admin chose for a title come before the points.",
+            "DMM adds up the points of a release's resolution, source, codec, picture, sound and \
+             channels. It takes a release that is ready before one that is not, and then the one \
+             with the most points. The upgrade engine replaces a copy in the library when a ready \
+             release scores enough more. The languages and what an admin chose for a title come \
+             before the points.",
+            ">DMM counts one sound track of a file: of those in a language you want, the one with \
+             the most points for its sound and its channels together. A file with none in such a \
+             language counts by one that states no language, or else by any.</p>",
             ">A resolution on Never is not fetched, and the upgrade engine replaces the copies DMM has of it.</p>",
             ">Never fetch this kind. A title that has no other release keeps the copy it has, or stays without one until \
              another release appears.",
@@ -1150,15 +1224,25 @@ mod tests {
         ] {
             assert_eq!(group.matches(sentence).count(), 1, "{sentence}");
         }
-        for heading in ["Resolution", "Source", "Codec", "Picture"] {
+        for heading in [
+            "Resolution",
+            "Source",
+            "Codec",
+            "Picture",
+            "Sound",
+            "Channels",
+        ] {
             assert!(group.contains(&format!(">{heading}</th>")), "{heading}");
         }
-        assert_eq!(group.matches("<table").count(), 4);
+        assert_eq!(group.matches("<table").count(), 6);
 
         let kinds = (Resolution::ALL.map(AKind::Resolution).into_iter())
             .chain(Source::ALL.map(AKind::Source))
             .chain(Codec::ALL.map(AKind::Codec))
-            .chain(Picture::ALL.map(AKind::Picture));
+            .chain(Picture::ALL.map(AKind::Picture))
+            .chain(Sound::ALL.map(AKind::Sound))
+            .chain(Channels::ALL.map(AKind::Channels));
+        assert_eq!(kinds.clone().count(), KIND_FIELDS.len());
         let mut stored = f.stored().await.points.unwrap();
         for (kind, field) in kinds.zip(&KIND_FIELDS) {
             let words = kind_words(kind);
@@ -1186,6 +1270,24 @@ mod tests {
         for name in ["dolby_vision_with_hdr10", "dolby_vision_only"] {
             assert!(control(group, &format!("points_{name}")).contains("dolby-vision-hint"));
             assert!(control(group, &format!("never_{name}")).contains("dolby-vision-hint"));
+        }
+        // The sentence on the one sound track stands before the first table it is about, and
+        // describes the two tables and none of their fields, which a screen reader would repeat.
+        let hint = group.find(r#"id="sound-hint""#).expect("the sentence");
+        let table = |name: &str| {
+            let labelled = format!(r#"aria-labelledby="points-{name}""#);
+            let at = group.find(&labelled).expect("the table");
+            (at, group[at..].split('>').next().unwrap())
+        };
+        assert!(table("picture").0 < hint && hint < table("sound").0);
+        for name in ["sound", "channels"] {
+            assert!(table(name).1.contains("sound-hint"), "{name}");
+        }
+        assert!(!table("picture").1.contains("sound-hint"));
+        for name in ["truehd_atmos", "another_sound", "seven_one", "mono"] {
+            for field in [format!("points_{name}"), format!("never_{name}")] {
+                assert!(!control(group, &field).contains("aria-describedby"));
+            }
         }
         let step = block(group, "points_step");
         assert!(step.contains("Replace a copy when another scores at least this much more"));
@@ -1988,6 +2090,131 @@ mod tests {
         );
     }
 
+    /// Rules 38 and 40: the screen judges each file under the new points as they will count it. A
+    /// file goes by the track the new points pick, and one that 99f926c read, without its sound,
+    /// counts by its names as soon as the new points weigh the sound, and as read before that.
+    #[tokio::test]
+    async fn a_change_of_the_sound_is_counted_by_the_track_it_picks() {
+        let named = Held {
+            name: "Film.1080p.BluRay.DTS.5.1.x264.mkv",
+            ..COPY
+        };
+        let f = fixture().await;
+        put_film(&f, 1, named).await;
+        let path = format!("/{}/{}", named.hash, named.name);
+        let video = Video {
+            codec: Some(Codec::H264),
+            picture: Some(Picture::Sdr),
+            ..Video::default()
+        };
+        let read = async |sounds: &[(Sound, u32)]| {
+            let mut tracks = mkv(&["eng"], &["eng"]);
+            let track = tracks.remove(0);
+            tracks.extend(sounds.iter().map(|(format, channels)| crate::probe::Track {
+                format: Some(*format),
+                channels: Some(*channels),
+                ..track.clone()
+            }));
+            let (hash, path) = (named.hash.to_string(), path.clone());
+            let probed = Probed { tracks, video };
+            let stored = f.store.put_reading(hash, path, named.bytes, probed, 2);
+            stored.await.unwrap();
+        };
+        let never_dts = |p: &mut Points| p.dts.never = true;
+        read(&[(Sound::Dts, 6), (Sound::Aac, 2)]).await;
+        assert_eq!(preview_of(&f, never_dts).await, Preview::default());
+        let worse = preview_of(&f, |p| (p.dts.points, p.stereo.points) = (-9, -1)).await;
+        assert_eq!((worse.lose, worse.by_name_only), (1, 0));
+        read(&[(Sound::Dts, 6)]).await;
+        let ruled_out = preview_of(&f, never_dts).await;
+        assert_eq!((ruled_out.ruled_out, ruled_out.by_name_only), (1, 0));
+
+        let key = format!("{}|{path}", named.hash);
+        let store = &f.store;
+        store.put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
+        let by_its_name = preview_of(&f, never_dts).await;
+        let counted = (by_its_name.ruled_out, by_its_name.by_name_only);
+        assert_eq!(counted, (1, 1));
+        let other_kind = preview_of(&f, |p| p.bluray.points = 0).await;
+        assert_eq!((other_kind.lose, other_kind.by_name_only), (1, 0));
+    }
+
+    /// What 99f926c stored of an H.264 file in SDR: its tracks, without what they say of the sound.
+    const BY_99F926C: &str = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"eng"},{"kind":"Subtitle","language":"eng"}],"video":{"codec":"H264","picture":"Sdr","width":0,"height":0}}"#;
+
+    /// Rule 29 for the sound: names seldom say mono, so "Never" on it counts no copy while the files
+    /// are not read for their sound. The admin is asked then all the same, and told that DMM can
+    /// find such copies as it reads the files. So they are when the sound or the channels start to
+    /// count, since comparisons then wait for the files.
+    #[tokio::test]
+    async fn a_sound_no_name_gives_is_asked_about_until_the_files_are_read_for_it() {
+        const ONE: &str = "1 file has not been read for its sound yet, so its sound is counted by \
+             its name. Until DMM reads it, nothing in the library is replaced or deleted for its \
+             points.";
+        const FOUND: &str = " DMM can then find that it is of a kind you rule out";
+        for engine_on in [true, false] {
+            let mut stored = record();
+            stored.upgrades.upgrade_interval_secs = u64::from(engine_on) * 86_400;
+            let f = fixture_with(&stored).await;
+            put_film(&f, 1, COPY).await;
+            let key = format!("{}|/{}/{}", COPY.hash, COPY.hash, COPY.name);
+            f.store
+                .put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
+            let found = match engine_on {
+                true => {
+                    format!("{ONE}{FOUND}, and replaces it when it finds a release you allow.")
+                }
+                false => format!("{ONE}{FOUND}."),
+            };
+            for never in ["never_mono", "never_aac"] {
+                let said = asked(&f, &[(never, "on")]).await;
+                assert_eq!(said, Some(vec![found.clone()]), "{never}, {engine_on}");
+            }
+            let mut said = asked(&f, &[("points_seven_one", "9")]).await.unwrap();
+            assert_eq!(said.pop().as_deref(), Some(ONE), "{engine_on}");
+
+            // Read for its sound, the file says that it is of no such kind.
+            put_film(&f, 1, COPY).await;
+            assert_eq!(asked(&f, &[("never_mono", "on")]).await, None);
+        }
+    }
+
+    /// Rule 43: a form 99f926c drew, left open over the update, has no field of the sound and the
+    /// fingerprint of points without it. It is refused as drawn before another save, confirmed or
+    /// not, so it does not put the sound back to 0.
+    #[tokio::test]
+    async fn a_form_of_99f926c_is_refused_and_the_points_of_the_sound_stay() {
+        let mut points = Points::default();
+        points.truehd.points = 50;
+        points.dts.never = true;
+        let f = fixture_with(&record().with_points(points.clone())).await;
+        let of_the_sound: Vec<_> = Sound::ALL
+            .map(AKind::Sound)
+            .into_iter()
+            .chain(Channels::ALL.map(AKind::Channels))
+            .collect();
+        let fields = &KIND_FIELDS[KIND_FIELDS.len() - of_the_sound.len()..];
+        // The points as that build stored them, in the order of its fields.
+        let mut text = serde_json::to_string(&points).unwrap();
+        let mut old_form = form(&f, &[("points_bluray", "50")]).await;
+        for field in fields {
+            let start = text.find(&format!(r#""{}":"#, field.name)).unwrap();
+            let end = start + text[start..].find("},").unwrap() + 2;
+            text.replace_range(start..end, "");
+            old_form = without(&without(&old_form, field.points), field.never);
+        }
+        let drawn = super::super::fingerprint_of(&text);
+        let old_form = edited(&old_form, &[(DRAWN, &drawn)]);
+        let before = f.store.ui_setting(SETTINGS_KEY).await;
+        for sent in [old_form.clone(), edited(&old_form, &[(CONFIRMED, "1")])] {
+            let (status, body) = send(&f, &sent).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.contains(STALE_FORM), "{body}");
+            assert_eq!(f.store.ui_setting(SETTINGS_KEY).await, before);
+        }
+        assert_eq!(f.store.points_changed_at().await.unwrap(), None);
+    }
+
     #[test]
     fn one_copy_and_one_title_read_as_one() {
         let one = Preview {
@@ -2000,6 +2227,8 @@ mod tests {
             served_from_another: 1,
             duplicates: 1,
             by_name_only: 1,
+            for_the_sound: 0,
+            can_find_ruled_out: false,
             more_titles: 1,
             more_duplicates: 1,
         };
@@ -2028,6 +2257,8 @@ mod tests {
             served_from_another: 5,
             duplicates: 4,
             by_name_only: 210,
+            for_the_sound: 0,
+            can_find_ruled_out: false,
             more_titles: 12,
             more_duplicates: 40,
         };
@@ -2071,6 +2302,38 @@ mod tests {
             };
             let lines = counts_said(&p, true);
             assert!(lines[0].ends_with(ending), "{lines:?}");
+        }
+        // The files read before DMM read the sound are told apart from those read for nothing.
+        for (by_name_only, for_the_sound, says) in [
+            (
+                8,
+                8,
+                "8 files have not been read for their sound yet, so their sound is counted by their \
+                 names. Until DMM reads them, nothing in the library is replaced or deleted for \
+                 their points. DMM can then find copies of a kind you rule out among them, and \
+                 replaces those when it finds a release you allow.",
+            ),
+            (
+                9,
+                8,
+                "9 files have not been read yet, so they are counted by their names. For 8 of them \
+                 only the sound is still to be read. Until DMM reads them, nothing in the library \
+                 is replaced or deleted for their points. DMM can then find copies of a kind you \
+                 rule out among them, and replaces those when it finds a release you allow.",
+            ),
+        ] {
+            let p = Preview {
+                by_name_only,
+                for_the_sound,
+                can_find_ruled_out: true,
+                ..Preview::default()
+            };
+            assert_eq!(counts_said(&p, true), [says]);
+            let engine_off = says.replace(
+                ", and replaces those when it finds a release you allow",
+                "",
+            );
+            assert_eq!(counts_said(&p, false), [engine_off]);
         }
         for (replaceable, one_goes, ending) in [
             (

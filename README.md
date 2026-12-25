@@ -380,6 +380,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A card of a show you are partway through then says where you stopped, unless its first line already says it: "Partway through S01E07" when you stopped partway through the episode you played last, or "Last watched S01E06".
   A card of a running show you are up to date with, or have not started, says what is coming next instead, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
   A card never shows anyone else's progress, and shows none on a title you do not list.
+- A film's page says which collection the film is in, such as "Part of The Cairo Trilogy", and links to it.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)".
@@ -411,8 +412,16 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
     The line above it says how many titles TMDB has for the search, such as "Showing 40 of 3,004 titles that match.".
     It lands on the last title before the new ones; with a year in the search, while there are more titles of that year, that is the last of them, in the middle of the list, the new ones of that year follow it, and what the words alone found comes again below them, with any new ones of those at the end.
   When nothing matches, the page says "Nothing matches that. Check the spelling, or try the title in its original language.", or, when the search ends in a year, "Nothing matches that. Try it without the year, or in its original language."; an IMDB id TMDB knows no title for gets "Nothing matches that number. Try the title's name."
-  A search, an add, a title's page and its check of what can be fetched each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
+  A search, an add, a title's page, its check of what can be fetched and a collection's page each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
   When TMDB gives no answer, the search asks you to try again in a minute; when it gives no answer for a later page, the list keeps the pages it read, says so above the count, and "More results" asks again.
+  Above the films and shows stand up to three TMDB collections whose name holds every word you typed, each with how many films it has and their years: a search for "cairo trilogy" finds The Cairo Trilogy, "Collection · 3 films, 2017 to 2025".
+  A year at the end of the search is left out for them, and a collection of one film is not shown.
+- A collection's page lists the films TMDB groups together, such as the three of The Cairo Trilogy, in order of release.
+  You get there from the page of any film in it, or from a search for the collection's name.
+  It shows TMDB's summary, how many films there are and their years, and you can add each film to your list from its card.
+  "Add the 2 films not on your list" adds the rest with one press, without asking you to confirm, and DMM looks for them at once.
+  It leaves out a film you have watched and no longer list, and then says "Add the 2 films you have not watched or listed"; to watch such a film again, add it from its card.
+  DMM asks TMDB each time the page opens, so it always shows the films TMDB lists now; when TMDB gives no answer, the page says so and offers to try again.
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
   A title someone keeps forever, or a show that is still running, is never listed.
@@ -553,7 +562,7 @@ When DMM cannot tell which file in the library they watched, it says so and leav
 An admin can see every release the search finds for a title and choose the one DMM fetches.
 At the end of a title's page, "Show the releases" searches once and lists them best first; on a show's page, choose the season and episode first.
 Each release says what it holds, its quality, its size and the language of its sound, whether the debrid service has it ready, and its points.
-"How it scored" shows what its resolution, source, codec and picture earned, whether they come from the file itself because DMM read that release before, and why a release comes last when its points are not the reason: its name gives only other languages, or its file is under 50 MB.
+"How it scored" shows what its resolution, source, codec, picture, sound and channels earned, whether they come from the file itself because DMM read that release before, and why a release comes last when its points are not the reason: its name gives only other languages, or its file is under 50 MB.
 Marks say which release the library holds, which one DMM would choose, which one an admin picked, which ones failed a check or were turned away, and which ones a correction moved to another title.
 A release DMM would never fetch, such as a camera recording or one of a kind marked "Never", a resolution included, is greyed at the end of the list with the reason; one of a kind marked "Never" still shows its points.
 When the search numbers a show's episodes differently from TMDB, the list says which number the search knows the episode by.
@@ -563,6 +572,7 @@ The page answers at once, and the picked release's line under "What the library 
 A pick of the copy the library already holds is checked where it is, so its line says it is being checked from the start.
 A pick that passed says the same until DMM swaps it in.
 DMM checks a picked release as it checks any other, and swaps it in only when it passes; after that, the upgrade engine never replaces it with one of the releases that ranked above it when you picked.
+A better copy that is or comes into your account beside a pick is not deleted for it. Once a release turns up that could replace the pick, DMM fetches nothing but plays that better copy, and the pick ends, unless the copy is of a release that ranked above the pick when you picked.
 If the pick fails, the title's page says why for seven days, and the library keeps the copy it had.
 A release that only a kind marked "Never" keeps out can still be picked with "Pick anyway": DMM fetches it and replaces it once a release of kinds you allow turns up.
 A release that holds several seasons cannot be picked.
@@ -724,7 +734,7 @@ Acquisition is triggered by the users' lists. The reconcile job (every `WATCHLIS
 
 ### How DMM compares releases and copies
 
-DMM gives points to the resolution, the source, the codec and the picture of a release or a copy, and the sum says which of two is better. It fetches, serves, replaces and removes copies by it.
+DMM gives points to the resolution, the source, the codec, the picture, the sound and the channels of a release or a copy, and the sum says which of two is better. It fetches, serves, replaces and removes copies by it.
 An admin sets the points on the Settings page, under "Points". A new database starts with these:
 
 | Kind | Points |
@@ -735,6 +745,8 @@ An admin sets the points on the Settings page, under "Points". A new database st
 | Every other codec | 0 |
 | SDR | 0 |
 | HDR10, HDR10+, HLG, Dolby Vision | 0, or 4 with `PREFER_HDR=true` |
+| TrueHD Atmos, DD+ Atmos, DTS:X, TrueHD, DTS-HD MA, FLAC or PCM, DD+, DTS, DD, AAC, another sound format | 0 |
+| 7.1 or more, 5.1, stereo, mono | 0 |
 
 With these a higher resolution always wins, then a better source, and HEVC and HDR decide between copies that are otherwise alike.
 
@@ -742,10 +754,13 @@ With these a higher resolution always wins, then a better source, and HEVC and H
 - "Never" beside a kind keeps DMM from fetching it. A copy you already have of such a kind is replaced by any allowed release, whatever its points, and stays until there is one. That goes for a release you picked yourself with "Pick anyway" too. A title with no other release stays without a copy until one appears.
 - 2160p and 1440p start on "Never" in a new database, or every resolution above `MAX_RESOLUTION` where you set that. There is no other highest resolution. To have DMM fetch 2160p, take it off "Never".
 - When you upgrade from a version that had a highest resolution as a setting, the first start puts every resolution above it on "Never". DMM fetches what it fetched before, and a day later it starts to replace the copies you have above it, and deletes one that has an allowed copy beside it. To keep them, take their resolution off "Never" within that day; DMM then fetches it as well.
-- What a name leaves out counts as the lowest of its row, except that a picture it doesn't mention counts as SDR. A name without a resolution or a source gets the fewest points of the codec and the picture row.
-- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec and the picture come from the file. A file that doesn't state one of them keeps what its name says for it. The copy's page shows an admin what each file counts as and its points, and says which of the two only its name gave.
-- An MKV or MP4 file DMM still has to read is not replaced or removed for its points, and no other copy is for it. DMM reads a few files at a time, so after an upgrade from a version without points most copies wait until it has been through the library. The first start after such an upgrade counts as a change of the points, so for its first day no copy is replaced or removed as a duplicate.
+- What a name leaves out counts as the lowest of its row, except that a picture it doesn't mention counts as SDR. A name without a resolution or a source gets the fewest points of every other row.
+- A search result is judged by its name. Once DMM has read the file of a release or a copy, the codec, the picture, the sound and the channels come from the file. A file that doesn't state one of them keeps what its name says for it. The copy's page shows an admin what each file counts as and its points, and says which of them only its name gave, which of several sound tracks counts, and that the sound is not read yet where that is so.
+- One sound track counts for a file: of those in a language you want (`AUDIO_LANGUAGE`), the one with the most points for its format and its channels together. In a file with none, that is one of the tracks that state no language, or else of all. A Russian TrueHD track says nothing for a film you want in English. A file is ruled out for its sound only when each of the wanted tracks is of a kind on "Never".
+- Files seldom say Atmos, DTS:X or DTS-HD MA, so DMM takes those from the name, for a track whose basic format fits.
+- An MKV or MP4 file DMM still has to read is not replaced or removed for its points, and no other copy is for it. That goes for a file read by a version that didn't read the sound, too, once you give two kinds of sound or channels different points or put one on "Never". DMM reads a few files at a time, so after an upgrade from a version without points most copies wait until it has been through the library. The first start after such an upgrade counts as a change of the points, so for its first day no copy is replaced or removed as a duplicate.
 - Before you go back to a version without points, turn off "Remove duplicates" and set the upgrade interval to 0, both on the Settings page. That version compares copies by its own rules and starts deleting by them as soon as nothing is being played, and coming forward again brings none of those copies back. Its setting `ALLOW_RESOLUTION_DOWNGRADE` is then off, whatever it was before you came to this version.
+- A version that has points but none for the sound and the channels ignores those you set, and compares copies by the other four. This version takes them back when you return to it, and that counts as a change of the points.
 - The languages of a file, a file you keep, a release you picked and one you turned away all count before the points.
 
 The languages are settings of their own.
@@ -808,9 +823,9 @@ A swap or prune waits while a player is reading one of the copies it changes (a 
 - `src/selection.rs`: switches a library slot to a better copy already in the account (the scan loop runs it after dedup).
 - `src/release.rs`: Parses candidates into `ReleaseInfo` and ranks them.
 - `src/points.rs`: The points of each kind of release, and every comparison of two copies.
-- `src/probe.rs`: Hand-rolled MKV/MP4 track reader — fetches the first 4 MB of a CDN URL to verify audio/subtitle languages and to read the codec and the picture, plus one targeted read when the track list lies further in: a trailing MP4 `moov` at its exact offset (falling back to the file's last 4 MB when that read fails), or up to 8 MB from the start of an MKV whose `Tracks` element runs past the first 4 MB.
+- `src/probe.rs`: Hand-rolled MKV/MP4 track reader — fetches the first 4 MB of a CDN URL to verify audio/subtitle languages and to read the codec, the picture and the format and channels of the sound, plus one targeted read when the track list lies further in: a trailing MP4 `moov` at its exact offset (falling back to the file's last 4 MB when that read fails), or up to 8 MB from the start of an MKV whose `Tracks` element runs past the first 4 MB.
 - `src/languages.rs`: What a file's sound and subtitle languages count as against the current settings.
-- `src/language_check.rs`: The reading job, which reads the languages and the picture of the library's files that nobody has read.
+- `src/language_check.rs`: The reading job, which reads the languages, the picture and the sound of the library's files that nobody has read.
 - `src/read_activity.rs`: In-memory proxy read-activity tracker, per torrent, that holds back swaps, prunes and removals while a file is being read (with a start-up grace).
 - `src/wanted.rs`: Pure reconcile-core — diffs each title's listers against owned content and emits acquire/remove decisions (the removal lifecycle rules).
 - `src/watchlist.rs`: The watchlist entry types and the pure list rules (started watching, finished), plus `maintain_lists` and `assign_direct_adds`, which apply them to the store.
@@ -858,7 +873,7 @@ A scheduler spawns cooperating periodic jobs. Each runs immediately on startup a
 3. **Episode Monitor**: Acquires every missing aired episode of a listed show (a newly added show's whole run and new airings), and takes a show off the list of each user who has finished it. Repeats every `EPISODE_CHECK_INTERVAL_SECS` (default: 3600 seconds). Each run of the reconcile job and the episode monitor starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the web UI first, and a search that found nothing is not repeated for a day (a week after a second miss)
 4. **Jellyfin Watch Sync** *(only when Jellyfin is configured)*: Reads what each linked user has played, then applies the list rules. Repeats every `JELLYFIN_SYNC_INTERVAL_SECS` (default: 300 seconds), or hourly while the Webhook plugin sends events
 5. **Upgrade Engine** *(on by default; disable with `UPGRADE_INTERVAL_SECS=0`)*: Re-scores owned titles and upgrades them to meaningfully-better cached releases; consolidates scattered per-episode torrents into full-season cached packs. Idle-gated — never swaps or prunes a file being actively streamed. Repeats every `UPGRADE_INTERVAL_SECS` (default: 86 400 seconds / daily)
-6. **Reading Job**: Reads the sound and subtitle languages, the codec and the kind of picture (SDR, HDR or Dolby Vision) of the MKV and MP4 files in the library, each file once. The files whose languages DMM has not checked come first, which are those of torrents you added yourself and the other files of a pack it fetched. The single films and episodes it fetched follow, with the files an older version read for their languages alone. It reads at most 30 files every 15 minutes, for most of them the first 4 MB, and changes nothing in the library itself. The next scan uses what it found to choose the copy to play and the duplicates to remove, and one line in the log sums it up
+6. **Reading Job**: Reads the sound and subtitle languages, the codec, the kind of picture (SDR, HDR or Dolby Vision) and the format and channels of the sound of the MKV and MP4 files in the library, each file once. The files whose languages DMM has not checked come first, which are those of torrents you added yourself and the other files of a pack it fetched. The single films and episodes it fetched follow, with the files an older version read for less than that, which are read once more. It reads at most 30 files every 15 minutes, for most of them the first 4 MB, and changes nothing in the library itself. The next scan uses what it found to choose the copy to play and the duplicates to remove, and one line in the log sums it up
 
 ### On-Demand Repair
 

@@ -38,6 +38,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below), and `GET` and `POST /ui/title/{m|s}/{id}/change` and `GET /ui/title/s/{id}/started` to the change of a title on one's own list (below).
    `/ui/copy/{id}`, `/ui/copy/{id}/change`, `/ui/copy/{id}/undo`, `/ui/copy/{id}/bad`, `/ui/copy/{id}/keep` and `/ui/copy/{id}/unkeep` go to a copy's page (below).
+   `GET /ui/collection/{id}` and `POST /ui/collection/{id}/add` go to a collection's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
    The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
@@ -552,11 +553,13 @@ That outline gives way to the focus ring when the control has the keyboard's foc
 ### The points
 
 The rule numbers here are those of `docs/superpowers/specs/2026-12-21-points-design.md`, and the code is `pages/settings/points.rs`.
-The group "Points" stands after "Languages" and holds four tables, "Resolution", "Source", "Codec" and "Picture" (`points::tables`), with the step under them as a field like any other.
+The group "Points" stands after "Languages" and holds six tables, "Resolution", "Source", "Codec", "Picture", "Sound" and "Channels" (`points::tables`), with the step under them as a field like any other.
 A row is a kind, with the points a new database starts with beside its name, its number and its tick "Never" (`the_group_shows_the_stored_points`).
 A kind's number asks for no number pad, since a phone's may have no minus.
 A sentence about a kind, and what is wrong with its number or its tick, stands on a line of its own under the kind's row, and the field's `aria-describedby` names it.
 The resolutions have one sentence between them, under the last of them, which every one of their fields names: "A resolution on Never is not fetched, and the upgrade engine replaces the copies DMM has of it." (rule 26).
+The kinds of sound and the channels have one too, before the table of the sound: "DMM counts one sound track of a file: of those in a language you want, the one with the most points for its sound and its channels together. A file with none in such a language counts by one that states no language, or else by any." (rule 38).
+The `aria-describedby` of these two tables names it and none of their fields does, since a screen reader would repeat it at each of the 30.
 Setup's settings screen draws no points, so first-start setup leaves them as the environment seeded them.
 
 A change that reaches copies in the library is not saved at once: the page answers with a screen that says what the change does and asks (rule 29).
@@ -568,7 +571,9 @@ Its counts of titles and duplicates are what the scan's own planners give, on th
 | copies that lose or gain points | The files whose total falls or rises (`points::revalued`). |
 | titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves under the new points, the films it makes one for, which play from another copy until then, and those played from a duplicate counted next. |
 | duplicates | The torrents `tasks::plan_dedup` removes under the new points, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
-| files not read yet | The files that wait to be read for their picture (rule 19), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
+| files not read yet | The files that wait to be read for their picture (rule 19), or for their sound where the new points make a difference there (rule 40), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
+
+Each file is judged once under the stored points and once under the new ones, since the points say which of its sound tracks counts (`Judged::under`, `a_change_of_the_sound_is_counted_by_the_track_it_picks`).
 
 The titles and duplicates are all that the new points do, and not only what they do beyond the stored ones (ruling 63 of the points plan).
 While a day of hold runs the stored points have not been acted on, so a second change within it still tells what will move and go (`what_an_earlier_change_still_waits_to_do_is_said`).
@@ -578,6 +583,8 @@ A slot made for an episode that two copies hold and no slot names is not counted
 A file that is not read yet is in the first two rows by its names, and it moves no title and is no duplicate, since the planners leave it where it is until it is read (`a_file_nobody_has_read_is_counted_by_its_name_and_moves_nothing`).
 The planners are therefore asked a second time with each such file taken as read, of the kinds its names give and with languages that pass (`languages::Judged::once_read`), and the sentence on these files says what that adds (ruling 64, `the_unread_files_say_what_they_can_add`).
 That is a number at most, since a file can turn out to be something else.
+Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
+Where the new points put a kind of the sound or the channels on "Never", it goes on that DMM can find such copies as it reads the files and replaces those (`Preview::can_find_ruled_out`).
 
 What the upgrade engine may replace is its own answer (`upgrade::RuledOutCopies`, `upgrade.md`), without the copies that are duplicates, which go or stay but are not fetched anew (ruling 66, `a_ruled_out_copy_is_promised_only_what_the_engine_may_do`).
 Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
@@ -589,6 +596,8 @@ A save asks in any of these cases, and is saved at once in every other (`a_chang
 - A copy is ruled out, or loses or gains points.
 - The new points move a title or remove a duplicate that the stored ones do not, now or once every file is read.
 - A day of hold runs, that after this build's first start among them, and the new points move or remove anything, now or then.
+- A file is still to be read for its sound, and the new points put a kind of the sound or the channels on "Never" or tell the kinds of one of the two rows apart for the first time (`Points::asks_more_of_the_sound`, `a_sound_no_name_gives_is_asked_about_until_the_files_are_read_for_it`).
+  Names seldom say mono, so the counts alone would let such a change through unseen.
 - The upgrade engine is on, the library holds a settled copy, and releases can beat copies that kept their points: the step falls, a kind's number rises, or a "Never" is taken off (`Points::lets_more_win`, ruling 65, `a_change_that_lets_other_releases_win_asks`).
 
 With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).
@@ -929,7 +938,7 @@ Beside the way back its address carries what the change did (finding 33), in `di
 `with_fields` keeps the fragment at the end, so a change made from a card redirects to an address such as `/ui/library?did=kept&title=s.1396#card-s-1396`, and the browser lands on the card, with the script and without it.
 The redirect of a change that says nothing of itself, and the link of a refused one, add `card=1` to a way back to the Search page that keeps a card's fragment (`search::at_card`), since the server never sees the fragment; only that page reads the field, and it then leaves its box unfocused.
 "Put back" on My watchlist sends the id of the card its title will have there, `/ui/watchlist#card-m-27205`.
-Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
+Each page a list can be changed on, the library, My watchlist, the search page, a collection's page and a title's page, then draws one notice (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
 `list_notice` gives the notice with the title it is about (`html::TitleNotice`), and `html::place_notice` decides where a page with cards draws it, from the cards it draws (finding 42 of the follow-up).
 When the page draws a card of that title, the notice is drawn in the card, after its buttons, and nowhere else, and the browser lands on the notice by the fragment, near the bottom of the window with the card above it.
 When it does not, because the change took the card out of the view, as a removal does on My watchlist or on the library's "On my list", or an add on its "Leaving", the notice stands under the page's heading, and the browser stays at the top, since the fragment names nothing on the page.
@@ -967,6 +976,7 @@ Removing or keeping a title that is not on the list changes nothing.
 The add fetches the title's details with `titles::ensure_title_within` first, which waits for TMDB no longer than the page's bound, `pages::TMDB_WAIT` (15 seconds, finding 47 of the follow-up), and then returns what a failed read returns: the stored record, such as a search's, from which the add goes on, or nothing.
 When that returns nothing, it answers 404 with "That title could not be found, or its details could not be read. Try again." and adds nothing, since `ensure_title_within` cannot tell a title TMDB does not know from a TMDB outage or from a TMDB that did not answer in time.
 It then holds `users::user_changes_guard` while it reads the user's watch state and writes the entry.
+Under that lock it first looks the user up again, as a collection's button does, since an admin can remove them while TMDB is read: the add then answers 404 with "That user no longer exists." and writes nothing (`watchlist::lock_to_add`, `an_add_for_a_user_removed_meanwhile_writes_nothing`).
 The watch state is read with `Store::try_get_watch`; when it cannot be read, the add answers 503 with "The library could not be read. Try again.", logs the failure at warn, and adds nothing.
 No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's judging of the user's entries and its write (`users::link_jellyfin_with_reading` holds the same lock for both): an entry added before the link is judged against the history with the user's others, and an add after it reads the watch state the link wrote.
 The entry counts watching from the moment of the add when `watchlist::counts_as_finished` judges the title finished from the record `ensure_title_within` returned.
@@ -974,6 +984,8 @@ That is a played movie, a show the record judges done, or a show the user has wa
 The next list maintenance therefore leaves a title the user has finished and adds again to watch it again.
 A title already on the list changes nothing: the entry keeps its first `added_at`, its mark and its `counts_from`, and the title's fetch misses stay.
 A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) and wakes the reconcile job and the episode monitor through `AppState::reconcile_nudge`, so the fetch starts without waiting for the next interval.
+Once the write has begun, both are done even when the browser goes away (`watchlist::write_adds`).
+A collection's button adds several films in one write, with the same entries (`watchlist::add_films`, under "A collection's page" below).
 
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
 The entry is then under the normal rules again.
@@ -1072,7 +1084,9 @@ Under 36 rem the name runs across the width, a poster 7 rem wide stands beside t
 The ribbon on the small poster wraps its words inside the poster.
 The poster carries the ribbon the title's card carries, with the same words and colour (`html::ribbon_mark`), and "Not in the library" for a title the library neither holds nor lists; the ribbon is hidden from a screen reader there, since the status line under the name says the same, and that line stays in ink.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through S01E01", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
+For a film in a TMDB collection the next line, `p.part-of`, reads "Part of The Cairo Trilogy", its name a link to the collection's page, from the record's `collection` (`a_films_page_names_its_collection`).
+A record stored before DMM read collections is fetched again when the page opens, as for any newer detail (`titles.md`).
+Then a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through S01E01", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
 It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows.
 It is left out otherwise, and whenever their watch state could not be read.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
@@ -1197,12 +1211,14 @@ The page reads its title from TMDB within `pages::TMDB_WAIT` (15 s) before the l
 A search dropped at the bound keeps its place in the scraper's limiter, so a second search, sent once the button is back, waits behind it there.
 A list that runs out says "The search took too long. Try again." (`a_search_that_does_not_answer_in_time_says_so`).
 Each release is a `li.release`: its name ("A release with no name" when it has none), what it holds and its facts ("Season 1, all 6 episodes · 1080p · BluRay · HEVC · 14 GB", the count of episodes from TMDB's season, else "every episode"), whether it is ready now or how many share it, with its points, its marks (`span.mark`), "How it scored" (`details.scored`), and its buttons.
-"How it scored" has a row for its resolution, source, codec and picture with what each earns, and the points last (rule 31 of the points design, `the_parts_are_the_four_kinds_and_their_total`).
-The words are `points::part_words`: a codec the release does not state reads "Codec not stated" and a picture "SDR (not stated)", a resolution or a source DMM does not know reads "Resolution not known" or "Source not known", since a DVD rip states a source that is none of the four, and "(never)" follows a kind marked "Never".
-Without a resolution or a source the picture does not count as SDR, so it reads "Picture not stated", and a sentence says why a stated codec earns less than its points, "Its source is not known, so its codec and picture get the fewest points any codec or picture has." (rule 7, `a_kind_the_name_does_not_give_says_so`).
-The facts above the points name the four kinds by the same words and from the same place (`ReleaseInfo::kinds`), so they never differ from the rows: a release named 1080p BluRay whose file is named 720p WEB reads "720p · WEB" once DMM has read the file (`releases::facts_text`, rulings 75 and 86 of the points plan, `the_line_above_the_points_never_says_another_kind`).
-They leave out a kind DMM does not know, SDR, and a codec with no name of its own, and a camera recording says "Camera".
-Under the rows `releases::notes` gives a `p` for each thing that applies: "From the file itself." for a release DMM read before (rule 17, `a_release_read_before_says_its_kinds_are_the_files`), or "From the file itself, but its picture from its name only.", "…, but its codec from its name only." or "…, but its codec and picture from its name only." where the file left one or both out (`languages::KindsFrom`), or "From the file itself, but the plus of HDR10+ from its name only." for one read as HDR10 and named HDR10+, with "its codec and the plus of HDR10+" where the file left the codec out as well (`releases::plus_by_name`, `a_release_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`), the sentence on what is not known, "Ready now", and why the release comes after every other as ready, whatever its points: "Audio in another language: it comes after every other release that is as ready." or "Smaller than 50 MB: it comes after every other release that is as ready." (rule 10 and ruling 33 of the points plan).
+"How it scored" has a row for its resolution, source, codec, picture, sound and channels with what each earns, and the points last (rules 31 and 42 of the points design, `the_parts_are_the_kinds_and_their_total`, `the_sound_and_the_channels_score_and_are_named`).
+The words are `points::part_words`: a codec, a sound or a channel count the release does not state reads "Codec not stated", "Sound not stated" or "Channels not stated" and a picture "SDR (not stated)", a resolution or a source DMM does not know reads "Resolution not known" or "Source not known", since a DVD rip states a source that is none of the four, and "(never)" follows a kind marked "Never".
+For a release whose file was read before DMM read the sound, the two last are "Sound not read yet" and "Channels not read yet" (`KindsFrom::sound_unread`, `the_sound_and_the_channels_score_and_are_named`).
+Without a resolution or a source the picture does not count as SDR, so it reads "Picture not stated", and a sentence says why a stated codec earns less than its points, "Its source is not known, so its codec, picture, sound and channels each get the fewest points any of their kinds has." (rule 7, `a_kind_the_name_does_not_give_says_so`).
+The facts above the points name the six kinds by the same words and from the same place (`ReleaseInfo::kinds`), so they never differ from the rows: a release named 1080p BluRay whose file is named 720p WEB reads "720p · WEB" once DMM has read the file (`releases::facts_text`, rulings 75 and 86 of the points plan, `the_line_above_the_points_never_says_another_kind`).
+They leave out a kind DMM does not know, SDR, and a codec or a sound with no name of its own, and a camera recording says "Camera".
+"7.1 or more" is "7.1" there and in the line of a copy's file, since it would read as a condition among facts (`releases::channels_in_a_line`).
+Under the rows `releases::notes` gives a `p` for each thing that applies: "From the file itself." for a release DMM read before (rule 17, `a_release_read_before_says_its_kinds_are_the_files`), or "From the file itself, but its picture from its name only.", "…, but its codec from its name only." or "…, but its codec and picture from its name only." where the file left one or both out (`languages::KindsFrom`), or "From the file itself, but the plus of HDR10+ from its name only." for one read as HDR10 and named HDR10+, with "its codec and the plus of HDR10+" where the file left the codec out as well (`releases::from_the_file`, `a_release_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`), and in the same way "its sound and channels", "the Atmos of its sound", "the X of DTS:X" or "the HD MA of DTS-HD MA" (rule 42), the sentence on what is not known, "Ready now", and why the release comes after every other as ready, whatever its points: "Audio in another language: it comes after every other release that is as ready." or "Smaller than 50 MB: it comes after every other release that is as ready." (rule 10 and ruling 33 of the points plan).
 A release that holds only part of a season, because the search has that season as two, says "Part of season 2" (`Line::part_of`, `a_line_says_which_season_a_release_is_part_of`).
 The facts name the languages the release's flags give for its sound, "Audio: Romanian" for a release flagged 🇷🇴, in the English names `language_name` holds, which a copy's page uses too; a flag with no name there is left out, and a release that says it has many languages says "Audio: several languages" (`a_line_names_the_language_of_a_release_flagged_ro`).
 Each button and the summary "How it scored" are described by the line's name (`aria-describedby`), so a screen reader that moves from one to the next names the release (`each_button_is_described_by_its_releases_name`).
@@ -1267,14 +1283,17 @@ Under the "Shown as" line of each file placed as a film or on an episode, a `p.l
 A track with no language, one the probe only assumes is English, and one tagged `und`, `mul`, `mis` or `zxx` is "not stated" (ruling G); a code with no English name in `releases::language_name`, which holds both three-letter forms of a code that has two, is shown in capitals, "Sound: HAW."; a file with no sound or no subtitle track says "No sound." or "No subtitles.", and one whose tracks could not be parsed says "DMM could not read its languages.".
 A `p.kinds` says what the file scores (`FileLanguages::kinds_line`, rule 33 of the points design): "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.", in the words of "How it scored" (`a_file_shows_its_kinds_and_points`).
 The file is weighed as the planners weigh it: `languages::Judged::as_judged` puts on it what DMM read, and `selection::served_quality` caps it by its own name, so a file named 720p in a 1080p pack is 720p.
-"By its name only." follows when nothing of its kinds comes from the file (`Judged::kinds_from`): DMM has not read it for its picture, cannot read its container, or found neither its codec nor its picture in it (`a_file_not_read_yet_says_its_name_is_all`).
+"By its name only." follows when nothing of its kinds comes from the file (`Judged::kinds_from`): DMM has not read it, cannot read its container, or found none of them in it (`a_file_not_read_yet_says_its_name_is_all`).
 A file that states one of the two while its name alone gives the other says "Its picture by its name only." or "Its codec by its name only.", and one whose image gave the resolution and nothing else "Its codec and picture by its name only.".
+The sound and the channels join that list, "Its sound and channels by its name only." (rule 42, `a_file_says_its_sound_and_its_channels`).
+A file an older build read, without its sound, reads "sound not read yet, channels not read yet", and where its name gives them "DMM has not read the format of its sound yet." follows that sentence (`a_file_not_read_for_its_sound_says_so`).
+A file with two sound tracks or more says which one counts, by its language: "DMM counts its English sound track.", "DMM counts one of its English sound tracks." or "DMM counts its sound track that states no language." (`copy::FileLanguages::track_line`, rule 38).
 A file read as HDR10 and named HDR10+ says the sentence a title's releases say, "From the file itself, but the plus of HDR10+ from its name only.", or "From the file itself, but its codec and the plus of HDR10+ from its name only." (rule 14, `a_file_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`).
 "You ruled out this kind: Dolby Vision only." follows for a file of a kind marked "Never", with the first such kind (`a_ruled_out_file_says_so`).
 A file placed on no film or episode, or with no quality on record yet, has no such line, and nor has any while the readings cannot be read (`a_file_dmm_does_not_weigh_says_no_kinds`).
 A second `p.languages` says what the file counts as (`copy::standing_line`, rule 40), judged as the jobs judge it (`languages::Judged`) for its first slot that an admin's decision to keep it does not hold (ruling D).
 A file with the wrong sound says "Its sound is not in the language set. DMM replaces it when it finds a better release.", one without the wanted subtitles "It has no subtitles in the language set. DMM replaces it when it finds one that has them, with as many points and no worse a source.", and each stops after its first sentence when the upgrade pass would not replace the file (ruling AD): while the engine is off (`with_the_engine_off_nothing_is_promised`), for a title the pass leaves alone for the lists, leaving or only come along, as `upgrade::left_alone_for_the_lists` says, and while `Store::list_snapshot` fails.
-A file without the wanted subtitles that is of a kind marked "Never", and was read for its picture, says "DMM replaces it when it finds a release you allow that has them." for the second, since `points::improvement` then asks for no points and no source (`FileLanguages::rules_out`, `a_ruled_out_file_without_subtitles_waits_for_any_allowed_release`).
+A file without the wanted subtitles that is of a kind marked "Never", and was read for its kinds, says "DMM replaces it when it finds a release you allow that has them." for the second, since `points::improvement` then asks for no points and no source (`FileLanguages::rules_out`, `a_ruled_out_file_without_subtitles_waits_for_any_allowed_release`).
 A set DMM could not split, a file before setup is finished and one in the day after a language change keep both sentences, since the replacement only waits.
 A file due a read says "DMM has not checked its languages yet." alone.
 A file that passed and one that is unchecked for another reason have no second line, and a file with no reading, such as an AVI, has no first line; a file shown beside a title, or as nothing, has neither (`a_file_placed_on_nothing_has_no_line`).
@@ -1446,7 +1465,7 @@ Nothing is cut and nothing is sorted by popularity.
 The address's `pages`, from 1 to 5, and 1 when it is absent, out of range or not a number, says how many of TMDB's pages of 20 each search reads (`pages_of`, `MAX_PAGES`).
 The page reads the first page of each search at once, which gives TMDB's `total_pages` and `total_results`, then at once every further page each search has up to `pages`, never one past TMDB's `total_pages`.
 
-A search, an add, a title's page and its check of what can be fetched wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, which `UiService` holds and hands to the pages in `Ctx` (`Ctx::tmdb_wait`), so a test can make it short (finding 47 of the follow-up, and for the check fix round 1 of task 13, F-1).
+A search, an add, a title's page, its check of what can be fetched and a collection's page wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, which `UiService` holds and hands to the pages in `Ctx` (`Ctx::tmdb_wait`), so a test can make it short (finding 47 of the follow-up, and for the check fix round 1 of task 13, F-1).
 Setup's library step, its finished titles screen and "Finish setup" read TMDB for every title with no such bound.
 The requests of one view share one deadline, 15 seconds from the first, and so do TMDB's find and the read of the show it names.
 When TMDB's find fails or has not answered by then, or the first page of any search has not, the page says "Search got no answer from TMDB. Try again in a minute." and shows no results.
@@ -1474,6 +1493,7 @@ The line is in the small dim text of a secondary line, and the block stands 1.5 
 
 The requests of one view go through the client's own pacing, one every 100 ms whatever else uses the client.
 A first page is two requests, films and shows, or four with a year search, and five pages of a search with a year are twenty.
+The collections add one request, and one more for each collection shown, four at most whatever the pages.
 Against the unit tests' loopback stub, which answers at once, with one view after another through one client, five pages of a search with a year took 1.93 seconds, then one page of a search with a year 0.38 and one page with no year 0.20; each view after the first includes up to 100 ms of pacing after the last request of the view before.
 A year search doubles a view's requests, and each further page adds two requests, films and shows, 200 ms, for each search made.
 
@@ -1488,12 +1508,38 @@ When a record was written, the library is read again so that the card of a title
 Each card's buttons carry `back=/ui/search?q=`, the percent-encoded query, `&pages=` past the first page, and the card's id as the fragment, so the add returns to the same search, with as many pages, at the same card, which holds the notice.
 The page changes no list: the add button posts to `/ui/list/add`.
 
+### The collections a search shows
+
+Above the films and shows the page draws the TMDB collections whose name holds the words typed (`ui/collection_search.rs`; rules 11 to 17 of `docs/superpowers/specs/2026-12-22-collections-design.md`).
+`find_collections` asks TMDB's search for collections once, for the query without the year it ends in, keeps in TMDB's order the first three whose names match, and asks for those together how many films each has (`at_most_three_collections_are_shown`).
+A collection of one film, or of none with a name, is then left out, and no fourth is looked for in its place (`a_collection_of_one_film_is_not_shown`).
+A query that is an IMDB number asks for none.
+
+`names_every_word` decides whether a name matches.
+A typed word counts as held when the whole of it is one of the name's words, or a part of one between punctuation, or when each of its own parts is, so "spiderman", "spider man" and "spider-man" all find "Spider-Man Collection".
+The words are compared as titles are (`identification::normalize_title`), so case and accents do not count, and "&" is the word "and".
+Punctuation typed on its own is no word, and a query with no word in it finds no collection.
+TMDB itself also answers "dune" with The Princess Diaries Collection, which this leaves out.
+
+The collections are found beside the films and shows, within the same bound, `Ctx::tmdb_wait`, and the first requests for films and shows take their places in the client's pacing before theirs.
+Once the searches for films and shows have ended, the collections have two seconds more, or until that bound when it comes sooner, and what has come by then is shown (`collection_search::out_of_time`, `films_that_came_do_not_wait_long_for_the_collections`).
+One whose count fails or does not come in time is drawn without it, and when the search for collections fails the page is as it would be with none, with a warning in the log and no word on the page (`a_search_for_collections_that_fails_costs_no_films`).
+When the films and shows fail, the page says so at once, waits for no collection and shows none (`films_that_fail_say_so_whatever_collections_came`).
+When only collections match, their list stands alone, with no view switch and without "Nothing matches that.".
+
+`collection_list` draws them as `ul.collections`, a row for each: a poster 3 rem wide at `w185`, the name as a heading, and "Collection · 3 films, 2017 to 2025", or "Collection" with no count.
+The name and the poster lead to the collection's page, and the poster is kept from a keyboard and a screen reader, as a card's is.
+The name's link is as high as a target, 32 pixels with a mouse and 44 under a thumb.
+The list has no class of a title list, so Grid and Rows leave it alone.
+A row stores nothing: only the collection's own page writes records for its films.
+
 ### Searching as the person types
 
 The Search page's form and a change's search for the right title (`steps::Steps::search`, for `/ui/copy/{id}/change` and `/ui/title/{m|s}/{id}/change`) carry `data-live="results"`, and no other form does.
 Every load of either page draws the results region, `div#results`, after the form, empty with nothing searched for, and beside it the line that announces, `p.said#results-said` with `aria-live="polite"`, always empty (`title_search::results_region`).
-The region holds what the page drew as results: the view switch, the cards and "More results" on the Search page, the links on a change's search, or the sentence drawn in their place.
+The region holds what the page drew as results: the collections, the view switch, the cards and "More results" on the Search page, the links on a change's search, or the sentence drawn in their place.
 Its `data-said` is the sentence a screen reader hears once `app.js` draws it: "1 result." or "12 results." (`title_search::results_said`), counting the cards on the Search page and the lines on a change's search, the title the change would change nothing to among them; where the results are a sentence in place of a list, it is that sentence, `UNAVAILABLE` or what nothing matching says.
+With collections above the cards the Search page counts them first: "1 collection, 5 results.", or "2 collections." when no title matches (`search::said`).
 `app.css` keeps the line out of sight and out of the page's flow (`.said`: absolute, one pixel square, clipped), so a screen reader still reads it.
 The wording checker reads `data-said` with the page's text.
 The Search page's notice of a list change under its heading stays outside the region, as before, and `app.js` takes it away when it draws a region.
@@ -1530,6 +1576,52 @@ Without the script the button is as wide as its own words, and the box's basis i
 A region drawn is set up as a page that loads is (the view switch shown, the chosen view applied, a poster that failed marked), by a `dmm:drawn` event the region sends.
 Each card's add, keep and remove carry the way back of the search drawn, so a change from a card comes back to it.
 Without the script nothing of this happens, and the pages are as before.
+
+## A collection's page
+
+`pages/collection.rs` serves `GET /ui/collection/{id}`, the films of the TMDB collection `id`, to every signed-in user (rules 3, 4 and 10 of `docs/superpowers/specs/2026-12-22-collections-design.md`).
+An `{id}` that is not made of digits only or does not fit a `u64`, anything after it, and any other method answer 404 with the "Not found" page and ask TMDB nothing (`a_collection_tmdb_does_not_know_is_not_found`).
+The page reads the library first, as the Search page does, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made (`a_library_that_cannot_be_read_asks_tmdb_nothing`).
+It then asks TMDB once, `TmdbClient::collection`, for no longer than `Ctx::tmdb_wait`, on every load: DMM keeps no copy of a collection.
+An error `tmdb_client::error_is_permanent` holds for, such as the 404 for a number TMDB does not know, gives the "Not found" page.
+Any other error, an answer with no list of films among them, and no answer in time give a 503 headed "Not read" that says "TMDB gave no answer, so this collection could not be read." with the link "Try again." to the same page (`a_collection_tmdb_gives_no_answer_for_says_so`).
+When a list change led there, that page draws its notice under the heading, from the library it has read, and "Try again." keeps the notice's fields and leads to the title's card (`an_add_is_still_said_when_tmdb_gives_no_answer`).
+
+The heading is TMDB's name, or "Collection" when it gives none.
+Under it stand `films_line`, such as "3 films, 2017 to 2025", and TMDB's summary when there is one, then the view switch and the films as `TmdbClient::collection` orders them, in order of release (`tmdb_client.md`).
+`films_line` counts every film and takes the years from those with a date: "2 films, 2019" when all are of one year and "3 films" when none has a date (`films_line_counts_the_films_and_gives_their_years`).
+A collection with no film left says "TMDB lists no films in this collection." and draws neither the line, the view switch nor a list.
+Each film's card is the one the Search page draws (`search::card_for`), and a film with no title record gets one from TMDB's answer, by the same `search::with_records`, which never writes over a record (`a_film_with_no_record_gets_one_and_a_stored_record_stays`).
+The daily maintenance deletes such a record when nothing names it, as it deletes a search's.
+Each card's buttons come back to `/ui/collection/{id}` at the card, and the notice of the change is drawn as on the other pages with cards (under "Watchlist page and list routes" above).
+The page belongs to no entry of the navigation: a film's page and a search lead to it.
+
+Between the line of years and the summary stands the page's one filled button, which adds the films the viewer neither lists nor has watched (rules 5 to 9 of the design).
+It counts them: "Add the 3 films not on your list", or "Add the film not on your list" for one (`the_button_counts_the_films_it_adds`).
+When it leaves out a film the viewer has watched and does not list, it says "Add the 2 films you have not watched or listed"; that film keeps "Add to my list" on its card, since adding it starts a rewatch.
+A film is watched when `Library::viewer_progress` gives `Stage::Watched`, so one stopped partway is counted.
+With no film left there is no button.
+When the viewer's watch state cannot be read, "Your progress could not be read just now." stands in its place in the problem colour, since the page cannot tell which films to leave out (`with_the_watch_state_unread_there_is_no_button`).
+
+The form posts the ids it counted, joined by commas in `films`, to `POST /ui/collection/{id}/add`, so a press adds those films whatever TMDB lists by then, and asks TMDB nothing about the collection (rule 7).
+A `films` that is missing or empty, names more than 500 films or holds anything that is no id answers 400 and adds nothing.
+`watchlist::add_films` puts them on the signed-in user's own list:
+
+- It reads each film's title record.
+  A film whose record is gone, as after the daily maintenance deleted it, is read from TMDB (`titles::ensure_title_within`), four films at a time within one `Ctx::tmdb_wait` for all of them, and the first film with no record ends the reads (`a_press_reads_missing_films_a_few_at_a_time`).
+  When one gives no record, the press answers as an add does, 404 with "That title could not be found, or its details could not be read. Try again.", and adds none of the films (`a_press_that_cannot_read_a_film_adds_none`).
+- Under `users::user_changes_guard` it reads the lists and leaves out the films already on the list, whose entries stay as they are.
+  It then reads the user's watch state as the page does (`Store::watch_of_user`); a read that fails, or a row that does not decode, answers 503 and adds nothing (`a_press_that_cannot_read_the_watch_state_adds_none`).
+- It makes each entry as an add does (`watchlist::ui_entry`), so a film watched since the page was drawn counts watching from now, and writes them all with one `Store::apply_list_changes` (`a_press_makes_one_commit_for_all_its_films`).
+- What follows an add follows once for all of them (`watchlist::write_adds`, which an add of one title goes through too): a line in the log for each film, their fetch misses cleared in one write, and one wake of the reconcile job and the episode monitor.
+  The write and what follows it run in a task of their own, so they are finished when the browser goes away in the middle (`a_press_whose_browser_goes_away_is_finished`).
+
+There is no button for more than 500 films, since its press would be refused (`there_is_no_button_for_more_films_than_a_press_adds`).
+
+The press leads back to the page with the films it added in `added`, and the page says "Added 2 films to your list." in the good colour under its name.
+It says so only while every film the address names is on the viewer's list and all were added at one time, as the films of one press are, so an address made by hand cannot name films added on other days (`the_notice_counts_only_films_that_are_on_the_list`, `the_notice_names_only_films_added_together`).
+An empty `added` says "Those films were already on your list, so nothing changed.", while the viewer lists a film of this collection (`the_notice_that_nothing_changed_needs_a_film_of_the_collection_on_the_list`).
+The page TMDB gives no answer for draws the first of these notices and not the second, since it does not know the collection's films; "Try again." keeps both (`a_press_is_still_said_when_tmdb_gives_no_answer`).
 
 ## About page
 
@@ -1583,6 +1675,7 @@ These forms carry them:
 | Sign in | Jellyfin, for a linked user's password | "Signing in…" |
 | "Add to my list", on a card or a title's page, and an admin's "Add" to another user's list | TMDB, for the title's details | "Adding…" |
 | "Put back", on My watchlist | TMDB, for the title's details | "Putting back…" |
+| A collection's "Add the 3 films not on your list" (`POST /ui/collection/{id}/add`) | TMDB, for each film whose record is gone | "Adding…" |
 | The Settings page's debrid service and release search, TMDB and Jellyfin saves | the test of the connection (rule 12), when the save makes one | "Saving…" |
 | The confirmation of a move to another account or server | the library, for up to 45 seconds, or Jellyfin | "Moving…" |
 | The users page's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts and the new user's watch state | "Adding…" |
@@ -1602,10 +1695,10 @@ No other form carries them, since none of these waits on anything outside DMM: s
 
 A waiting button waits for a minute at most (the small fault the follow-up files under finding 6): after 60 seconds with no new page, as when the person stopped the request in the browser, `app.js` puts the form back as a restore from the back-forward cache does, and it can be pressed again.
 The request can still be running then, and a second press sends a second request.
-Each timed form's handler answers a second request without harm: a search shows its results again; a second sign-in makes a second session; a second "Add to my list", admin's "Add" or "Put back" finds the title on the list and says that nothing changed (`ListDone::Had`); a Settings save of values already stored saves nothing and says so, and one that names another account or server asks for a confirmation again; a confirmation of a move can be used once, so a second says it can no longer be used; a second "Add user" is refused as a name already in use, under the lock every user change holds; a second "Link" finds the user changed meanwhile and writes nothing, or, once the first has finished, finds the account already linked; and setup's admin step, users step and connections screen run one after another under the draft lock, so a second admin keeps the admin's id, a second user is refused for the name, and a second save of the same connections tests them again and changes nothing.
+Each timed form's handler answers a second request without harm: a search shows its results again; a second sign-in makes a second session; a second "Add to my list", admin's "Add" or "Put back" finds the title on the list and says that nothing changed (`ListDone::Had`), and so does a second press of a collection's button; a Settings save of values already stored saves nothing and says so, and one that names another account or server asks for a confirmation again; a confirmation of a move can be used once, so a second says it can no longer be used; a second "Add user" is refused as a name already in use, under the lock every user change holds; a second "Link" finds the user changed meanwhile and writes nothing, or, once the first has finished, finds the account already linked; and setup's admin step, users step and connections screen run one after another under the draft lock, so a second admin keeps the admin's id, a second user is refused for the name, and a second save of the same connections tests them again and changes nothing.
 Setup's library step (both buttons), its finished titles screen and "Finish setup" carry `data-busy-long` beside `data-busy` and get no timer: they read Jellyfin's watch state and TMDB for every title, which can rightly take minutes, and a button back at rest meanwhile would read as a failure.
 A stopped request on one of them still needs the page loaded again.
-A search, "More results", an add, "Put back", a title's page and its check of what can be fetched wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, and then answer as when TMDB fails (under "Search" and "A title's page" above); setup's library step, its finished titles screen and "Finish setup" read TMDB with no such bound.
+A search, "More results", an add, "Put back", a title's page, its check of what can be fetched and a collection's page wait for TMDB no longer than `pages::TMDB_WAIT`, 15 seconds, and then answer as when TMDB fails (under "Search", "A title's page" and "A collection's page" above); setup's library step, its finished titles screen and "Finish setup" read TMDB with no such bound.
 Before the bound, a search, "More results", an add and "Put back" held their page for about four minutes while TMDB did not answer (`TmdbClient::fetch_with_retry`, ten attempts of up to 10 seconds with waits between them), and their buttons went back while the request still ran.
 A request still runs when its button goes back only while Jellyfin is slow, whose client gives each request 30 seconds and a reading of a user's watch state takes several, or while a Settings save of a token for another account lists that account, within `connections::LIBRARY_IN_BOUND`, 60 seconds, after its test; a test of a connection ends within `connections::TEST_BOUND`, 15 seconds, and a move to another account within `account_move::SWITCH_BOUND`, 45.
 
@@ -1730,7 +1823,9 @@ The library, watchlist, title, finished titles and setup library pages say "acco
 `html::wording::assert_wording` checks these rules on what a person reads of a page: its text, the `title`, `alt`, `aria-label` and `placeholder` of its elements, and the words `app.js` shows from a form's or a link's `data-busy` and a line's `data-checking` and `data-failed`, with addresses, classes and form values left out.
 It refuses "provider" and "download" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
 It lets a page use no name that is, or holds, one of the words it refuses.
-`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page.
+`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page, and `COLLECTION_WORDS`, with the names of the collections drawn, for a page that shows a TMDB collection.
+A name is matched whole, so leave to say "1 collection" is none to say "21 collections" (`a_name_passes_only_on_a_page_given_leave_to_use_it`).
+Every other page is refused "collection", since a torrent of several titles is "a set".
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
 
 ## The browser suite
@@ -1773,6 +1868,8 @@ The stub of TMDB finds five titles for "harbour" on its first page and one more 
 For "harbours" it finds on the first page what it finds for "harbour", with the same totals, and refuses every later page with a 401 at once, so the view of two pages of that search falls back to its first and says "Search got no answer from TMDB for more results. Try again in a minute." above its count (finding 47 of the follow-up); the survey visits that view, `search-more-failing`, so the screenshots, the contrast and the target specs see it.
 With TMDB's year filter it finds those of the titles "harbour" finds that are of that year, Harbour Master for 2018 and nothing for 2021, and its find gives each title it knows for its IMDB number, `tt` and the TMDB id in seven digits, and nothing for any other.
 No more titles than that: the walk loads every poster of a page before each press of it (`the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number`).
+It knows one collection, 9001, "Harbour Collection", of four films in no order of release, of which Alex lists The Quiet Harbour and nobody the others, and it refuses 9002 with a 401; the scenario's JSON gives both pages under `collection`, and the survey visits the first (`the_households_collection_draws_what_the_specs_check`).
+Its search finds that collection for "harbour collection" alone, and Harbour Master with it, which the survey visits as `search-collection`, and the details of the collection's films name it.
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
@@ -1786,7 +1883,7 @@ The `setup` scenario is a database in which setup has not started: the settings 
 Its Jellyfin stub is the household's stub serving other data (`SETUP_JELLYFIN`): it lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
 The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
 Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
-With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all twenty-nine kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
+With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all thirty kinds of form that wait but a member's search and season and episode form, since the survey shows only the confirming screen of a member's change.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
@@ -1826,6 +1923,7 @@ The specs check, in each of the four projects, that:
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, "More results" leads to one page more as a plain link, My watchlist's filters work as plain links and "Remove" under "Waiting" comes back to that filter with its notice, a count one lower and the line of what left, whose link leads to the whole list with the film under "Left your list in the last 7 days", and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms; a copy's search for the right title, its "Change it", which lands on the copy's page with "Changed: …", and its "Remove the correction", which lands there with "Correction removed: …"; and a member's change of her own film, from "This is not Zuni Mesa?" on its page through the search to "Change it", which lands on the film's page with "Changed: what DMM showed as Zuni Mesa (2016) is now the film Harbour Master (2018).";
+- a collection's films stand in order of release, and a film added from its card comes back to that card with the notice in it, each with the script and without; its button adds the three films the admin does not list, says so under the name and is gone, with the script and without (`no-script.spec.js`); its Grid and Rows switch works; and at 390 pixels the page, in both views and after that press, and the page TMDB gave no answer for, with a notice and without, are no wider than the window; a film's page leads to its collection, and a search for the collection's name shows it above the film and leads to it, each with the script and without; and Grid and Rows leave that search's collection as it is (`collection.spec.js`);
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - "How it scored" opens from the keyboard under each release that has one, and its rows, like the line of each file's kinds and points on a copy's page, fit a window of 320 pixels (`title.spec.js` and `copy.spec.js`, which keep screenshots of both as `title-releases-scored-*.png` and `copy-pack-scores-*.png`);
 - a Settings save the page refuses marks the refused field and says why beside it;

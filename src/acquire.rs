@@ -449,7 +449,7 @@ pub struct AcquisitionEngine {
     /// What the file of each release is that an upgrade dropped because it was not worth the swap,
     /// by the title and the release's lowercased hash ([`Self::found_to_be`]). In memory, like
     /// `known_sets`.
-    found_to_be: std::sync::Mutex<HashMap<(TitleKey, String), crate::release::QualitySummary>>,
+    found_to_be: std::sync::Mutex<HashMap<(TitleKey, String), crate::languages::FoundFile>>,
     /// The releases fetched for a title and deleted because their file is of a kind an admin ruled
     /// out ([`Self::ruled_out_as_read`]), each by the title and its lowercased hash. A search ranks
     /// them by their stored reading from then on, so none should be fetched again; one that is,
@@ -1212,11 +1212,13 @@ impl AcquisitionEngine {
     /// What the file of the release `hash` is that would serve `title`, when an upgrade of the title
     /// read it and dropped the release for it (`upgrade::worth_the_swap`). A search ranks the release
     /// by that, whatever the result names, so it is judged afresh for each bar, by the settings of
-    /// that moment (ruling 44 of the points plan).
+    /// that moment (ruling 44 of the points plan) and by the sound track that counts under
+    /// `wanted`.
     pub(crate) fn found_to_be(
         &self,
         title: &TitleKey,
         hash: &str,
+        wanted: &crate::languages::Wanted<'_>,
     ) -> Option<crate::release::QualitySummary> {
         let found = self
             .found_to_be
@@ -1224,16 +1226,16 @@ impl AcquisitionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         found
             .get(&(title.clone(), hash.to_ascii_lowercase()))
-            .cloned()
+            .map(|file| file.quality(wanted))
     }
 
-    /// Note that the file of the release `hash` that would serve `title` is of quality `file`
+    /// Note that `file` is the file of the release `hash` that would serve `title`
     /// ([`Self::found_to_be`]).
     pub(crate) fn note_found_to_be(
         &self,
         title: &TitleKey,
         hash: &str,
-        file: crate::release::QualitySummary,
+        file: crate::languages::FoundFile,
     ) {
         self.found_to_be
             .lock()
@@ -1270,9 +1272,10 @@ impl AcquisitionEngine {
             return None;
         }
         let (readings, _) = self.store.try_languages_of(hash).await.ok()?;
-        let reading = readings.get(path)?.as_ref().filter(|r| r.video.is_some())?;
+        let reading = (readings.get(path)?.as_ref()).filter(|r| r.is_read_for(&prefs.points))?;
         let release = rec.quality_of(req.kind, req.tmdb_id)?;
-        let file = crate::languages::file_quality(release, path, Some(reading));
+        let wanted = crate::languages::Wanted::of(prefs, req);
+        let file = crate::languages::file_quality(release, path, Some(reading), &wanted);
         let kind = prefs.points.ruled_out(&file.kinds())?;
         let changed_at = self.store.setting_changes().await.ok()?.points;
         let before_the_change = changed_at.is_some_and(|at| rec.added_at < at);
@@ -1459,9 +1462,10 @@ impl AcquisitionEngine {
         let mut refused = 0usize;
         let mut turned = 0usize;
         let mut shown_sets = HashSet::new();
+        let track = crate::languages::Wanted::of(prefs, req);
         for c in &candidates {
             let mut r = release::parse(c);
-            crate::languages::as_read(&mut r, &readings);
+            crate::languages::as_read(&mut r, &readings, &track);
             let hash = r.info_hash.to_ascii_lowercase();
             if blacklist.contains(&hash) {
                 blacklisted += 1;
@@ -9725,6 +9729,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9805,6 +9810,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9919,6 +9925,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -9985,6 +9992,7 @@ mod tests {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
                     assumed: false,
+                    ..Default::default()
                 }]))),
                 st.clone(),
             );
@@ -10065,6 +10073,7 @@ mod tests {
                     kind: crate::probe::TrackKind::Audio,
                     language: Some("eng".into()),
                     assumed: false,
+                    ..Default::default()
                 }]))),
                 st.clone(),
             );
@@ -10112,6 +10121,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -11381,6 +11391,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("rus".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -11436,6 +11447,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12433,6 +12445,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("fra".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12480,6 +12493,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -12885,6 +12899,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );
@@ -14881,6 +14896,7 @@ mod tests {
             kind: crate::probe::TrackKind::Audio,
             language: Some("fra".into()),
             assumed: false,
+            ..Default::default()
         }])));
         let (provider, validator) = corrected_copy_checked(
             &st,
@@ -17060,6 +17076,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
         } else {
             vec![]
@@ -17328,6 +17345,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]
             .into())
         }
@@ -17538,6 +17556,7 @@ mod tests {
                 kind: crate::probe::TrackKind::Audio,
                 language: Some("eng".into()),
                 assumed: false,
+                ..Default::default()
             }]))),
             st.clone(),
         );

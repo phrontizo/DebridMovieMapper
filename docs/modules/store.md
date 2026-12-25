@@ -95,8 +95,8 @@ It leaves the times out for a database's first record, and while first-start set
 `Store::languages_changed_at` and `Store::points_changed_at` read them, and fail on a time that does not read, because "never changed" would let copies be replaced on the day of a change (rule 14 of the design `docs/superpowers/specs/2026-12-21-checking-unread-files-design.md`, rule 27 of `docs/superpowers/specs/2026-12-21-points-design.md`).
 All of these go through `setting_changes`, which reads both times in one transaction (`the_times_of_the_settings_changes_are_read_together`).
 `SettingChanges::settling` says whether the day after either is still running, and `Store::settling` reads the times and asks it.
-The row `points_kept` is a second copy of the record's points (`settings.md`).
-Every transaction that writes the record writes both rows, through `SettingsRows`.
+The rows `points_kept` and `points_kept_with_the_sound` each are a copy of the record's points (`settings.md`).
+Every transaction that writes the record writes both of them too, through `SettingsRows`.
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
 It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `torrents`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `torrent_infos`, `fetch_misses` and `stuck_since` (the old account's listings counted its times, and the new account may list the same hashes, so a row left behind could carry an old run on after a restart; `a_move_forgets_the_stuck_times`).
@@ -242,9 +242,14 @@ Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|`
 A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
 `put_reading(hash, path, bytes, probed, at)` writes the tracks and the video of a file in place of its earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
-When the earlier reading has no video and the same tracks, its `at` stays too, so the waits counted from it do not start again, such as the day an admin has to keep a dub (`a_second_reading_keeps_when_it_was_searched_for`).
-`put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when there is one (`an_unparsed_file_keeps_the_languages_it_had`).
-A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`).
+When the earlier reading has no video, or was not read for its sound, and holds the same tracks, its `at` stays too, so the day an admin has to keep a dub, which is counted from it, does not start again (`a_second_reading_keeps_when_it_was_searched_for`).
+`last_read_at` then holds the time of this read (`languages.md`).
+It is left out of a row whose `at` says it, and 99f926c passes over it.
+Two tracks are the same when their kind and language are (`probe::Track::same_language`), since the read for the sound is what adds the format and the channels (`a_reading_for_the_sound_keeps_when_the_file_was_first_read`).
+`put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when it has none (`an_unparsed_file_keeps_the_languages_it_had`).
+Either write marks the reading as read for its sound (`sound_read`).
+A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`), and one written before the sound was read is not marked.
+The build before reads the rows this one writes, and drops the mark, the formats and the channels when it writes one itself, so such a file is read for its sound again.
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
 `apply_correction` clears `searched_at` on each file the correction places on another title or episode, in the transaction that writes the record (`a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 `try_all_readings` reads the table by hash, then path.
@@ -261,6 +266,7 @@ A table that cannot be read fails `try_all_keeps`, and nothing may then be repla
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).
+Of two readings that is the one read last (`a_reading_read_again_stays_beside_a_newer_first_one`).
 A row whose file is not in the listing stays as it is, and so does a row that does not decode, which has no size to match by.
 Each table is renamed in a transaction of its own, `kept_files` first, and with nothing to rename neither opens one to write.
 A `kept_files` table that cannot be read or written fails the call and leaves both tables as they were (`a_renaming_that_fails_leaves_both_tables_as_they_were`).
@@ -308,7 +314,7 @@ The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or 
 `all_fetch_misses` returns them as a map, and `record_fetch_miss` adds one miss and stamps the time in one transaction.
 `record_no_imdb_id` does the same for a try that found no IMDB id, recording a mark; a miss counts from one over a record of the other kind, and a mark counts on from the highest-counted mark of the slot's title, on whichever of its slots, and from one when the title has none (`FetchMiss::after`).
 A row either of them cannot decode is written over as a first miss or mark and its slot is logged at warn, so it cannot stop that slot's back-off for good.
-`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops every mark of a slot's title in one transaction and leaves its misses and its rows that do not decode, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
+`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops every mark of a slot's title in one transaction and leaves its misses and its rows that do not decode, and `clear_fetch_misses_for` drops, for each title it is given and in one transaction, a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
 `episode_of_slot` reads an `episode_slot` key back into the show's TMDB id, the season and the episode, and gives `None` for a film's slot or a key of any other shape.
 The `episode_plans` table holds an `EpisodePlan` per show as JSON, keyed by the show's TMDB id in decimal: the episodes the episode monitor last planned to fetch for it, and when (`tasks.md`).
 `ensure_schema` creates it when the database is opened, with no schema bump.

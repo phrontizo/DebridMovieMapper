@@ -1,6 +1,7 @@
 //! The UI pages. Each answers with a whole response.
 
 pub(crate) mod about;
+pub(crate) mod collection;
 pub(crate) mod copy;
 pub(crate) mod finished;
 pub(crate) mod library;
@@ -31,7 +32,8 @@ pub(crate) const HOME: &str = "/ui/watchlist";
 /// The longest a page waits for TMDB before it answers as it does when TMDB fails (finding 47 of
 /// the follow-up): the search's view, whose requests share it, the find for an IMDB number with
 /// the read of a show after it, an add's read of its title, a title's page that reads its title
-/// before it draws, and a title's check of what can be fetched, whose reads of TMDB share it.
+/// before it draws, a title's check of what can be fetched, whose reads of TMDB share it, and a
+/// collection's page.
 /// It is well inside the minute after which `app.js` puts a waiting button back. Only reads from
 /// TMDB are bounded: a write to the store is never cut off. A read dropped at the bound keeps the
 /// place it reserved in the client's pacing, and the client's own tries and the background jobs
@@ -93,6 +95,9 @@ where
     }
     if search::is_search_path(&path) && req.method() == Method::GET {
         return search::handle(ctx, req).await;
+    }
+    if collection::is_collection_path(&path) {
+        return collection::handle(ctx, req).await;
     }
     if title::is_title_path(&path) {
         return title::handle(ctx, req).await;

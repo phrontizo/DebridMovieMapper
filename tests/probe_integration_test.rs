@@ -26,7 +26,7 @@ use common::{
 use debridmoviemapper::acquire::locator_for;
 use debridmoviemapper::config::{AudioReq, SubReq};
 use debridmoviemapper::languages::{judge, Standing, Why};
-use debridmoviemapper::probe::{probe_tracks, LangReq, ProbeError, Probed};
+use debridmoviemapper::probe::{probe_tracks, LangReq, ProbeError, Probed, TrackKind};
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::vfs::is_video_file;
 use std::sync::Arc;
@@ -73,6 +73,17 @@ async fn run_probe(provider: Arc<dyn DebridProvider>, label: &str) {
         judge(&probed.tracks, &english, false),
         Standing::Unchecked(Why::Tracks),
         "[{label}] no sound track was read from Sintel, so its languages can't be judged"
+    );
+    let sounds: Vec<_> = probed
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .map(|t| (t.format, t.channels))
+        .collect();
+    println!("[{label}] sound tracks: {sounds:?}");
+    assert!(
+        sounds.iter().any(|(format, _)| format.is_some()),
+        "[{label}] the format of Sintel's sound was not read"
     );
     assert_ne!(
         probed.video.codec, None,

@@ -44,16 +44,59 @@ A bare `web` word in a name with no other tag, such as `Charlotte's Web.mkv`, is
 `ReleaseInfo::source` stays the one all the names give, so such a result is a BluRay in Dolby Vision only.
 `NamedKinds` also says whether any of the names says HDR10+, which decides what a file that reads as HDR10 is (`languages.md`).
 
-`QualitySummary` holds the codec and the picture of a copy's names.
+`parse` also reads the format of the sound and its channels (`ReleaseInfo::sound` and `channels`, rules 35 and 36 of the points design).
+Nothing compares by them yet, and `Kinds` does not hold them.
+Each is `None` when the name does not say it (`a_name_gives_its_sound_and_channels`):
+
+| The name says | Sound |
+|---|---|
+| Atmos with `TrueHD` | `TrueHdAtmos` |
+| Atmos with one of the spellings of DD+, or `DDPA` | `DdPlusAtmos` |
+| Atmos with neither, `DD Atmos` among them | `TrueHdAtmos` from a BluRay or a Remux, `DdPlusAtmos` from any other source |
+| `DTS:X`, `DTS-X`, `DTSX` | `DtsX` |
+| `TrueHD`, or `THD` with Atmos or channels after it | `TrueHd` |
+| `DTS-HD MA`, `DTS-MA`, or `DTS-HD` alone | `DtsHdMa` |
+| `FLAC`, `ALAC`, `PCM`, `LPCM` | `Lossless` |
+| `DDP`, `DD+`, `DD-Plus`, `EAC3`, `E-AC-3`, `EC3`, `Dolby Digital Plus` | `DdPlus` |
+| `DTS`, `DTS-ES`, `DTS-HD HRA` | `Dts` |
+| `AC3`, `AC-3`, `Dolby Digital`, or `DD` with channels after it | `Dd` |
+| `AAC`, `HE-AAC` | `Aac` |
+| `MP3`, `MP2`, `Vorbis`, `WMA`, `AC-4`, or `Opus` among the tags of its line or with channels after it | `Another` |
+
+A tag starts a word, and no letter follows it, so `HDTS` is no DTS and `DTS-HDChina` is DTS from a group.
+The `X` of a codec written apart, as in `DTS.X.264`, makes no DTS:X.
+A format can also be a word of the title, as in `The.DTS.Story.2019` or `Atmos.2020`.
+So where a year or an episode comes after it on its line, it counts only when one also comes before it, or a resolution, source or codec tag does, or when it stands in brackets or has channels right after it (ruling 4 of the plan for sound and channels).
+A title with no year and no episode after it, such as `The.DTS.Story`, therefore gives DTS, which ends once the file is read.
+A year or an episode that comes after such a tag says nothing of the title, so `Movie.Name.AC3.DVDRip.2005.avi` gives DD (ruling 4, as extended).
+A real format with the year straight after it, as in `Movie.Name.AC3.2005.DVDRip.avi`, is lost.
+`a_path_gives_the_sound_its_names_have` holds names of many shapes.
+`Opus` is a word too common for that and always needs such a tag before it, or channels after it.
+
+A name that gives several formats counts as the first in the order of `points::Sound`, which is that of the Settings page.
+`ReleaseInfo::dts` keeps which kind of DTS it gives, whichever format comes first: `DTS-HD.MA.TrueHD.7.1.Atmos` counts as `TrueHdAtmos` until its file is read, and a DTS track of the file is then `DtsHdMa` (rule 37, `languages.md`).
+
+The channels are two numbers right after a format (`DDP5.1`, `DDP5 1`, `TrueHD Atmos 7.1`), a number with `ch` (`6CH`, `5.1ch`), or two numbers on their own.
+Those on their own count only after the first resolution, source or codec tag of their line, with no letter or digit glued to them, no year beside them and no two more digits after them, so `Area 5.1`, `Show.S05.1of6`, `5.1.2024` and `5.1.24` give none.
+Two digits that are a depth or a rate are no day, so `5.1 10-bit`, `5.1 60 fps` and `5.1 23.976` keep their channels.
+Nor do they after a word that says they are another number, such as `IMDb 7.1` or `Part.2.1`.
+Neither do two numbers in front of a unit, such as the `5.1 GB` or the `5.1 ГБ` of a search result (`the_size_of_a_search_result_is_no_channel_count`).
+Of several counts the one after the format that counts is taken, and where that has none, the greatest in the name.
+
+The file's own name comes first, then its folders' and the release's, for the format, the kind of DTS and the channels each on its own (`the_sound_comes_from_the_nearest_name_that_gives_it`).
+`NamedSound::or` joins them: Atmos alone is of the format a farther name gives, and else the nearest source decides, as for Dolby Vision.
+
+`QualitySummary` holds the codec, the picture, the sound, the kind of DTS and the channels of a copy's names.
 `QualitySummary::of` takes them from the release's name, and `tasks::mirror_quality` from the file's, its folders' and the torrent's, all through `NamedKinds`.
 `QualitySummary::of_candidate` is the quality a search result is compared at: that of `of`, or of the file when DMM read the release before.
 A record never holds it, so what a record says stays what the names say.
-A quality written before they were read has neither, and the quality backfill fills it (`tasks.md`).
+A quality written before the codec and the picture were read has neither, and one written before the sound was read has neither format nor channels; the quality backfill fills both pairs (`tasks.md`).
 `hdr10_from_disc` says that the picture is `DolbyVisionWithHdr10` for the disc of the release alone, with no name that mentions HDR.
 The record keeps it, since a file of that release whose own name says WEB is `DolbyVisionOnly`.
 A record without it counts as one whose name mentions HDR, and the build before ignores it.
-`image_resolution` and `kinds_due` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
-`QualitySummary::kinds` gives the four kinds, with `image_resolution` where no name gives a resolution.
+`image_resolution`, `kinds_due` and `named_sound` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
+On those qualities `sound` and `channels` are the ones of the track that counts (`languages.md`).
+`QualitySummary::kinds` gives the six kinds, with `image_resolution` where no name gives a resolution.
 Points are never stored.
 A quality is still written with a `score`, because the build before the points cannot read a record without one, and replaces copies by it (`a_quality_the_build_before_can_read_is_written` in `store.rs`).
 The number is the one that build works out from what the record holds: 1,000,000 for a ready release, the tier of its source, 100 for each line of its resolution and 5,000 for HEVC (ruling 32 of the points plan, `a_quality_is_written_with_the_score_the_build_before_gives_it`).
@@ -63,7 +106,7 @@ This build does not read a stored score.
 `hard_filter` drops the releases that are never fetched, in this order: a camera recording (`Cam`: cam, telesync and screener sources), one that states a ruled-out kind (`RuledOut`), and one that is neither ready nor shared (`NotReadyNoSeeders`).
 A resolution is ruled out by its kind, so with 2160p on "Never" a release named 1200p counts as 1080p and stays, and one named 4320p counts as 2160p and is dropped (ruling 164 of the points plan).
 For a release DMM read before, the kind comes from the file: from its own name where that gives a resolution, or from the size of its image where no name gives one (`a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image`, and `the_resolution_of_the_file_read_is_held_against_never` in `languages.rs`).
-A release that states no resolution, source, codec or picture is not dropped for it (`a_release_of_unknown_kind_is_not`).
+A release that says nothing of one of the six kinds is not dropped for it (`a_release_of_unknown_kind_is_not`).
 For the first of them, the bare cam markers (`cam`/`tc`/`scr`/`screener`/`r5`/`ts`) and the bare `WEB` source token count only in a line's tag part (after its first year, SxxEyy or `Season N` token, or the whole line when it has none; the bare `WEB` token also counts only when the text names no other source (`hdtv`/`pdtv`/`sdtv`/`tvrip`/`dvdrip`, `NON_WEB_SOURCE_TAGS`), since a show line's tag part and a pack's file line hold the episode title, so `S01E05.Web.of.Lies.720p.HDTV` stays HDTV; for the bare cam markers on a show line, i.e. one with an episode code, only from the first resolution/source/codec tag after the code, or, when no such tag follows (a pack's file line such as `S02E03 - Hidden Cam.mkv`), only in the token right after the code and only when it is the line's last token bar a container extension (`S01E01.CAM`, `S01E01.CAM.mkv`, but not `S01E05 - Cam Girl.mkv`), so an episode title such as `S02E03.Nanny.Cam.720p` isn't cam-rejected) or inside a bracket group, so a title word (`Cam (2018)`, `Body Cam`, an episode titled `Hidden Cam`, `Charlotte's Web`) doesn't cam-reject every release or make an HDTV release WEB; the unambiguous tags (`HDCAM`, `CAMRip`, `HDTS`, `TELESYNC`, `TELECINE`, `DVDScr`, `WORKPRINT`, …) count anywhere.
 
 `rank` orders what is left, best first, by `rank_key`, which is the only order of search results: `acquire`, the upgrade engine, its pack rankers and the release list all use it.

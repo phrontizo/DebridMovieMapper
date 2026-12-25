@@ -25,6 +25,7 @@ use crate::provider::{choose_provider, ProviderKind};
 use crate::store::Store;
 use crate::vfs::EpisodeNames;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::ops::RangeInclusive;
 use tracing::{info, warn};
 
@@ -40,6 +41,11 @@ const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
 /// record. A build that does not know the points drops them when it writes the record, and
 /// [`load_or_seed`] then takes them from here.
 pub(crate) const POINTS_KEPT_KEY: &str = "points_kept";
+
+/// The `ui_settings` key of a third copy of them. A build that knows the points and not those of the
+/// sound and the channels writes both the record and [`POINTS_KEPT_KEY`] without the two rows, so
+/// [`load_or_seed`] takes the two from here (rule 43 of the points design).
+pub(crate) const SOUND_POINTS_KEPT_KEY: &str = "points_kept_with_the_sound";
 
 /// The environment variables whose values the record holds, in the order of the record's groups.
 /// The environment is read for them only when the database has no record.
@@ -860,7 +866,10 @@ pub async fn load_or_seed(
 /// once setup is finished (rule 27).
 ///
 /// The points of a record that holds them beside a highest resolution they do not stand for follow
-/// that too, and are saved as the same change.
+/// that too, and are saved as the same change. So are those a build without the sound and the
+/// channels stored, once they have back what this build had kept of the two (rule 43). Where that
+/// changes nothing, as at the first start of this build, nothing is saved and no day of hold starts
+/// (rule 41).
 ///
 /// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
 /// the start as a record that cannot be read does, since an admin may have set what it holds, and
@@ -868,33 +877,42 @@ pub async fn load_or_seed(
 async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppError> {
     let limit = stored.stored_limit();
     if let Some(mut points) = stored.points.clone() {
-        if points.limit() == limit {
+        let record = store.try_ui_setting(SETTINGS_KEY).await;
+        let record = record.map_err(|e| unreadable(&cause(&e)))?;
+        let record: Value = record
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let has_the_sound_back = take_the_kept_sound(store, &record["points"], &mut points).await?;
+        let limit_was_turned = points.limit() != limit;
+        if !has_the_sound_back && !limit_was_turned {
             return Ok(stored);
         }
         points.turn_limit(limit);
         let (filled, held) = save_filled(store, stored.with_points(points)).await?;
-        info!(
-            "The stored highest resolution is {}, which is not what the stored points stand for; \
-             the resolutions between the two follow it now{held}",
-            limit.word()
-        );
+        if has_the_sound_back {
+            info!(
+                "The stored settings had no points for the sound and the channels; stored those \
+                 kept from an earlier start of this version{held}"
+            );
+        }
+        if limit_was_turned {
+            info!(
+                "The stored highest resolution is {}, which is not what the stored points stand \
+                 for; the resolutions between the two follow it now{held}",
+                limit.word()
+            );
+        }
         return Ok(filled);
     }
-    let kept = store
-        .try_ui_setting_row(POINTS_KEPT_KEY)
-        .await
-        .map_err(|e| unreadable(&cause(&e)))?;
-    let kept = kept.and_then(|row| {
-        let points = serde_json::from_slice::<String>(&row)
-            .and_then(|text| serde_json::from_str::<Points>(&text));
-        if points.is_err() {
-            warn!("ui_settings row {POINTS_KEPT_KEY} does not decode; it is passed over");
+    let kept = match kept_points(store, POINTS_KEPT_KEY).await? {
+        Some((row, mut points)) => {
+            take_the_kept_sound(store, &row, &mut points).await?;
+            points.turn_switches(stored.quality.prefer_hevc, stored.quality.prefer_hdr);
+            points.turn_limit(limit);
+            Some(points)
         }
-        let mut points = points.ok()?;
-        points.turn_switches(stored.quality.prefer_hevc, stored.quality.prefer_hdr);
-        points.turn_limit(limit);
-        Some(points)
-    });
+        None => None,
+    };
     let from = match &kept {
         Some(_) => "the points kept from an earlier start of this version",
         None => "the points its HEVC and HDR switches and its highest resolution stand for",
@@ -903,6 +921,45 @@ async fn fill_points(store: &Store, stored: Settings) -> Result<Settings, AppErr
     let (filled, held) = save_filled(store, stored.with_points(points)).await?;
     info!("The stored settings had no points for the kinds of release; stored {from}{held}");
     Ok(filled)
+}
+
+/// The points kept beside the record under `key`, as they are stored and as they decode. `None`
+/// where there are none, and where they do not decode, which is logged.
+async fn kept_points(
+    store: &Store,
+    key: &'static str,
+) -> Result<Option<(Value, Points)>, AppError> {
+    let row = store.try_ui_setting_row(key).await;
+    let Some(row) = row.map_err(|e| unreadable(&cause(&e)))? else {
+        return Ok(None);
+    };
+    let decoded = serde_json::from_slice::<String>(&row).and_then(|text| {
+        let points = serde_json::from_str::<Points>(&text)?;
+        Ok((serde_json::from_str::<Value>(&text)?, points))
+    });
+    if decoded.is_err() {
+        warn!("ui_settings row {key} does not decode; it is passed over");
+    }
+    Ok(decoded.ok())
+}
+
+/// Give `points`, which decoded from `stored`, the points of the sound and the channels that this
+/// build kept beside the record, where a build without the two rows wrote `stored` (rule 43 of the
+/// points design). Returns whether that changed them.
+async fn take_the_kept_sound(
+    store: &Store,
+    stored: &Value,
+    points: &mut Points,
+) -> Result<bool, AppError> {
+    if !Points::names_no_sound(stored) {
+        return Ok(false);
+    }
+    let Some((_, kept)) = kept_points(store, SOUND_POINTS_KEPT_KEY).await? else {
+        return Ok(false);
+    };
+    let before = points.clone();
+    points.take_the_sound_of(&kept);
+    Ok(*points != before)
 }
 
 /// Save `filled`, whose points [`fill_points`] changed, as a change of the points, and say what a
@@ -5428,6 +5485,102 @@ mod tests {
         }
     }
 
+    /// Store the record of `store` as 99f926c saves it: that build decodes the points without the
+    /// sound and the channels, and writes both the record and the points beside it.
+    async fn saved_by_99f926c(store: &Store, change: impl FnOnce(&mut Value)) {
+        let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+        let mut record: Value = serde_json::from_str(&text).unwrap();
+        let points = record["points"].as_object_mut().unwrap();
+        for field in crate::points::sound_fields() {
+            points.remove(field.name).expect("a kind of the sound");
+        }
+        change(&mut record);
+        let points = record["points"].to_string();
+        let record = record.to_string();
+        store.set_ui_setting(POINTS_KEPT_KEY, points).await.unwrap();
+        store.set_ui_setting(SETTINGS_KEY, record).await.unwrap();
+    }
+
+    /// Rule 43 of the points design: a build that goes back drops the points of the sound and the
+    /// channels when it saves, and this one takes them from those it kept, with what was changed
+    /// there. That counts as a change of the points (rule 27), once.
+    #[tokio::test]
+    async fn going_back_to_99f926c_and_forward_keeps_the_points_of_the_sound() {
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        let mut s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+        let mut set = set_by_an_admin();
+        set.truehd_atmos.points = 40;
+        set.mono.never = true;
+        s = s.with_points(set.clone());
+        save(&store, &s).await.unwrap();
+
+        // Read by 99f926c and not saved, the record holds them still.
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), s);
+        assert_eq!(store.points_changed_at().await.unwrap(), None);
+
+        saved_by_99f926c(&store, |record| {
+            record["points"]["hevc"]["points"] = 99.into();
+            record["library"]["removal_delay_secs"] = 77.into();
+        })
+        .await;
+        let forward = load_or_seed(&store, &env(&[])).await.unwrap();
+        set.hevc.points = 99;
+        assert_eq!(forward.points, Some(set.clone()));
+        assert_eq!(forward.library.removal_delay_secs, 77);
+        assert!(store.points_changed_at().await.unwrap().is_some());
+        assert_eq!(load(&store).await.unwrap(), Some(forward.clone()));
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), forward);
+
+        // Saved by 99f926c and then by the build before the points, which drops them all.
+        saved_by_99f926c(&store, |_| {}).await;
+        let text = store.ui_setting(SETTINGS_KEY).await.unwrap();
+        let back: SettingsBefore = serde_json::from_str(&text).unwrap();
+        saved_by_the_build_before(&store, &back).await;
+        let forward = load_or_seed(&store, &env(&[])).await.unwrap();
+        assert_eq!(forward.points, Some(set));
+    }
+
+    /// Rule 41 of the points design: the first start of this build on a record of 99f926c changes no
+    /// points and starts no day of hold, and nor does coming back while every kind of the sound is
+    /// at 0.
+    #[tokio::test]
+    async fn the_first_start_with_the_sound_changes_nothing() {
+        let at_0 = serde_json::to_string(&Points::default()).unwrap();
+        for kept in [None, Some("not points"), Some(at_0.as_str())] {
+            let left_by_99f926c = Store::in_memory();
+            let settings = load_or_seed(&left_by_99f926c, &env(WITH_A_TOKEN)).await;
+            let mut s = settings.unwrap();
+            s.points = Some(set_by_an_admin());
+            save(&left_by_99f926c, &s).await.unwrap();
+            saved_by_99f926c(&left_by_99f926c, |_| {}).await;
+            // Its database has the two rows it wrote, and a third only once this build has run. One
+            // that does not decode is passed over.
+            let store = Store::in_memory();
+            store.mark_setup_finished(1).await.unwrap();
+            for key in [SETTINGS_KEY, POINTS_KEPT_KEY] {
+                let row = left_by_99f926c.raw_ui_setting_row(key).unwrap();
+                store.put_raw_ui_setting_row(key, &row);
+            }
+            assert_eq!(store.raw_ui_setting_row(SOUND_POINTS_KEPT_KEY), None);
+            match kept {
+                Some("not points") => {
+                    store.put_raw_ui_setting_row(SOUND_POINTS_KEPT_KEY, b"not points");
+                }
+                Some(row) => {
+                    let set = store.set_ui_setting(SOUND_POINTS_KEPT_KEY, row.into());
+                    set.await.unwrap();
+                }
+                None => {}
+            }
+            let before = store.ui_setting(SETTINGS_KEY).await.unwrap();
+            let started = load_or_seed(&store, &env(&[])).await.unwrap();
+            assert_eq!(started.points, Some(set_by_an_admin()), "{kept:?}");
+            assert_eq!(store.points_changed_at().await.unwrap(), None, "{kept:?}");
+            assert_eq!(store.ui_setting(SETTINGS_KEY).await.unwrap(), before);
+        }
+    }
+
     /// The kept points come back as they were, but for a switch turned in the build before, which
     /// changes the kinds it stands for (rulings 19 and 22 of the points plan).
     #[tokio::test]
@@ -5713,7 +5866,7 @@ mod tests {
         let mut all_never = Points::default();
         for (i, field) in KIND_FIELDS.iter().enumerate() {
             *(field.of)(&mut all_never) = crate::points::Kind {
-                points: 10_000 - 1_000 * i as i32,
+                points: 10_000 - 580 * i as i32,
                 never: true,
             };
         }

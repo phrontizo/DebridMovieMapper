@@ -17,6 +17,7 @@ It records when it was added, how it got there, a "keep forever" mark and an opt
 `EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Setup` or `DirectAdd`.
 An entry an earlier build's setup carried over from a Trakt setup had the origin `Trakt`, which the step to schema v10 rewrote as `Setup`, so the pages say of it "added when DMM was set up".
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
+One press on a collection's page adds the films of the collection that the person neither lists nor has watched, all in one write or none, each with an entry as an add of its own would make (rules 5 to 9 of the collections design, `docs/superpowers/specs/2026-12-22-collections-design.md`; `docs/modules/ui.md`).
 
 A person who signs in lands on their own list, My watchlist, and so does the admin who has just finished setup.
 It puts their entries in four groups by how far they have got, what they pick up next first: "Continue watching", "Up to date", "Not started" and "Watched".

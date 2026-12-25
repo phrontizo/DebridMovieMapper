@@ -15,6 +15,11 @@ An admin sets them on the Settings page (`ui.md`).
 | `Source` | `Remux`, `BluRay`, `Web`, `Hdtv` |
 | `Codec` | `Hevc`, `Av1`, `H264`, `Another` (stated, and none of the three) |
 | `Picture` | `Sdr`, `Hdr10`, `Hdr10Plus`, `Hlg`, `DolbyVisionWithHdr10`, `DolbyVisionOnly` |
+| `Sound` | `TrueHdAtmos`, `DdPlusAtmos`, `DtsX`, `TrueHd`, `DtsHdMa`, `Lossless` (FLAC, PCM and the like), `DdPlus`, `Dts`, `Dd`, `Aac`, `Another` |
+| `Channels` | `SevenOne` (or more), `FiveOne`, `Stereo`, `Mono` |
+
+`Sound` and `Channels` are those of one sound track of the file, which `languages::counted_track` picks (rule 38, `languages.md`), or what the names say until the file is read.
+`Channels::of` gives the kind of a count of channels, with the one for low sounds counted: eight or more are `SevenOne`, six and seven `FiveOne`, two to five `Stereo` (rule 35, `a_channel_count_is_of_the_kind_it_reaches`).
 
 The derived order of each enum is this one, so of two resolutions the higher is the `min`.
 `ALL` lists the kinds of a row, and `AKind` is one kind of any row.
@@ -23,7 +28,8 @@ The derived order of each enum is this one, so of two resolutions the higher is 
 `Source::of_tier` gives back the source whose `release::Source::tier_score` a quality stored.
 A camera recording and an untagged source both have tier 0 and are `None`.
 
-`kind_words` gives each of the 20 kinds the words the pages use for it, and `part_words` those of the four rows of `Points::parts`, a codec or a picture that nothing says being "not stated", and a resolution or a source DMM does not know "not known" (`every_kind_has_words`).
+`kind_words` gives each of the 35 kinds the words the pages use for it, and `part_words` those of the six rows of `Points::parts`, a resolution or a source DMM does not know being "not known", and any other kind that nothing says "not stated" (`every_kind_has_words`).
+For a file not read for its sound yet the two rows of the sound are "not read yet" in its place.
 
 `Kinds` holds one kind of each row, with `None` for a kind that nothing says.
 `release::ReleaseInfo::kinds` gives those of a release's name, or of its file when DMM read the release before (`languages::as_read`), and `release.md` says how a name is read.
@@ -32,8 +38,8 @@ A camera recording and an untagged source both have tier 0 and are `None`.
 
 ## The points
 
-`Points` holds a `Kind` for each of the 20 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
-`Points::default` is the table DMM starts with (rule 1), with a step of 20 and with "Never" on 2160p and 1440p (rule 26).
+`Points` holds a `Kind` for each of the 35 kinds, which is its points and whether "Never" is ticked, and the step, which is how many more points another copy needs to replace one.
+`Points::default` is the table DMM starts with (rules 1 and 35), with a step of 20, with "Never" on 2160p and 1440p (rule 26) and with every kind of the sound and the channels at 0.
 `Points::seeded` is that table for a database whose switches HEVC and HDR and whose highest resolution stood as given: 0 for HEVC where it was off, 4 for each HDR and Dolby Vision kind where HDR was on (rule 5), and "Never" on every resolution above the highest.
 `Points::switches` goes the other way and says how the two switches stand for some points, and `turn_switches` sets the points of a switch that an older build turned (`settings.md`).
 
@@ -48,24 +54,37 @@ A kind has from -10,000 to 10,000 points and the step is from 1 to 10,000 (`KIND
 A kind that is missing, or whose points are no number, has the points DMM starts with, and a "Never" that is neither true nor false is not ticked.
 Only a value that is no JSON object does not decode.
 
-`Points::total` is the sum of the four rows, and `Points::parts` gives each row's kind with the points it counts as.
-A codec that nothing says counts as the lowest points of its row, and a picture that nothing says counts as SDR (rule 6).
+`Points::total` is the sum of the six rows, and `Points::parts` gives each row's kind with the points it counts as.
+A codec, a format of sound or a channel count that nothing says counts as the lowest points of its row, and a picture that nothing says counts as SDR (rules 6 and 36, `a_name_that_gives_no_sound_counts_as_the_lowest`).
 
 When the resolution or the source is not known, every row counts as its lowest points, except the one of those two that is known (rule 7).
-A stated codec or picture then keeps its name in `parts` and loses its own points.
+Any other stated kind then keeps its name in `parts` and loses its own points.
 A known copy therefore never has fewer points than an unknown one of the same resolution, whatever the points are (`a_known_copy_never_has_fewer_points_than_an_unknown_one_of_its_resolution`).
 
 `Points::ruled_out` gives the first stated kind that is "Never", in the order of the rows.
 A kind that nothing says rules nothing out, though it counts as the lowest or as SDR (rule 8).
 A stated kind rules a copy out even when its resolution or source is not known.
 
-`revalued` says what a change from one set of points to another does to one copy, for the screen that asks before the change is saved (rule 29, `ui.md`): whether the new points alone rule its kind out, and whether its total falls, rises or stays (`a_change_rules_a_copy_out_once_and_moves_its_points_either_way`).
+### The sound and the channels
+
+`Points::sound_matters` says whether the two rows can make a difference between two copies: two kinds of one row have different points, or one of either row is on "Never" (rule 40, `the_sound_matters_once_two_kinds_of_a_row_differ_or_one_is_never`).
+While it is false no file waits to be read for its sound, and with every kind at 0 no sound changes a comparison (`a_sound_at_0_changes_no_comparison`, and at the planners `a_sound_at_0_moves_no_slot` and `a_sound_at_0_changes_nothing_dedup_deletes`).
+`Points::of_a_track` gives what one sound track is worth, by which the track that counts is picked.
+
+`Points::names_no_sound` says of stored points that a build without the two rows wrote them, and `Points::take_the_sound_of` gives the two rows what they have in other points.
+Start-up uses both when this build comes back after such a build (rule 43, `settings.md`).
+
+### A change of the points
+
+`revalued` says what a change from one set of points to another does to one copy, for the screen that asks before the change is saved (rule 29, `ui.md`).
+It takes the copy's quality under each of the two, since another of its sound tracks can count under the new points.
+It says whether the new points alone rule its kind out, and whether its total falls, rises or stays (`a_change_rules_a_copy_out_once_and_moves_its_points_either_way`).
 `Points::lets_more_win` says whether a change can let a release beat a copy that kept its points: the step falls, a kind's number rises, or a "Never" is taken off.
 
 ## Comparing two copies
 
 Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
-All of them read the four kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, for a "Never" on a resolution too (`the_size_of_the_image_counts_in_every_comparison`).
+All of them read the six kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, for a "Never" on a resolution too (`the_size_of_the_image_counts_in_every_comparison`).
 A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared or used as the key of an order anywhere else, or the points of a copy are taken there.
 Only `release.rs`, which ranks search results, takes a total too, and `releases.rs` the points of each kind, which the release list shows.
 A copy's page shows those of a file and the kind of it that is ruled out, and takes them from `shown_parts`, which nothing else may call.
@@ -88,6 +107,7 @@ With the starting points no lower resolution ever wins, whatever the other kinds
 ### Files not read yet
 
 A copy whose file still has to be read for its picture neither takes a slot nor loses one, makes no copy redundant, and is neither replaced nor deleted for its points (rule 19).
+The same goes for one that still has to be read for its sound, while the sound can make a difference (rule 40).
 `Rank::due` says so of a quality: one with `kinds_due` set, or none at all.
 `takes_slot`, `Weight::makes_redundant`, `improvement`, `bar` and `may_gather` ask it themselves.
 `languages.md` says which files count as not read.

@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::languages::{Keep, Keeps, Reading, Readings};
 use crate::numbering::{NumberingRow, Numberings};
-use crate::probe::{Probed, Video};
+use crate::probe::{Probed, Track, Video};
 use crate::rd_client::TorrentInfo;
 use crate::short_hash;
 use crate::titles::TitleRecord;
@@ -1004,8 +1004,9 @@ impl SettingChanges {
     }
 }
 
-/// The two `ui_settings` rows a save of the settings record writes: the record, and its points
-/// beside it. Every transaction that writes the record writes it through [`SettingsRows::put`].
+/// What a save of the settings record writes in `ui_settings`: the record, and its points beside it
+/// under two keys, of which a build without the points of the sound writes the first alone. Every
+/// transaction that writes the record writes it through [`SettingsRows::put`].
 struct SettingsRows {
     record: Vec<u8>,
     points: Vec<u8>,
@@ -1019,12 +1020,15 @@ impl SettingsRows {
         })
     }
 
-    /// Write both rows. Returns whether there was a record before.
+    /// Write the rows. Returns whether there was a record before.
     fn put(
         &self,
         ui: &mut redb::Table<&'static str, &'static [u8]>,
     ) -> Result<bool, redb::StorageError> {
-        ui.insert(crate::settings::POINTS_KEPT_KEY, self.points.as_slice())?;
+        use crate::settings::{POINTS_KEPT_KEY, SOUND_POINTS_KEPT_KEY};
+        for key in [POINTS_KEPT_KEY, SOUND_POINTS_KEPT_KEY] {
+            ui.insert(key, self.points.as_slice())?;
+        }
         let before = ui.insert(crate::settings::SETTINGS_KEY, self.record.as_slice())?;
         Ok(before.is_some())
     }
@@ -6466,20 +6470,21 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// Forget the misses of every slot of a title: `m|<id>` for a movie, every `e|<id>|...` for a show.
+    /// Forget the misses of every slot of each of `titles`, in one transaction: `m|<id>` for a
+    /// movie, every `e|<id>|...` for a show.
     pub async fn clear_fetch_misses_for(
         &self,
-        media_type: crate::vfs::MediaType,
-        tmdb_id: u64,
+        titles: Vec<(crate::vfs::MediaType, u64)>,
     ) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
-            clear_title_fetch_misses(
-                &mut txn.open_table(FETCH_MISSES_TABLE)?,
-                &media_type,
-                tmdb_id,
-            )?;
+            {
+                let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
+                for (media_type, tmdb_id) in &titles {
+                    clear_title_fetch_misses(&mut table, media_type, *tmdb_id)?;
+                }
+            }
             txn.commit()?;
             Ok(())
         })
@@ -7993,8 +7998,10 @@ impl Store {
 
     /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
     /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
-    /// video and the same tracks, its `at` stays too: the file's languages have been known since,
-    /// and the waits counted from it ([`crate::languages`]) must not start again.
+    /// video, or was not read for its sound, and has the same tracks, its `at` stays too: the file's
+    /// languages have been known since, and the day an admin has to keep a dub, which is counted
+    /// from it, must not start again. `last_read_at` then says when this read was. The format and the
+    /// channels a track has only now make it no other track.
     pub async fn put_reading(
         &self,
         hash: String,
@@ -8004,13 +8011,21 @@ impl Store {
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
-            let seen_first = |r: &&Reading| r.video.is_none() && r.tracks == probed.tracks;
+            let same = |a: &[Track], b: &[Track]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_language(b))
+            };
+            let seen_first = |r: &&Reading| {
+                (r.video.is_none() || !r.sound_read) && same(&r.tracks, &probed.tracks)
+            };
+            let first = stored.as_ref().filter(seen_first).map(|r| r.at);
             Some(Reading {
-                at: stored.as_ref().filter(seen_first).map_or(at, |r| r.at),
+                at: first.unwrap_or(at),
                 bytes,
                 searched_at: stored.and_then(|r| r.searched_at),
                 tracks: probed.tracks,
                 video: Some(probed.video),
+                sound_read: true,
+                last_read_at: first.map(|_| at),
             })
         })
         .await
@@ -8018,7 +8033,8 @@ impl Store {
 
     /// Store that the file `path`, of `bytes`, of the release `hash` was read at `at` and cannot be
     /// parsed: a reading with no tracks that says nothing of the picture. An earlier reading keeps
-    /// its tracks and all else it holds, since a read for the picture must not cost the languages.
+    /// its tracks and all else it holds, since a read for the picture or the sound must not cost the
+    /// languages.
     pub async fn put_unparsed_reading(
         &self,
         hash: String,
@@ -8027,15 +8043,20 @@ impl Store {
         at: u64,
     ) -> Result<(), AppError> {
         self.write_reading(hash, path, move |stored| {
+            let last_read_at = stored.is_some().then_some(at);
             let known = stored.unwrap_or(Reading {
                 at,
                 bytes,
                 tracks: Vec::new(),
                 searched_at: None,
                 video: None,
+                sound_read: false,
+                last_read_at: None,
             });
             Some(Reading {
                 video: known.video.or(Some(Video::default())),
+                sound_read: true,
+                last_read_at,
                 ..known
             })
         })
@@ -8245,9 +8266,9 @@ impl Store {
     /// Name the files of the release `hash` in `kept_files` and `file_languages` as `info`, the
     /// debrid account's listing of it, lists them, whether the release has a record or not: another
     /// debrid service lists the same files under other paths (rules 9 and 36 of the unread-files
-    /// design). Of two rows that name one file the newer stays. A row whose file the listing does
-    /// not hold stays as it is, and so does one that does not decode. With nothing to rename it
-    /// writes nothing.
+    /// design). Of two rows that name one file the newer stays, which of two readings is the one read
+    /// last. A row whose file the listing does not hold stays as it is, and so does one that does not
+    /// decode. With nothing to rename it writes nothing.
     ///
     /// Each table is renamed in a transaction of its own, `kept_files` first, and only that one can
     /// fail the call: readings that cannot be renamed are logged and passed over, and their files
@@ -8261,7 +8282,7 @@ impl Store {
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let kept = |k: &Keep| (k.bytes, k.at);
             name_rows_as_listed(&db, KEPT_FILES_TABLE, &hash, &info, kept)?;
-            let read = |r: &Reading| (r.bytes, r.at);
+            let read = |r: &Reading| (r.bytes, r.last_read());
             if let Err(e) = name_rows_as_listed(&db, FILE_LANGUAGES_TABLE, &hash, &info, read) {
                 error!(
                     "the readings of {} could not be named as the debrid service lists its files ({e}); those files count as unread",
@@ -15442,7 +15463,9 @@ mod tests {
                 no_imdb_id: false
             }
         );
-        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        st.clear_fetch_misses_for(vec![(MediaType::Show, 7)])
+            .await
+            .unwrap();
         assert_eq!(
             st.all_fetch_misses().await.len(),
             1,
@@ -15461,11 +15484,13 @@ mod tests {
             .unwrap();
         st.record_fetch_miss(movie_slot(7), 1).await.unwrap();
         st.record_fetch_miss(movie_slot(70), 1).await.unwrap();
-        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        st.clear_fetch_misses_for(vec![(MediaType::Show, 7)])
+            .await
+            .unwrap();
         let left = st.all_fetch_misses().await;
         assert!(left.contains_key(&episode_slot(70, 1, 1)));
         assert!(left.contains_key(&movie_slot(7)));
-        st.clear_fetch_misses_for(MediaType::Movie, 7)
+        st.clear_fetch_misses_for(vec![(MediaType::Movie, 7)])
             .await
             .unwrap();
         let left = st.all_fetch_misses().await;
@@ -18723,7 +18748,7 @@ mod tests {
     // ── what each file holds, and the files an admin keeps ───────────────────
 
     use crate::languages::fixtures::mkv;
-    use crate::points::{Codec, Picture};
+    use crate::points::{Codec, Picture, Sound};
 
     /// A decision of "Alex" to keep a file of `bytes`.
     fn keep(bytes: u64) -> Keep {
@@ -18788,6 +18813,8 @@ mod tests {
             tracks,
             searched_at: None,
             video: Some(video),
+            sound_read: true,
+            last_read_at: None,
         };
         assert_eq!(
             st.all_readings().await,
@@ -18940,6 +18967,8 @@ mod tests {
                 tracks,
                 searched_at: Some(6),
                 video: Some(Video::default()),
+                sound_read: true,
+                last_read_at: None,
             }
         );
     }
@@ -18962,6 +18991,8 @@ mod tests {
             tracks: mkv(&["rus"], &[]),
             searched_at: Some(6),
             video: None,
+            sound_read: false,
+            last_read_at: None,
         }
     }
 
@@ -18972,7 +19003,8 @@ mod tests {
     }
 
     /// The read for the picture adds the video. The file's languages have been known since the read
-    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound.
+    /// before, so `at` stays too: a file added by hand gets no second day with the wrong sound. When
+    /// this read was is stored apart from it.
     #[tokio::test]
     async fn a_second_reading_keeps_when_it_was_searched_for() {
         let video = Video {
@@ -18990,6 +19022,8 @@ mod tests {
             .unwrap();
         let with_its_video = Reading {
             video: Some(video),
+            sound_read: true,
+            last_read_at: Some(50),
             ..reading_from_before()
         };
         assert_eq!(
@@ -19004,6 +19038,7 @@ mod tests {
             .unwrap();
         let again = Reading {
             at: 60,
+            last_read_at: None,
             ..with_its_video.clone()
         };
         assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], again);
@@ -19016,10 +19051,58 @@ mod tests {
             .unwrap();
         let changed = Reading {
             at: 70,
+            last_read_at: None,
             tracks: other,
             ..with_its_video
         };
         assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], changed);
+    }
+
+    /// Rule 39 of the points design: 99f926c read the languages and the picture, and the read for
+    /// the sound adds the format and the channels to the tracks. They are the same tracks, so `at`
+    /// stays. A read after that one is a new one, and so is one that finds another language.
+    #[tokio::test]
+    async fn a_reading_for_the_sound_keeps_when_the_file_was_first_read() {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus","assumed":false}],"searched_at":6,"video":{"codec":"Hevc","picture":"Sdr","width":1920,"height":1080}}"#;
+        let video = Video {
+            codec: Some(Codec::Hevc),
+            picture: Some(Picture::Sdr),
+            width: 1920,
+            height: 1080,
+        };
+        let before = Reading {
+            video: Some(video),
+            ..reading_from_before()
+        };
+        let of = |language: &str| {
+            let mut tracks = mkv(&[language], &[]);
+            tracks[0].format = Some(Sound::Dts);
+            tracks[0].channels = Some(6);
+            tracks
+        };
+        for (language, at) in [("rus", 5), ("eng", 50)] {
+            let st = Store::in_memory();
+            st.put_raw_row("file_languages", "aaaa|Film.mkv", row.as_bytes());
+            assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], before);
+            let tracks = of(language);
+            for (now, at) in [(50, at), (60, 60)] {
+                let read = Probed {
+                    tracks: tracks.clone(),
+                    video,
+                };
+                st.put_reading("aaaa".into(), "Film.mkv".into(), 9, read, now)
+                    .await
+                    .unwrap();
+                let after = Reading {
+                    at,
+                    tracks: tracks.clone(),
+                    sound_read: true,
+                    last_read_at: (at != now).then_some(now),
+                    ..before.clone()
+                };
+                assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], after);
+            }
+        }
     }
 
     /// A file whose languages were read before keeps them when the read for its picture finds
@@ -19036,11 +19119,14 @@ mod tests {
         let readings = &st.all_readings().await["aaaa"];
         let known = Reading {
             video: Some(Video::default()),
+            sound_read: true,
+            last_read_at: Some(50),
             ..reading_from_before()
         };
         assert_eq!(readings["Film.mkv"], known);
         let unknown = Reading {
             at: 50,
+            last_read_at: None,
             tracks: vec![],
             searched_at: None,
             ..known
@@ -19268,6 +19354,30 @@ mod tests {
             assert_eq!(keeps, after, "{case}");
             assert_eq!(readings, after, "{case}");
         }
+    }
+
+    /// Of two readings of one file the one read last stays, though the file's languages were known
+    /// first by it: the other one does not say what the sound is.
+    #[tokio::test]
+    async fn a_reading_read_again_stays_beside_a_newer_first_one() {
+        let st = Store::in_memory();
+        put_reading_from_before(&st);
+        let row = r#"{"at":40,"bytes":9,"tracks":[],"video":{"codec":null,"picture":null,"width":0,"height":0}}"#;
+        st.put_raw_row("file_languages", "aaaa|Old/Film.mkv", row.as_bytes());
+        let same = reading_from_before().tracks;
+        st.put_reading("aaaa".into(), "Film.mkv".into(), 9, same.into(), 50)
+            .await
+            .unwrap();
+        st.name_languages_as_listed("aaaa".into(), listed_as(&[("Film.mkv", 9)]))
+            .await
+            .unwrap();
+        let readings = &st.all_readings().await["aaaa"];
+        assert_eq!(readings.len(), 1);
+        let left = &readings["Film.mkv"];
+        assert_eq!(
+            (left.at, left.last_read_at, left.sound_read),
+            (5, Some(50), true)
+        );
     }
 
     /// Rule 11: readings that cannot be read or written are no readings, so they fail no renaming.
