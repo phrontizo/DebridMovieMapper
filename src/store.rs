@@ -466,6 +466,35 @@ fn rewrite_rows<T: serde::Serialize + serde::de::DeserializeOwned>(
     Ok(())
 }
 
+/// Move each row of `def`, a table keyed by [`file_key`], that names a file of the release `hash` by
+/// a path in `names` to the path `names` gives for it. A row already there stays when it is the
+/// newer one by `at`. A row that does not decode stays where it is.
+fn rename_file_rows<T: serde::de::DeserializeOwned>(
+    txn: &redb::WriteTransaction,
+    def: BytesTable,
+    hash: &str,
+    names: &HashMap<String, String>,
+    at: impl Fn(&T) -> u64,
+) -> Result<(), AppError> {
+    let mut table = txn.open_table(def).map_err(db_err)?;
+    let written_at = |raw: &[u8]| serde_json::from_slice::<T>(raw).ok().map(|row| at(&row));
+    for (path, raw) in rows_of_release(&table, hash)? {
+        let (Some(to), Some(at)) = (names.get(&path), written_at(&raw)) else {
+            continue;
+        };
+        let key = file_key(hash, to);
+        let there = table.get(key.as_str()).map_err(db_err)?;
+        let there = there.and_then(|row| written_at(row.value()));
+        table
+            .remove(file_key(hash, &path).as_str())
+            .map_err(db_err)?;
+        if there.is_none_or(|there| there <= at) {
+            table.insert(key.as_str(), raw.as_slice()).map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
 /// same time. A new pick of the scope replaces a waiting or failed request, so a job that read a
 /// request moves it on or removes it only while it is still there.
@@ -8296,8 +8325,8 @@ impl Store {
 
     /// Give the files of the torrent `hash` that `names` holds by their path the path it gives them,
     /// in one transaction: in its record, each file keeping its placement and quality, in the slots
-    /// that name them, and in the slot files of a pick of it that has passed its checks. A row that
-    /// does not decode stays as it is.
+    /// that name them, in the slot files of a pick of it that has passed its checks, in the
+    /// decisions to keep a file and in the readings. A row that does not decode stays as it is.
     pub(crate) async fn rename_files(
         &self,
         hash: String,
@@ -8336,6 +8365,14 @@ impl Store {
                     }
                     changed
                 },
+            )?;
+            rename_file_rows(&txn, KEPT_FILES_TABLE, &hash, &names, |k: &Keep| k.at)?;
+            rename_file_rows(
+                &txn,
+                FILE_LANGUAGES_TABLE,
+                &hash,
+                &names,
+                Reading::last_read,
             )?;
             txn.commit().map_err(db_err)
         })

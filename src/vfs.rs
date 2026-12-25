@@ -396,7 +396,7 @@ fn emittable_video_files_with_links(
 /// `true` the first time this process sees `(kind, torrent_id)`. `build` re-runs every scan tick, so
 /// a per-torrent anomaly it reports (an archive-only torrent, a selected-file/link count mismatch)
 /// is logged at warn once and at debug after that, instead of ~1,440 identical warn lines a day.
-fn warn_once(kind: &'static str, torrent_id: &str) -> bool {
+pub(crate) fn warn_once(kind: &'static str, torrent_id: &str) -> bool {
     static WARNED: LazyLock<std::sync::Mutex<std::collections::HashSet<(&'static str, String)>>> =
         LazyLock::new(Default::default);
     WARNED
@@ -798,6 +798,23 @@ impl DebridVfs {
         names: EpisodeNames,
         corrected: &std::collections::HashSet<(String, String)>,
     ) -> Self {
+        let none_lost = std::collections::HashSet::new();
+        Self::build_served(torrents, selection, names, corrected, &none_lost)
+    }
+
+    /// [`DebridVfs::build_corrected`], with the ids of the torrents whose files the debrid service
+    /// has `lost` ([`crate::rd_client::Torrent::lost`]). Such a torrent serves a film, or a file of
+    /// it its episodes, only while no whole torrent holds the film or each of those episodes,
+    /// whatever the slot names and whatever their sizes. The slots stay as they are, so the one a
+    /// slot names serves again once its files are back.
+    pub fn build_served(
+        torrents: Vec<ShownTorrent>,
+        selection: &SelectionMap,
+        names: EpisodeNames,
+        corrected: &std::collections::HashSet<(String, String)>,
+        lost: &std::collections::HashSet<String>,
+    ) -> Self {
+        let is_lost = |member: &GroupMember| lost.contains(&member.info().id);
         let mut movies_nodes = BTreeMap::new();
         let mut shows_nodes = BTreeMap::new();
         let mut timestamps: HashMap<String, SystemTime> = HashMap::new();
@@ -979,6 +996,17 @@ impl DebridVfs {
                         }
                         ordered.push(*t);
                     }
+                    // A lost torrent plays nothing, so the first whole one that holds a copy of the
+                    // film goes before it. With no such torrent the lost one stays, or the film
+                    // would leave the media server.
+                    let first = ordered.iter().position(|m| m.files().next().is_some());
+                    if first.is_some_and(|first| is_lost(&ordered[first])) {
+                        let whole = (ordered.iter()).position(|m| !is_lost(m) && m.holds_a_film());
+                        if let Some(whole) = whole {
+                            let member = ordered.remove(whole);
+                            ordered.insert(0, member);
+                        }
+                    }
                     for member in ordered {
                         let mut children = BTreeMap::new();
                         Self::add_torrent_files(&mut children, member);
@@ -1058,6 +1086,26 @@ impl DebridVfs {
                         } else {
                             HashMap::new()
                         };
+                    // The hashes of the lost torrents, and the episodes a whole one holds. A lost
+                    // file whose every episode is among them is not shown, and a slot that names
+                    // a lost file hides no whole copy of its episode.
+                    let lost_hashes: std::collections::HashSet<String> = (torrents.iter())
+                        .filter(|t| is_lost(t))
+                        .map(|t| t.info().hash.to_ascii_lowercase())
+                        .collect();
+                    let mut held_whole: std::collections::HashSet<(u32, u32)> =
+                        std::collections::HashSet::new();
+                    if !lost_hashes.is_empty() {
+                        for (_, _, placement) in
+                            (torrents.iter().filter(|t| !is_lost(t))).flat_map(|t| t.files())
+                        {
+                            if let Some(Placement::Episodes { tmdb_id, episodes }) = placement {
+                                if Some(*tmdb_id) == show_tmdb {
+                                    held_whole.extend(episodes);
+                                }
+                            }
+                        }
+                    }
                     // Every file a season folder shows, keyed `Season NN/<name>`, or for a canonical
                     // name `Season NN/<name without its extension>`: copies of an episode in other
                     // containers (`.avi` beside `.mkv`) are the same episode. A copy that collides
@@ -1138,6 +1186,17 @@ impl DebridVfs {
                                     (codes, mapped)
                                 }
                             };
+                            let goes_by = if codes.is_empty() {
+                                mapped.as_slice()
+                            } else {
+                                &codes[..]
+                            };
+                            if lost_hashes.contains(&lower_hash)
+                                && !goes_by.is_empty()
+                                && goes_by.iter().all(|ep| held_whole.contains(ep))
+                            {
+                                continue;
+                            }
                             // SP3 selection gate: a file is skipped only when EVERY episode it
                             // carries has a managed selection naming another present (hash,
                             // file_path). A multi-episode file (`S01E01E02`) is therefore kept
@@ -1157,10 +1216,16 @@ impl DebridVfs {
                             // A slot counts only while the file it names is placed on its episode
                             // (or is a fallback torrent's, which has no placement): one a writer
                             // left on a file a correction moved to another episode hides nothing.
+                            // Nor does one on a lost file while a whole torrent holds the episode.
                             if let Some(tmdb) = show_tmdb {
                                 let selected_elsewhere = |&(s, e): &(u32, u32)| {
                                     selection
                                         .get(&crate::store::episode_slot(tmdb, s, e))
+                                        .filter(|sel| {
+                                            !(held_whole.contains(&(s, e))
+                                                && lost_hashes
+                                                    .contains(&sel.hash.to_ascii_lowercase()))
+                                        })
                                         .is_some_and(|sel| {
                                             present_files
                                                 .get(&(
@@ -1529,6 +1594,8 @@ struct PlacedTorrent<'a> {
     placements: HashMap<&'a str, &'a Placement>,
     /// How the name of each placed file was read, by path.
     numberings: HashMap<&'a str, FileNumbering>,
+    /// Its listed files that are extras though their names carry episode codes ([`coded_extras`]).
+    extras: std::collections::HashSet<&'a str>,
     /// The titles it holds that a listed file is placed on or beside (rule 5).
     listed_titles: Vec<TitleRef>,
     /// The title of its largest listed file placed on a title it holds or beside one: its files
@@ -1571,10 +1638,14 @@ impl<'a> PlacedTorrent<'a> {
             .iter()
             .max_by_key(|&&(bytes, _)| bytes)
             .map(|&(_, title)| title);
+        let videos: Vec<&str> = (emittable_video_files(&shown.info).into_iter())
+            .map(|f| f.path.as_str())
+            .collect();
         PlacedTorrent {
             shown,
             placements,
             numberings,
+            extras: coded_extras(&videos).into_keys().collect(),
             listed_titles: listed.into_iter().map(|(_, title)| title).collect(),
             largest_placed_title,
         }
@@ -1664,19 +1735,32 @@ impl<'a> GroupMember<'a> {
         }
     }
 
+    /// Whether the folder shows a file of it placed as a film, or it is shown by its fallback,
+    /// which places none.
+    fn holds_a_film(self) -> bool {
+        self.files()
+            .any(|(_, _, placement)| matches!(placement, None | Some(Placement::Film { .. })))
+    }
+
     /// The video files the folder shows, in the order the debrid service lists them: the files
     /// placed on the title or beside it, and the files placed on nothing when the title is that of
     /// the torrent's largest placed file (rule 19). A file with no placement is not shown until the
     /// scan places it, and nor is a file whose name gives episodes TMDB does not have
     /// ([`FileNumbering::NotInTmdb`]): a player would take it for the episodes TMDB has under those
-    /// numbers. A torrent shown by its fallback gives every video file, with no placement.
+    /// numbers. Nor is an extra whose name carries the code of an episode another file has
+    /// ([`coded_extras`]), unless it is placed on a film or an episode, as a person can have it. A
+    /// torrent shown by its fallback gives every video file but such extras, with no placement.
     fn files(self) -> impl Iterator<Item = FolderFile<'a>> + 'a {
         let torrent = self.torrent;
         emittable_video_files_with_links(&torrent.shown.info).filter_map(move |(file, link)| {
+            let is_an_extra = torrent.extras.contains(file.path.as_str());
             let Some(title) = self.title else {
-                return Some((file, link, None));
+                return (!is_an_extra).then_some((file, link, None));
             };
             let placement = *torrent.placements.get(file.path.as_str())?;
+            if is_an_extra && matches!(placement, Placement::Nothing { .. }) {
+                return None;
+            }
             if self.numbering_of(&file.path) == FileNumbering::NotInTmdb {
                 return None;
             }
@@ -2114,7 +2198,8 @@ static EXCLUDED_PROMO_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Directory names that indicate extras/bonus content. Checked case-insensitively, for files with no
-/// episode code only (a real episode may be mis-foldered under one).
+/// episode code only (a real episode may be mis-foldered under one; [`coded_extras`] says when a
+/// coded file is an extra all the same).
 const EXCLUDED_DIRS: &[&str] = &[
     "extras",
     "bonus",
@@ -2223,6 +2308,57 @@ pub fn is_video_file(path: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether one of the directories of `path` is one of extras ([`EXCLUDED_DIRS`]). A video file in
+/// one is no file of the torrent's for [`is_video_file`], unless its name carries an episode code.
+/// Whether that makes it a copy of the episode is told by the torrent's other files
+/// ([`coded_extras`], `numbering::read`).
+pub(crate) fn in_extras_dir(path: &str) -> bool {
+    let mut components = path.rsplit('/');
+    components.next();
+    components.any(|dir| {
+        let dir = dir.to_ascii_lowercase();
+        EXCLUDED_DIRS.contains(&normalize_dir_component(&dir).as_ref())
+    })
+}
+
+/// The files of `paths`, a torrent's video files, that are extras though their names carry episode
+/// codes: each in a directory of extras ([`in_extras_dir`]), with a file outside such directories
+/// coded for every episode it names. Each comes with the outside file it is an extra of: of those
+/// coded for its first episode the one that shares the most of its outer folders, then the first.
+pub(crate) fn coded_extras<'a>(paths: &[&'a str]) -> HashMap<&'a str, &'a str> {
+    let mut extras = HashMap::new();
+    if !paths.iter().any(|path| in_extras_dir(path)) {
+        return extras;
+    }
+    let codes = |path: &str| parse_se_all(path.rsplit('/').next().unwrap_or(path));
+    let (inside, outside): (Vec<&str>, Vec<&str>) =
+        paths.iter().copied().partition(|path| in_extras_dir(path));
+    let mut coded_for: HashMap<(u32, u32), Vec<&str>> = HashMap::new();
+    for path in outside {
+        for episode in codes(path) {
+            coded_for.entry(episode).or_default().push(path);
+        }
+    }
+    for extra in inside {
+        let episodes = codes(extra);
+        if !episodes.iter().all(|ep| coded_for.contains_key(ep)) {
+            continue;
+        }
+        let shared = |path: &str| {
+            let folders = path.split('/').zip(extra.split('/'));
+            folders.take_while(|(a, b)| a == b).count()
+        };
+        let of = episodes.first().and_then(|ep| {
+            let files = coded_for[ep].iter().copied().rev();
+            files.max_by_key(|path| shared(path))
+        });
+        if let Some(of) = of {
+            extras.insert(extra, of);
+        }
+    }
+    extras
 }
 
 /// Collapse `.`/`_`/`-`/space runs in a directory component to single spaces so scene-style names
@@ -4291,6 +4427,50 @@ mod tests {
             &corrected(&[]),
         );
         assert_eq!(names_in(&vfs, &season), [RENUMBERED, SAME]);
+    }
+
+    /// An extra with the code of an episode the torrent holds in another file is in the tree under
+    /// neither naming, whether the torrent is placed or shown by its fallback. One a person placed
+    /// on an episode is, and so is an episode only the extras folder holds.
+    #[test]
+    fn an_extra_of_an_episode_the_torrent_holds_is_not_served() {
+        const OWN: &str = "S1/Show.S01E01.mkv";
+        const EXTRA: &str = "S1/Extras/Animatics - S01E01.mkv";
+        const ALONE: &str = "S1/Extras/Show.S01E02.mkv";
+        let aside = beside(EXTRA, GB, MediaKind::Series, 1396);
+        let placed = |extra| {
+            let files = vec![
+                episode_file(OWN, GB, 1396, &[(1, 1)]),
+                extra,
+                episode_file(ALONE, GB, 1396, &[(1, 2)]),
+            ];
+            placed_torrent(vec![breaking_bad()], files)
+        };
+        let by_a_person = episode_file(EXTRA, GB, 1396, &[(1, 5)]);
+        let fallback = ShownTorrent {
+            placed: Placed {
+                titles: vec![],
+                files: vec![],
+            },
+            ..placed(aside.clone())
+        };
+        for names in BOTH_NAMINGS {
+            for (torrent, files) in [
+                (placed(aside.clone()), 2),
+                (fallback.clone(), 2),
+                (placed(by_a_person.clone()), 3),
+            ] {
+                let vfs = DebridVfs::build_corrected(
+                    vec![torrent],
+                    &SelectionMap::new(),
+                    names,
+                    &corrected(&[EXTRA]),
+                );
+                let shown = super::test_support::season_file_names(&vfs, "Season 01");
+                assert_eq!(shown.len(), files, "{names:?}: {shown:?}");
+                assert!(!shown.iter().any(|name| name.starts_with("Animatics")));
+            }
+        }
     }
 
     /// Rule 14 of the re-match design: a corrected file whose name gives no episode goes in the
@@ -7335,6 +7515,104 @@ mod selection_tests {
     }
 
     const SKYFALL_FOLDER: &str = "Movies/Skyfall [tmdbid-37724]";
+
+    /// The tree of `torrents` under original names, those of the ids `lost` lost at the debrid
+    /// service.
+    fn with_lost(torrents: Vec<ShownTorrent>, slots: &SelectionMap, lost: &[&str]) -> DebridVfs {
+        let lost = lost.iter().map(|id| id.to_string()).collect();
+        let none = std::collections::HashSet::new();
+        DebridVfs::build_served(torrents, slots, EpisodeNames::Original, &none, &lost)
+    }
+
+    /// A film is served from any whole torrent before a lost one, though the slot names the lost
+    /// one or it is larger. With no whole copy the lost one the slot names stays in the tree.
+    #[test]
+    fn a_lost_torrent_serves_a_film_only_while_no_whole_one_holds_it() {
+        let on_the_set = skyfall_slot("h_set", SKYFALL);
+        for slots in [on_the_set.clone(), SelectionMap::new()] {
+            for (lost, serves) in [
+                (&["set"][..], "h_single"),
+                (&[], "h_set"),
+                (&["set", "single"], "h_set"),
+            ] {
+                let torrents = vec![single_skyfall(5 * GB), bond_set()];
+                let vfs = with_lost(torrents, &slots, lost);
+                let served = hashes_in(&vfs, SKYFALL_FOLDER);
+                assert!(served.iter().all(|hash| hash == serves), "{served:?}");
+                assert!(!served.is_empty(), "{lost:?}");
+            }
+        }
+        // A whole torrent with only an extra of the film does not stand in for its copy.
+        let mut extra = single_skyfall(5 * GB);
+        let file = &mut extra.placed.files[0];
+        *file = beside(&file.path.clone(), file.bytes, MediaKind::Movie, 37724);
+        let vfs = with_lost(vec![extra, bond_set()], &on_the_set, &["set"]);
+        assert!(hashes_in(&vfs, SKYFALL_FOLDER).contains(&"h_set".into()));
+    }
+
+    /// An episode is shown from the whole copies that hold it, whatever its slot names. A lost
+    /// file stays while an episode it carries is in no whole torrent, and serves by its slot again
+    /// once it is not lost.
+    #[test]
+    fn a_lost_file_is_shown_only_for_an_episode_no_whole_torrent_holds() {
+        let holding = |id: &str, files: &[(&str, &[(u32, u32)])]| {
+            let listed: Vec<(&str, u64)> = files.iter().map(|(path, _)| (*path, GB)).collect();
+            let placed = files.iter();
+            ShownTorrent {
+                info: torrent_of(id, &format!("h_{id}"), &listed),
+                placed: Placed {
+                    titles: vec![show(1396, "Breaking Bad", "2008")],
+                    files: placed
+                        .map(|(path, episodes)| episode_file(path, GB, 1396, episodes))
+                        .collect(),
+                },
+                fallback: movie_meta(1396),
+            }
+        };
+        let torrents = || {
+            vec![
+                holding(
+                    "pack",
+                    &[
+                        ("Pack.S01E01.mkv", &[(1, 1)]),
+                        ("Pack.S01E02.mkv", &[(1, 2)]),
+                        ("Pack.S01E03E04.mkv", &[(1, 3), (1, 4)]),
+                    ],
+                ),
+                holding("one", &[("One.S01E01.mkv", &[(1, 1)])]),
+                holding("three", &[("Three.S01E03.mkv", &[(1, 3)])]),
+            ]
+        };
+        let slot = |episode, path: &str| {
+            let entry = SelectionEntry {
+                hash: "H_PACK".into(),
+                file_path: path.into(),
+            };
+            (episode_slot(1396, 1, episode), entry)
+        };
+        let slots = SelectionMap::from([
+            slot(1, "Pack.S01E01.mkv"),
+            slot(2, "Pack.S01E02.mkv"),
+            slot(3, "Pack.S01E03E04.mkv"),
+            slot(4, "Pack.S01E03E04.mkv"),
+        ]);
+        let shown = |lost: &[&str]| {
+            let vfs = with_lost(torrents(), &slots, lost);
+            season_file_names(&vfs, "Season 01")
+        };
+        let whole = ["Pack.S01E01.mkv", "Pack.S01E02.mkv", "Pack.S01E03E04.mkv"];
+        assert_eq!(shown(&[]), whole);
+        assert_eq!(
+            shown(&["pack"]),
+            [
+                "One.S01E01.mkv",
+                "Pack.S01E02.mkv",
+                "Pack.S01E03E04.mkv",
+                "Three.S01E03.mkv"
+            ]
+        );
+        assert_eq!(shown(&["pack", "one", "three"]), whole);
+    }
 
     /// Rule 17: the film's slot names by hash the torrent its folder serves, a set or a single
     /// copy, though the other is larger.

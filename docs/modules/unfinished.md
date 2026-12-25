@@ -33,6 +33,8 @@ The run goes on while the id it keeps is one of theirs, and a new run takes the 
 `observe` gives up a copy whose run started `STALL_TIMEOUT_SECS` or more before now (`acquire.md`).
 `is_unfinished(hash)` says whether the last listing noted showed the torrent not complete, stuck or moving.
 The pages' shared model reads it to give each copy its standing, so a settled copy whose torrent it names is on its way and not one to watch (rules 7 and 8, `ui.md`).
+`lost_ids()` gives the ids of the torrents that listing showed lost, and none until a listing is noted (`the_lost_torrents_are_those_of_the_last_listing`).
+The tree's build reads it to serve a whole copy before a lost one (`vfs.md`), and the pages' shared model to name the copy the library plays.
 `clear()` forgets everything, the unwritten changes below included; `AcquisitionEngine::forget_account` calls it at a switch to another debrid account.
 
 ## What is stored

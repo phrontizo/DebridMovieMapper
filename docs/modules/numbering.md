@@ -60,6 +60,9 @@ The upgrade engine looks for no pack of a season for which it is false (`upgrade
 
 `read` takes a show's video files and reads all of them in one numbering.
 A file's numbers are the codes in its name (`vfs::parse_se_all`), or the one `vfs::codeless_episode_files` maps it to.
+A coded file in a directory of extras (`vfs::in_extras_dir`) has only the numbers no file outside such a directory is coded for, among the files read and those of its own name group (`a_file_among_extras_has_only_the_episodes_no_other_file_is_coded_for`).
+So `Extras/Animatics - S01E01 Pilot.mkv` is no copy of the pilot beside `Show S01E01.mkv`, and an episode in the wrong folder still is one.
+The names alone decide this, so where a person moved the show's own file to another episode, a new reading does not leave the first one to an extra.
 The first of these that applies says whose numbers they are:
 
 1. The show has no translation: TMDB's.

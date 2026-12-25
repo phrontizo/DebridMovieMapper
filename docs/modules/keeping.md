@@ -38,6 +38,7 @@ This is the price of not trusting one listing: naming an absent set to the list 
 
 `protected` says whether dedup and an upgrade's prune leave a torrent alone, of three kinds.
 One is rule 31's: a torrent added directly that holds a file DMM could not place (`TorrentRecord::holds_unplaced_file`), a file placed on nothing or a show's file that maps to no episode.
+An extra with the code of an episode the torrent holds in another file is no such file (`torrents.md`).
 A smaller file of a film beside the film's copy does not protect it, a torrent DMM fetched is never protected by this kind, and the list rule still removes such a torrent unless it is also a set DMM could not split.
 The second is a set DMM could not split, which the list rule never removes either.
 A torrent can be both, such as one placing split into a film and a file of feature length that it searched for and found nothing: the list rule does not remove it.
