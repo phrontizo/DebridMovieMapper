@@ -702,6 +702,10 @@ impl FileLanguages {
         ]
         .map(points::kind_words);
         let from = self.judged.kinds_from(hash, file);
+        // Of a file with no sound track the page says "No sound." already, so the line says neither
+        // that its sound is still to be read nor that it states none. The last two parts are the
+        // sound and the channels.
+        let silent = self.has_no_sound(file);
         let mut words = points::part_words(&parts, from.sound_unread);
         if let Some(AKind::Channels(channels)) = parts[5].0 {
             words[5] = super::releases::channels_in_a_line(channels);
@@ -709,6 +713,7 @@ impl FileLanguages {
         let kinds: Vec<String> = words
             .into_iter()
             .enumerate()
+            .filter(|(i, _)| !(silent && *i >= 4 && parts[*i].0.is_none()))
             .map(|(i, words)| {
                 let unnamed = [" not stated", " not known", " not read yet"];
                 let unnamed = unnamed.iter().any(|end| words.ends_with(end));
@@ -737,7 +742,7 @@ impl FileLanguages {
         if let Some(by_name) = by_name {
             line += &format!(" {by_name}");
         }
-        if from.names_an_unread_sound() {
+        if from.names_an_unread_sound() && !silent {
             line += &format!(" {}", super::releases::SOUND_UNREAD);
         }
         if let Some(track) = self.track_line(hash, file).filter(|_| !from.sound_unread) {
@@ -747,6 +752,15 @@ impl FileLanguages {
             line += &format!(" You ruled out this kind: {}.", points::kind_words(kind));
         }
         Some(line)
+    }
+
+    /// Whether DMM read the tracks of `file` and none of them is a sound track.
+    fn has_no_sound(&self, file: &FileRecord) -> bool {
+        let reading = self.readings.get(&file.path).and_then(Option::as_ref);
+        reading.is_some_and(|reading| {
+            let mut tracks = reading.tracks.iter();
+            !reading.tracks.is_empty() && !tracks.any(|t| t.kind == TrackKind::Audio)
+        })
     }
 
     /// Which sound track `file` of the copy `hash` counts by (rule 38 of the points design), by its
@@ -4455,6 +4469,42 @@ mod tests {
                 }
                 assert_wording(&body);
             }
+        }
+
+        /// A file known to have no sound track says "No sound." and nothing more of a sound: not that
+        /// one is still to be read, while the file waits for its second read, nor that it states
+        /// none. A sound its name gives has points, so the line still shows it as the name's.
+        #[tokio::test]
+        async fn a_file_with_no_sound_track_says_only_that() {
+            const ROW: &str = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Subtitle","language":"eng"}],"video":{"codec":"H264","picture":"Sdr","width":0,"height":0}}"#;
+            let read = crate::probe::Probed {
+                tracks: crate::languages::fixtures::mkv(&[], &["eng"]),
+                video: crate::probe::Video {
+                    codec: Some(crate::points::Codec::H264),
+                    picture: Some(crate::points::Picture::Sdr),
+                    ..Default::default()
+                },
+            };
+            const UNNAMED: &str = "1080p, BluRay, H.264, SDR: 1,140 points.";
+            const NAMED: &str = "1080p, BluRay, H.264, SDR, DTS, 5.1: 1,140 points. Its sound and \
+                                 channels by its name only.";
+            let cases = [
+                ("Pack/One.S01E01.mkv", UNNAMED, None),
+                ("Pack/Two.S01E02.DTS.5.1.mkv", NAMED, None),
+                ("Pack/Three.S01E03.mkv", UNNAMED, Some(read.clone())),
+                ("Pack/Four.S01E04.DTS.5.1.mkv", NAMED, Some(read)),
+            ];
+            let files = cases
+                .each_ref()
+                .map(|(path, _, read)| (*path, bluray(), read.clone()));
+            let rows = [(cases[0].0, ROW), (cases[1].0, ROW)];
+            let body = scored_pack_with_rows(&files, |_| {}, &rows).await;
+            for (path, said, _) in &cases {
+                assert_eq!(kinds_of(&body, path).as_deref(), Some(*said), "{path}");
+            }
+            let none = body.matches("No sound. Subtitles: English.").count();
+            assert_eq!(none, cases.len(), "{body}");
+            assert_wording(&body);
         }
 
         /// `said`, the line of a file whose sound neither it nor its names state, given without that.

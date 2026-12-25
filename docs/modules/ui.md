@@ -584,7 +584,9 @@ A file that is not read yet is in the first two rows by its names, and it moves 
 The planners are therefore asked a second time with each such file taken as read, of the kinds its names give and with languages that pass (`languages::Judged::once_read`), and the sentence on these files says what that adds (ruling 64, `the_unread_files_say_what_they_can_add`).
 That is a number at most, since a file can turn out to be something else.
 Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
-Where the new points put a kind of the sound or the channels on "Never", it goes on that DMM can find such copies as it reads the files and replaces those (`Preview::can_find_ruled_out`).
+Where the new points put a kind of the sound or the channels on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
+A file whose name gives a kind on "Never" is not counted there, since the first line has it already, and beside such files the sentence says "more copies" (`a_file_its_name_rules_out_is_said_once`).
+It then says what DMM does with them as the first line does, by what the upgrade engine may replace: "and replaces those when it finds a release you allow", "and replaces up to 2 of those …", or "and leaves those as they are", as for a title that is leaving (`a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do`).
 
 What the upgrade engine may replace is its own answer (`upgrade::RuledOutCopies`, `upgrade.md`), without the copies that are duplicates, which go or stay but are not fetched anew (ruling 66, `a_ruled_out_copy_is_promised_only_what_the_engine_may_do`).
 Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
@@ -1295,6 +1297,7 @@ The file is weighed as the planners weigh it: `languages::Judged::as_judged` put
 A file that states one of the two while its name alone gives the other says "Its picture by its name only." or "Its codec by its name only.", and one whose image gave the resolution and nothing else "Its codec and picture by its name only.".
 The sound and the channels join that list, "Its sound and channels by its name only." (rule 42, `a_file_says_its_sound_and_its_channels`).
 A file an older build read, without its sound, reads "sound not read yet, channels not read yet", and where its name gives them "DMM has not read the format of its sound yet." follows that sentence (`a_file_not_read_for_its_sound_says_so`).
+A file whose tracks were read and hold no sound says "No sound." in the line above, so this one leaves the sound and the channels out; where its name gives them they have points, and the line shows them as the name's (`a_file_with_no_sound_track_says_only_that`).
 A file with two sound tracks or more says which one counts, by its language: "DMM counts its English sound track.", "DMM counts one of its English sound tracks." or "DMM counts its sound track that states no language." (`copy::FileLanguages::track_line`, rule 38).
 A file read as HDR10 and named HDR10+ says the sentence a title's releases say, "From the file itself, but the plus of HDR10+ from its name only.", or "From the file itself, but its codec and the plus of HDR10+ from its name only." (rule 14, `a_file_read_as_hdr10_and_named_hdr10_plus_says_where_the_plus_is_from`).
 "You ruled out this kind: Dolby Vision only." follows for a file of a kind marked "Never", with the first such kind (`a_ruled_out_file_says_so`).

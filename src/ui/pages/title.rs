@@ -1116,11 +1116,12 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
 /// when the torrent holds more than one title (ruling 10 of the plan); then, once it is in
 /// (`Verified`), how the torrent came to hold it (rule 58), or, while it is on its way, that it is
 /// being fetched. `standing` is the copy's, as its title's card counts it; one whose files are lost
-/// is not on its way, and says how it came. `progress` is the percentage the fetch engine's last scan saw
-/// it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in brackets
-/// while it is below 100: "being fetched (42%)". `name_of` names a title as its card does. How the
-/// copy came, or that it is being fetched, is the last part, so that an admin's page can say in
-/// its place how far a pick of the copy has got ([`HeldLine::text`]); the parts are joined by " · ".
+/// is not on its way, and says how it came. `progress` is the percentage the fetch engine's last
+/// scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in
+/// brackets while it is below 100: "being fetched (42%)". `name_of` names a title as its card does.
+/// How the copy came, or that it is being fetched, is the last part, so that an admin's page can
+/// say in its place how far a pick of the copy has got ([`HeldLine::text`]); the parts are joined
+/// by " · ".
 fn copy_parts(
     title: &TitleKey,
     episodes: &[(u32, u32)],

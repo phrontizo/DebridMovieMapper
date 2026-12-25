@@ -259,9 +259,13 @@ struct Preview {
     by_name_only: usize,
     /// How many of those wait for their sound alone.
     for_the_sound: usize,
-    /// One of the kinds of sound or channels the new points put on "Never" can turn up as those
-    /// files are read, which no count above tells.
-    can_find_ruled_out: bool,
+    /// How many of the files not read yet can turn out to be of a kind the new points put on "Never",
+    /// though their names do not say so. A file whose names do is ruled out already.
+    can_be_ruled_out: usize,
+    /// How many of those the upgrade engine may replace then; 0 while it is off.
+    can_be_replaced: usize,
+    /// One of those can go as a duplicate, so they are not all left as they are.
+    one_can_go: bool,
     /// How many more titles can be played from another copy once those files are read, if each is
     /// what its names say (ruling 64).
     more_titles: usize,
@@ -527,8 +531,9 @@ impl Affected {
     /// Whether it does something `other` does not, both judged on one library and `other` under
     /// settings with the upgrade engine as `engine_was_on` says.
     fn reaches_more_than(&self, other: &Affected, engine_on: bool, engine_was_on: bool) -> bool {
-        let by_the_engine =
-            self.counts.changes_a_copy() || self.counts.more_win || self.counts.can_find_ruled_out;
+        let by_the_engine = self.counts.changes_a_copy()
+            || self.counts.more_win
+            || self.counts.can_be_ruled_out > 0;
         !self.titles.is_subset(&other.titles)
             || !self.duplicates.is_subset(&other.duplicates)
             || !self.replaceable.is_subset(&other.replaceable)
@@ -553,6 +558,7 @@ fn affected(
     let mut counts = Preview::default();
     let mut copies = 0;
     let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord)> = Vec::new();
+    let mut not_told: Vec<(&str, &TorrentRecord, FileRecord)> = Vec::new();
     // The points say which sound track of a file counts, and whether a file waits to be read for
     // its sound, so the library is judged under each of the two.
     let under = |tables: &DecidedTables, prefs: &QualityPrefs| {
@@ -596,6 +602,8 @@ fn affected(
             counts.for_the_sound += usize::from(unread && for_the_sound);
             if change.ruled_out {
                 ruled_out.push((hash, rec, file.clone()));
+            } else if unread && !change.on_never {
+                not_told.push((hash, rec, file.clone()));
             }
         }
     }
@@ -603,7 +611,10 @@ fn affected(
     counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
     // A file that waits to be read for anything has not been read for its sound.
     let waits = counts.by_name_only > 0;
-    counts.can_find_ruled_out = waits && old.points.rules_out_another_sound(&new.points);
+    if !old.points.rules_out_another_sound(&new.points) {
+        not_told.clear();
+    }
+    counts.can_be_ruled_out = not_told.len();
     let sound_is_open = waits && old.points.asks_more_of_the_sound(&new.points);
 
     let plan = |tables: &DecidedTables, tables_then: &DecidedTables| {
@@ -622,10 +633,12 @@ fn affected(
     // A duplicate goes, or stays beside the copy that serves, and nothing is fetched in its place.
     let redundant: HashSet<&String> = now.redundant.union(&once_read.redundant).collect();
     let is_redundant = |hash: &str| redundant.contains(&hash.to_ascii_lowercase());
-    counts.one_goes =
-        library.remove_duplicates && ruled_out.iter().any(|(hash, ..)| is_redundant(hash));
+    let one_goes = |copies: &[(&str, &TorrentRecord, FileRecord)]| {
+        library.remove_duplicates && copies.iter().any(|(hash, ..)| is_redundant(hash))
+    };
+    (counts.one_goes, counts.one_can_go) = (one_goes(&ruled_out), one_goes(&not_told));
     let mut replaceable = BTreeSet::new();
-    if library.engine_on && !ruled_out.is_empty() {
+    if library.engine_on && !(ruled_out.is_empty() && not_told.is_empty()) {
         let engine = RuledOutCopies::of(
             records,
             (&library.on_a_list, &library.leaving),
@@ -633,11 +646,12 @@ fn affected(
             &once_read_then,
             (library.slots_after(&once_read), library.present()),
         );
-        for (hash, rec, file) in &ruled_out {
-            if !is_redundant(hash) && engine.may_replace(hash, rec, file) {
-                replaceable.insert((hash.to_string(), file.path.clone()));
-            }
-        }
+        let may_replace = |(hash, rec, file): &&(&str, &TorrentRecord, FileRecord)| {
+            !is_redundant(hash) && engine.may_replace(hash, rec, file)
+        };
+        let of_these = ruled_out.iter().filter(may_replace);
+        replaceable.extend(of_these.map(|(hash, _, file)| (hash.to_string(), file.path.clone())));
+        counts.can_be_replaced = not_told.iter().filter(may_replace).count();
     }
     counts.replaceable = replaceable.len();
 
@@ -841,15 +855,24 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
             " Until DMM reads {them}, nothing in the library is replaced or deleted for {whose} \
              points."
         );
-        if p.can_find_ruled_out {
-            line += of(
-                n,
-                " DMM can then find that it is of a kind you rule out",
-                " DMM can then find copies of a kind you rule out among them",
-            );
-            if engine_on {
-                let those = of(n, "it", "those");
-                line += &format!(", and replaces {those} when it finds a release you allow");
+        if p.can_be_ruled_out > 0 {
+            line += match (n, p.ruled_out) {
+                (1, _) => " DMM can then find that it is of a kind you rule out",
+                (_, 0) => " DMM can then find copies of a kind you rule out among them",
+                // The first line counts those the names tell.
+                _ => " DMM can then find more copies of a kind you rule out among them",
+            };
+            let those = of(n, "it", "those");
+            if engine_on && p.can_be_replaced > 0 {
+                let which = if p.can_be_replaced == p.can_be_ruled_out {
+                    those.to_string()
+                } else {
+                    format!("up to {} of those", p.can_be_replaced)
+                };
+                line += &format!(", and replaces {which} when it finds a release you allow");
+            } else if engine_on && !p.one_can_go {
+                let are = of(n, "it is", "they are");
+                line += &format!(", and leaves {those} as {are}");
             }
             line += ".";
         }
@@ -2179,6 +2202,80 @@ mod tests {
         }
     }
 
+    /// A film's copy that 99f926c read, so not for its sound.
+    async fn put_film_unheard(f: &Fixture, id: u64, held: Held<'_>) {
+        put_film(f, id, held).await;
+        let key = format!("{}|/{}/{}", held.hash, held.hash, held.name);
+        f.store
+            .put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
+    }
+
+    /// A file counted as a ruled-out copy by its name is not said again among those DMM can find to
+    /// be one once it reads them. Beside such a file, the others are "more" copies.
+    #[tokio::test]
+    async fn a_file_its_name_rules_out_is_said_once() {
+        let named = Held {
+            name: "Film.1080p.BluRay.DTS.5.1.x264.mkv",
+            ..COPY
+        };
+        let f = fixture().await;
+        put_film_unheard(&f, 1, named).await;
+        let never_dts = [("never_dts", "on")];
+        let ruled_out =
+            "1 copy is of a kind you rule out. DMM replaces it when it finds a release you allow.";
+        assert_eq!(
+            asked(&f, &never_dts).await.expect("a question"),
+            [
+                ruled_out,
+                "1 file has not been read for its sound yet, so its sound is counted by its name. \
+                 Until DMM reads it, nothing in the library is replaced or deleted for its points.",
+            ]
+        );
+        put_film_unheard(&f, 2, Held { hash: "a2", ..COPY }).await;
+        assert_eq!(
+            asked(&f, &never_dts).await.expect("a question"),
+            [
+                ruled_out,
+                "2 files have not been read for their sound yet, so their sound is counted by \
+                 their names. Until DMM reads them, nothing in the library is replaced or deleted \
+                 for their points. DMM can then find more copies of a kind you rule out among \
+                 them, and replaces those when it finds a release you allow.",
+            ]
+        );
+    }
+
+    /// The copies DMM can find to be of a ruled-out kind as it reads them are promised only what the
+    /// upgrade engine may do, as those the names tell are: a title that is leaving is left.
+    #[tokio::test]
+    async fn a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do() {
+        let f = fixture().await;
+        put_film_unheard(&f, 1, COPY).await;
+        let leaving = vec![(crate::vfs::MediaType::Movie, 1)];
+        let now = crate::now_unix_secs();
+        f.store.set_leaving_if_unlisted(leaving, now).await.unwrap();
+        let never_mono = [("never_mono", "on")];
+        assert_eq!(
+            asked(&f, &never_mono).await.expect("a question"),
+            [
+                "1 file has not been read for its sound yet, so its sound is counted by its name. \
+                 Until DMM reads it, nothing in the library is replaced or deleted for its points. \
+                 DMM can then find that it is of a kind you rule out, and leaves it as it is.",
+            ]
+        );
+        for (id, hash) in [(2, "a2"), (3, "a3")] {
+            put_film_unheard(&f, id, Held { hash, ..COPY }).await;
+        }
+        assert_eq!(
+            asked(&f, &never_mono).await.expect("a question"),
+            [
+                "3 files have not been read for their sound yet, so their sound is counted by \
+                 their names. Until DMM reads them, nothing in the library is replaced or deleted \
+                 for their points. DMM can then find copies of a kind you rule out among them, and \
+                 replaces up to 2 of those when it finds a release you allow.",
+            ]
+        );
+    }
+
     /// Rule 43: a form 99f926c drew, left open over the update, has no field of the sound and the
     /// fingerprint of points without it. It is refused as drawn before another save, confirmed or
     /// not, so it does not put the sound back to 0.
@@ -2228,7 +2325,9 @@ mod tests {
             duplicates: 1,
             by_name_only: 1,
             for_the_sound: 0,
-            can_find_ruled_out: false,
+            can_be_ruled_out: 0,
+            can_be_replaced: 0,
+            one_can_go: false,
             more_titles: 1,
             more_duplicates: 1,
         };
@@ -2258,7 +2357,9 @@ mod tests {
             duplicates: 4,
             by_name_only: 210,
             for_the_sound: 0,
-            can_find_ruled_out: false,
+            can_be_ruled_out: 0,
+            can_be_replaced: 0,
+            one_can_go: false,
             more_titles: 12,
             more_duplicates: 40,
         };
@@ -2325,7 +2426,8 @@ mod tests {
             let p = Preview {
                 by_name_only,
                 for_the_sound,
-                can_find_ruled_out: true,
+                can_be_ruled_out: 8,
+                can_be_replaced: 8,
                 ..Preview::default()
             };
             assert_eq!(counts_said(&p, true), [says]);

@@ -967,6 +967,8 @@ pub(crate) fn shown_parts(q: &QualitySummary, points: &Points) -> (Parts, Option
 pub struct Revalued {
     /// The new points rule its kind out and the old ones do not.
     pub ruled_out: bool,
+    /// The new points rule its kind out, whatever the old ones do.
+    pub on_never: bool,
     /// Its points under the new set against those under the old one: `Less` when it loses some.
     pub points: std::cmp::Ordering,
 }
@@ -980,8 +982,10 @@ pub fn revalued(
     (is, new): (Option<&QualitySummary>, &Points),
 ) -> Revalued {
     let [was, is] = [was, is].map(|q| q.map(QualitySummary::kinds).unwrap_or_default());
+    let on_never = new.ruled_out(&is).is_some();
     Revalued {
-        ruled_out: new.ruled_out(&is).is_some() && old.ruled_out(&was).is_none(),
+        ruled_out: on_never && old.ruled_out(&was).is_none(),
+        on_never,
         points: new.total(&is).cmp(&old.total(&was)),
     }
 }
@@ -2485,6 +2489,8 @@ mod tests {
         assert_eq!(says(Some(&remux), &old, &new), (true, Greater));
         assert_eq!(says(Some(&remux), &new, &old), (false, Less));
         assert_eq!(says(Some(&remux), &new, &new), (false, Equal));
+        let still = revalued((Some(&remux), &new), (Some(&remux), &new));
+        assert!(still.on_never, "ruled out before the change too");
         assert_eq!(says(Some(&q(1080, 6_000)), &old, &new), (false, Equal));
         assert_eq!(says(None, &old, &new), (false, Less));
 
