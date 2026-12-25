@@ -373,7 +373,7 @@ pub(super) async fn read_of_pack(
     let points = &app.config.acquisition.prefs.points;
     let is_read = |path: &String| {
         let reading = read.get(path).and_then(Option::as_ref);
-        reading.is_some_and(|reading| reading.is_read_for(points))
+        reading.is_some_and(|reading| reading.judges_a_staged_file(path, points))
     };
     let every_slot = files.in_slots.iter().all(|(_, path)| is_read(path));
     every_slot.then_some(read)

@@ -69,10 +69,18 @@ impl Reading {
         self.video.is_some() && (self.sound_read || !points.sound_matters())
     }
 
+    /// Whether this is enough to judge the file at `path` of a release the upgrade pass has staged:
+    /// it was read for all that `points` can judge it by ([`Self::is_read_for`]), and hides no
+    /// commentary, by which a dub could pass. The release is not in the library yet, so no copy
+    /// waits for the read of its file that is made where this is not enough.
+    pub(crate) fn judges_a_staged_file(&self, path: &str, points: &Points) -> bool {
+        self.is_read_for(points) && !self.may_hide_a_commentary(path)
+    }
+
     /// Whether the file at `path` was read before DMM read which of its sound tracks is a
     /// commentary, and can hold one: the probe finds one only in an MKV, and one sound track alone
-    /// is none. The job then reads it once more ([`files_to_see`]). Nothing waits for that read:
-    /// until then every sound track counts as a sound of the film.
+    /// is none. The job then reads it once more ([`files_to_see`]). No copy in the library waits
+    /// for that read: until then every sound track counts as a sound of the film.
     fn may_hide_a_commentary(&self, path: &str) -> bool {
         !self.commentary_read
             && Container::from_name(path) == Container::Mkv

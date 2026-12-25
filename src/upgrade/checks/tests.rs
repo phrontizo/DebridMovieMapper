@@ -255,6 +255,50 @@ async fn a_pack_read_before_is_read_again_only_for_a_sound_that_counts() {
     }
 }
 
+/// A pack read by the build before commentaries were read is read again before its swap where its
+/// files may hide one, whatever the points are. A dub that had passed by its English commentaries
+/// is then deleted and blacklisted, and the English singles stay. A pack in English is taken, and
+/// one that can no longer be read, or gives no answer, is staged no more often than any other.
+#[tokio::test]
+async fn a_staged_pack_does_not_pass_by_a_commentary_it_may_hide() {
+    let name = "1080p.BluRay";
+    let singles = ["hold", "hold2"];
+    let dub = Some(reading(&["rus", "eng commentary"], &["eng"]));
+    let film = Some(reading(&["eng", "eng commentary"], &["eng"]));
+    let no_tracks = Some(reading(&[], &[]));
+    // What was stored, what a read finds now, how many reads the first day and how many adds in
+    // five days that takes, and what the library then holds.
+    for (stored, found, reads, adds, holds) in [
+        (&["rus", "eng"][..], dub, 1, 1, &singles[..]),
+        (&["eng", "eng"], film.clone(), 2, 1, &["hnew"]),
+        (&["eng"], film, 0, 1, &["hnew"]),
+        (&["eng", "eng"], no_tracks, 1, 1, &singles),
+        (&["eng", "eng"], None, 1, 3, &singles),
+    ] {
+        let case = format!("{stored:?}, now {:?}", found.as_ref().map(|r| &r.tracks));
+        let is_a_dub = stored[0] == "rus";
+        let copies = vec![
+            single("hold", E1, q1080_web(), english()),
+            single("hold2", E2, q1080_web(), english()),
+        ];
+        let files = [(E1, found.clone()), (E2, found)];
+        let shelf = Shelf::with_slots(copies, vec![pack_offer("hnew", name, &files)]).await;
+        shelf.airs(&[E1, E2]);
+        for (s, e) in [E1, E2] {
+            let path = format!("S.S01.{name}/S.S{s:02}E{e:02}.{name}.mkv");
+            read_before_commentaries(&shelf.app.store, "hnew", &path, stored);
+        }
+        shelf.day().await;
+        assert_eq!(shelf.probed().len(), reads, "{case}");
+        for _ in 2..=5 {
+            shelf.day().await;
+        }
+        assert_eq!(shelf.added(), vec!["hnew"; adds], "{case}");
+        assert_eq!(shelf.holds().await, holds, "{case}");
+        assert_eq!(shelf.blacklisted("hnew").await, is_a_dub, "{case}");
+    }
+}
+
 /// Rule 17 where the search does not say what DMM read (ruling 31 of the points plan): the
 /// result names no file, so its resolution goes on being the one its name promises. A single at
 /// 1080p by its name whose file is named 720p is worth 15 points more than a 720p copy, for its

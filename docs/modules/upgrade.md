@@ -188,6 +188,7 @@ The title counts as visited, and the next pass looks at it again.
 A copy the same visit adopted is judged by what its check read (`judged_since`).
 While the points of the sound make a difference, a file read by a build that did not read the sound waits in the same way until it is read again, and with them at 0 nothing waits (rule 40, `a_copy_not_read_for_its_sound_waits_only_while_that_counts`).
 `Reading::is_read_for` decides it, here and for each file of a staged release: a pack whose files were read before is read again for its sound only while that counts (`a_pack_read_before_is_read_again_only_for_a_sound_that_counts`).
+Of a staged release `Reading::judges_a_staged_file` also asks that the reading hides no commentary (`languages.md`), whatever the points are, since the release is in no slot yet and no copy waits for the read.
 
 **A staged release is judged once more by its file** (rule 17 of the points design), at every staging site.
 Its check stores what it reads, and when the file then no longer improves on the copy it would replace, the release is deleted and not blacklisted (`worth_the_swap`, `a_staged_release_whose_file_scores_less_than_its_name_is_dropped`).
@@ -439,6 +440,7 @@ A file in no slot that fails has its reading stored and costs the pack nothing (
 When the scan gives such a file the slot of an episode it alone holds, the next visit searches for that file by itself, and nothing else changes.
 The first file in a slot has the title check as well.
 The visit of a show reads the stored readings once (`UpgradePass::readings_of`), and a file with a stored reading is judged by it and not read again, so a visit after one that was put off reads only the files left (`a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing`).
+A stored reading that may hide a commentary is not enough: its file is read once more, so a dub that had passed by its English commentary is deleted and blacklisted, and one that can no longer be read is remembered like any other pack (`a_staged_pack_does_not_pass_by_a_commentary_it_may_hide`).
 A reading is stored under the path the provider lists, which is the path the check looks up, on Real-Debrid and on TorBox alike (`a_pack_read_on_one_pass_is_not_read_again_on_the_next`).
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack, and the old copies keep their slots (`a_pack_with_one_russian_file_is_not_taken`).
 A file in a slot whose tracks cannot be parsed, or that holds no track, deletes the pack without blacklisting it (`a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted`, `a_pack_with_one_file_with_no_tracks_is_deleted_and_not_blacklisted`).

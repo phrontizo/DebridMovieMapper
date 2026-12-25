@@ -41,6 +41,7 @@ A file is never `Due` for its picture or its sound alone, so a fetched single co
 Then its languages are stored too, and it is judged by them like any other file.
 It also gives the files that may hide a commentary.
 Those hold back nothing, whatever the points are: until the read such a file counts by the reading it has, with every sound track as a sound of the film (`a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back`).
+A release the upgrade pass has only staged is not in the library, and such a reading does not pass it (`Reading::judges_a_staged_file`, `upgrade.md`).
 
 ## A decision to keep a file
 

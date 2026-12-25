@@ -439,9 +439,8 @@ pub(super) async fn worth_the_swap(
 }
 
 /// The quality of the file at `path` of a release of quality `release`, by what `read` holds of it
-/// and the sound track that counts under `wanted`, or `None` when that gives no reading of its
-/// picture, or none of its sound while that can make a difference
-/// ([`crate::languages::file_quality`] then calls it due).
+/// and the sound track that counts under `wanted`, or `None` when that holds no reading that is
+/// enough to judge it by ([`crate::languages::Reading::judges_a_staged_file`]).
 pub(super) fn quality_as_read(
     read: &ReadFiles,
     path: &str,
@@ -449,7 +448,7 @@ pub(super) fn quality_as_read(
     wanted: &crate::languages::Wanted<'_>,
 ) -> Option<QualitySummary> {
     let reading = read.get(path)?.as_ref();
-    let reading = reading.filter(|r| r.is_read_for(wanted.points()))?;
+    let reading = reading.filter(|r| r.judges_a_staged_file(path, wanted.points()))?;
     let file = crate::languages::file_quality(release, path, Some(reading), wanted);
     Some(file)
 }
@@ -589,11 +588,13 @@ pub(super) async fn check_staged_pack(
         let verdict = match checked_title {
             Err(fail) => Err(fail),
             // One read before DMM read the picture is read again, since the swap needs its kinds,
-            // and so is one from before the sound was read while that can make a difference.
+            // and so is one from before the sound was read while that can make a difference, and one
+            // that may hide a commentary, by which a dub would pass.
             Ok(()) => match stored
                 .and_then(|files| files.get(path)?.as_ref())
-                .filter(|reading| reading.is_read_for(&app.config.acquisition.prefs.points))
-            {
+                .filter(|reading| {
+                    reading.judges_a_staged_file(path, &app.config.acquisition.prefs.points)
+                }) {
                 Some(reading) => probe_verdict(stored_verdict(app, &reading.tracks, &req)),
                 None => {
                     let fresh = staged.fresh;

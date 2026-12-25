@@ -1697,6 +1697,17 @@ pub(super) fn read_before_the_sound(store: &Store, hash: &str, path: &str) {
     store.put_raw_row("file_languages", &format!("{hash}|{path}"), row.as_bytes());
 }
 
+/// Store what the build before commentaries were read stored of the file `path` of `hash`: sound
+/// tracks in these languages and English subtitles, none of them known to be a commentary.
+pub(super) fn read_before_commentaries(store: &Store, hash: &str, path: &str, sound: &[&str]) {
+    let before = Reading {
+        commentary_read: false,
+        ..reading(sound, &["eng"])
+    };
+    let row = serde_json::to_vec(&before).unwrap();
+    store.put_raw_row("file_languages", &format!("{hash}|{path}"), &row);
+}
+
 /// "Never" for the kinds `change` ticks, set long ago.
 pub(super) async fn rule_out(shelf: &Shelf, change: impl FnOnce(&mut crate::points::Points)) {
     shelf
