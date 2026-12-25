@@ -1328,7 +1328,9 @@ async fn read_library(
         crate::corrections::AllCorrections::default()
     });
     // The torrents the tree serves: a card must not name a copy the library does not play.
-    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    // It plays a lost one only while no whole one can.
+    let mut hidden = app.repair_manager.hidden_torrent_ids().await;
+    hidden.extend(unfinished.lost_ids());
     let served =
         crate::selection::servable_torrents(infos.values(), &hidden, &corrections.unreadable);
     let order =
@@ -4900,6 +4902,31 @@ mod tests {
             let cards = library_for(&l, &sam).await.cards();
             let detail = by_id(&cards, 1).detail.clone();
             assert_eq!(detail.as_deref(), Some(plays), "{hidden:?}");
+        }
+    }
+
+    /// A film whose slot names a copy the debrid service has lost plays from the whole one, so its
+    /// card names that.
+    #[tokio::test]
+    async fn a_card_names_the_whole_copy_in_place_of_a_lost_one() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        two_copies_of_a_film(&l.store, Case::LargestIsTheOther).await;
+        let bluray = crate::store::SelectionEntry {
+            hash: hash(1),
+            file_path: "Alpha.2010.1080p.BluRay/Alpha.2010.1080p.BluRay.mkv".into(),
+        };
+        let slot = crate::store::movie_slot(1);
+        l.store.put_selection(slot, bluray).await.unwrap();
+        for (lost, plays) in [(false, "1080p BluRay"), (true, "1080p WEB")] {
+            let listing = [1, 2].map(|n| crate::rd_client::Torrent {
+                lost: lost && n == 1,
+                ..listed_torrent(&hash(n), "downloaded", 100.0)
+            });
+            l.app.engine.unfinished().note_listing(&listing, 100);
+            let cards = library_for(&l, &sam).await.cards();
+            let detail = by_id(&cards, 1).detail.clone();
+            assert_eq!(detail.as_deref(), Some(plays), "lost: {lost}");
         }
     }
 

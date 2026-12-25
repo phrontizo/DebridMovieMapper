@@ -2473,6 +2473,67 @@ pub(crate) fn episodes_given_the_right_sound(
         .collect()
 }
 
+/// Have the slots of `selection` that name a torrent whose files the debrid service has lost
+/// (`lost`, by torrent id) name the copy that serves meanwhile, for the tree alone: nothing is
+/// stored, so a slot serves its own choice again once the files are back, and a pick keeps its
+/// mark. The copy is the one the repoint would give the film or episode a slot on, had it none
+/// ([`plan_missing_episode_slots`], [`plan_missing_film_slots`]), among the whole torrents of
+/// `served`, the ones the tree serves, also in the day after a changed setting. Where those plan
+/// none, because one whole copy is the only one, or none may take a slot, the slot stays as it is
+/// and the tree shows a whole copy before the lost one (`vfs`, `DebridVfs::build_served`). So it
+/// does while a table needed here cannot be read.
+pub(crate) async fn stand_in_for_lost(
+    store: &Store,
+    selection: &mut crate::vfs::SelectionMap,
+    served: &[crate::vfs::ShownTorrent],
+    lost: &HashSet<String>,
+    prefs: &crate::config::QualityPrefs,
+) {
+    let (gone, whole): (Vec<&TorrentInfo>, Vec<&TorrentInfo>) =
+        (served.iter().map(|shown| &shown.info)).partition(|info| lost.contains(&info.id));
+    let gone: HashSet<String> = (gone.iter())
+        .map(|info| info.hash.to_ascii_lowercase())
+        .collect();
+    let on_a_lost_copy: HashMap<String, SlotKey> = (selection.iter())
+        .filter(|(_, entry)| gone.contains(&entry.hash.to_ascii_lowercase()))
+        .filter_map(|(slot, _)| Some((slot.clone(), parse_slot(slot)?)))
+        .collect();
+    if on_a_lost_copy.is_empty() {
+        return;
+    }
+    let titles: HashSet<(bool, u64)> = (on_a_lost_copy.values())
+        .map(|key| (key.is_movie, key.tmdb))
+        .collect();
+    let of_the_titles = |record: &TorrentRecord| {
+        (record.titles.iter())
+            .any(|t| titles.contains(&(t.kind == crate::scraper::MediaKind::Movie, t.tmdb_id)))
+    };
+    let mut records = store.all_torrents().await;
+    records.retain(|(_, record)| of_the_titles(record));
+    let now = crate::now_unix_secs();
+    let mut tables = match DecidedTables::read(store, &records, prefs, now).await {
+        Ok(tables) => tables,
+        Err(e) => {
+            warn!("selection: what an admin decided could not be read ({e}); the tree shows any whole copy in place of a lost one");
+            return;
+        }
+    };
+    let others: Vec<(String, SelectionEntry)> = (selection.iter())
+        .filter(|(slot, _)| !on_a_lost_copy.contains_key(*slot))
+        .map(|(slot, entry)| (slot.clone(), entry.clone()))
+        .collect();
+    tables.know_slots(&others);
+    tables.settling = false;
+    let decided = tables.decided();
+    let films = plan_missing_film_slots(&records, &others, &whole, prefs, decided);
+    let episodes = plan_missing_episode_slots(&records, &others, &whole, prefs, decided);
+    for SlotCreation { slot, to } in films.into_iter().chain(episodes) {
+        if on_a_lost_copy.contains_key(&slot) {
+            selection.insert(slot, to);
+        }
+    }
+}
+
 /// Plan [`plan_missing_episode_slots`], [`plan_missing_film_slots`] and [`plan_selection_repoints`]
 /// over the current library ([`plan_slots`]) and, when the library is idle (a new or moved slot
 /// changes which file an episode shows, so it would cut off a stream of that episode), apply them.

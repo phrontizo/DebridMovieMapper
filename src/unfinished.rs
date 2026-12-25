@@ -59,6 +59,8 @@ struct Seen {
 #[derive(Debug, Default)]
 pub struct Unfinished {
     seen: std::sync::Mutex<HashMap<String, Seen>>,
+    /// The ids of the torrents that listing showed lost ([`Torrent::lost`]).
+    lost: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Changes whose write to the `stuck_since` table failed, to be written again.
     unwritten: std::sync::Mutex<Vec<StuckChange>>,
 }
@@ -107,6 +109,9 @@ impl Unfinished {
     /// progress, not stuck when either is moving or paused, and the same torrent as before when
     /// either has the id it had.
     pub(crate) fn note_listing(&self, torrents: &[Torrent], now: u64) -> Vec<StuckChange> {
+        *self.lost() = (torrents.iter().filter(|t| t.lost))
+            .map(|t| t.id.clone())
+            .collect();
         let mut listed: Vec<(String, Listed)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for t in torrents.iter().filter(|t| !t.hash.is_empty()) {
@@ -219,6 +224,18 @@ impl Unfinished {
         self.seen().contains_key(hash.to_ascii_lowercase().as_str())
     }
 
+    /// The ids of the torrents whose files the debrid service has lost, by the last listing noted;
+    /// none until one is.
+    pub(crate) fn lost_ids(&self) -> std::collections::HashSet<String> {
+        self.lost().clone()
+    }
+
+    fn lost(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Keep `changes`, whose write failed, behind any changes already kept, to be written again
     /// ([`Self::take_unwritten`]). Only each hash's last change is kept, in the order the changes
     /// came: the table's row of a hash depends only on its last change, so writing what is kept
@@ -252,6 +269,7 @@ impl Unfinished {
     /// account.
     pub(crate) fn clear(&self) {
         self.seen().clear();
+        self.lost().clear();
         self.unwritten().clear();
     }
 }
@@ -409,6 +427,23 @@ mod tests {
         let u = Unfinished::new();
         u.note_listing(&[t("a", "unpaused", 40.0, Some(0), Some(0))], 1000);
         assert_eq!(u.stuck_since("a"), Some(1000));
+    }
+
+    #[test]
+    fn the_lost_torrents_are_those_of_the_last_listing() {
+        let unfinished = Unfinished::new();
+        let mut torrent = t("a", "downloaded", 100.0, None, None);
+        assert!(unfinished.lost_ids().is_empty());
+        torrent.lost = true;
+        unfinished.note_listing(std::slice::from_ref(&torrent), 1);
+        assert_eq!(unfinished.lost_ids(), ["id-a".to_string()].into());
+        torrent.lost = false;
+        unfinished.note_listing(std::slice::from_ref(&torrent), 2);
+        assert!(unfinished.lost_ids().is_empty());
+        torrent.lost = true;
+        unfinished.note_listing(&[torrent], 3);
+        unfinished.clear();
+        assert!(unfinished.lost_ids().is_empty());
     }
 
     /// A finished torrent whose files the debrid service has lost is stuck from the first listing

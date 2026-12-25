@@ -2147,7 +2147,8 @@ async fn scan_tick(
     // behind an engine-acquired BluRay pack, which gets no slot of its own) is repointed
     // to it, and an episode two such copies hold with no slot at all gets one on the
     // better copy. Idle-gated; the VFS shows the change on the next tick. No slot moves onto a copy
-    // whose files the debrid service has lost.
+    // whose files the debrid service has lost. One already on such a copy stays, a pick's mark with
+    // it, and the tree serves a whole copy meanwhile (`selection::stand_in_for_lost`).
     let lost = torrents.iter().filter(|t| t.lost).map(|t| t.id.clone());
     let not_served: std::collections::HashSet<String> =
         hidden_ids.iter().cloned().chain(lost).collect();
@@ -2413,7 +2414,8 @@ pub(crate) async fn empty_vfs(app: &AppState) {
 }
 
 /// Build the VFS from `current_data`, each torrent with its placements (less the torrents a repair
-/// hides) and with the files `corrections` name ([`corrected_files`]), and swap it in, recording
+/// hides) and with the files `corrections` name ([`corrected_files`]), any whole copy before one
+/// whose files the last listing showed lost ([`DebridVfs::build_served`]), and swap it in, recording
 /// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
 /// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
 /// and the previous tree was kept.
@@ -2429,14 +2431,19 @@ async fn update_vfs(
     let filtered = served_torrents(current_data, &hidden_ids, corrections);
     let corrected = corrected_files(&filtered, corrections);
     // SP3: resolve the live-selection map so build() shows the managed release per slot.
-    let selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
+    let mut selection: crate::vfs::SelectionMap = store.all_selection().await.into_iter().collect();
+    // A copy whose files the debrid service has lost gives way to any whole one, in the tree alone.
+    let lost = app.engine.unfinished().lost_ids();
+    let config = app.config.get();
+    let prefs = &config.acquisition.prefs;
+    crate::selection::stand_in_for_lost(store, &mut selection, &filtered, &lost, prefs).await;
     // Build the VFS off the async runtime: `build` is CPU-bound (groups + sorts + regex-matches every
     // file across the whole library), and the scan loop shares its runtime with the WebDAV server, so
     // doing it inline would stall byte-serving for large libraries. (The lock is also not held during
     // the build — only the cheap diff+swap below is.) A panic in the build task is logged and this
     // update is skipped, keeping the previous VFS rather than tearing down the scan.
     let new_vfs = match tokio::task::spawn_blocking(move || {
-        DebridVfs::build_corrected(filtered, &selection, names, &corrected)
+        DebridVfs::build_served(filtered, &selection, names, &corrected, &lost)
     })
     .await
     {
@@ -24667,6 +24674,67 @@ mod scan_tick_tests {
             } else {
                 assert_ne!(served.as_deref(), Some("hless"));
                 assert_eq!(gone, ["tless"]);
+            }
+        }
+    }
+
+    /// While the copy a film's slot names is lost, the tree serves the best whole one by the
+    /// repoint's own order, though the library is not idle and the points changed a moment ago. The
+    /// slot, the pick's mark on it and every torrent stay, so the slot's copy serves again once its
+    /// files are back.
+    #[tokio::test]
+    async fn the_best_whole_copy_stands_in_for_a_lost_one_and_its_slot_stays() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        for picked in [false, true] {
+            let store = Store::in_memory();
+            let (good, less, large) = (
+                "Skyfall.2012.1080p.BluRay.mkv",
+                "Skyfall.2012.720p.BluRay.mkv",
+                "Skyfall.2012.480p.BluRay.mkv",
+            );
+            let copies = [
+                ("hgood", good, 1080),
+                ("hless", less, 720),
+                ("hlarge", large, 480),
+            ];
+            hold_skyfall(&store, &copies).await;
+            let now = crate::now_unix_secs().to_string();
+            let changed = store.set_ui_setting("points_changed_at", now);
+            changed.await.unwrap();
+            let slot = crate::store::movie_slot(37724);
+            let entry = crate::store::SelectionEntry {
+                hash: "hgood".into(),
+                file_path: good.into(),
+            };
+            store
+                .put_selection(slot.clone(), entry.clone())
+                .await
+                .unwrap();
+            if picked {
+                let mark = crate::selection::fixtures::mark("hgood");
+                let marks = vec![(slot.clone(), mark)];
+                store.put_slot_picks(marks).await.unwrap();
+            }
+            for lost in [true, false] {
+                let mut large = named("tlarge", "hlarge", "Skyfall.2012", &[(large, 4 * GB)]);
+                large.bytes = 5 * GB;
+                let mut provider = listing_of(&[
+                    named("tgood", "hgood", "Skyfall.2012", &[(good, 4 * GB)]),
+                    named("tless", "hless", "Skyfall.2012", &[(less, 4 * GB)]),
+                    large,
+                ]);
+                provider.torrents[0].lost = lost;
+                let deleted = provider.deleted.clone();
+                let app = app(store.clone(), Arc::new(provider), None, false).await;
+                app.read_activity.touch("hless").await;
+                let mut state = start_scan_state(&app).await;
+                done(scan_tick(&app, &mut state, &mut shutdown).await);
+                let serves = if lost { "hless" } else { "hgood" };
+                assert_eq!(served_hashes(&app).await, [serves], "picked: {picked}");
+                assert_eq!(store.get_selection(slot.clone()).await.unwrap(), entry);
+                let marks = store.try_live_slot_picks().await.unwrap();
+                assert_eq!(marks.contains_key(&slot), picked);
+                assert!(deleted.lock().unwrap().is_empty());
             }
         }
     }
