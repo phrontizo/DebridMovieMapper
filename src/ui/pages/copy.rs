@@ -50,6 +50,7 @@ use crate::ui::model::{
     episodes_fetched_again, in_a_sentence, possessives, short_date, UNKNOWN_TITLE,
 };
 use crate::ui::Ctx;
+use crate::unfinished::Shown;
 use crate::users::{Role, UserRecord};
 use crate::vfs::{is_video_file, parse_se_all, MediaType};
 use crate::watchlist::ListChange;
@@ -2750,19 +2751,20 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
             );
             Vec::new()
         });
-    let from_another: Vec<&crate::languages::Taken> = taken
-        .iter()
-        .filter(|t| {
-            t.now
-                .as_ref()
-                .is_some_and(|now| !now.hash.eq_ignore_ascii_case(&copy.hash))
-        })
-        .collect();
+    let from_another = taken.iter().filter_map(|t| {
+        let now = t.now.as_ref()?;
+        let another = !now.hash.eq_ignore_ascii_case(&copy.hash);
+        another.then(|| (t, ctx.app.engine.unfinished().shown(&now.hash)))
+    });
+    // A slot that names a copy whose files are lost does not say what plays now: the library plays
+    // a whole copy in its place, which can be this one.
+    let (from_lost, from_playing): (Vec<_>, Vec<_>) =
+        from_another.partition(|(_, shown)| *shown == Shown::Lost);
     let name = |title: TitleRef| names.of(title, &|_| None);
-    if !from_another.is_empty() {
+    let titles_of = |taken: &[(&crate::languages::Taken, Shown)]| {
         let mut films = Vec::new();
         let mut episodes = Vec::new();
-        for t in &from_another {
+        for (t, _) in taken {
             match crate::store::episode_of_slot(&t.slot) {
                 Some((_, s, e)) => episodes.push((s, e)),
                 None => {
@@ -2783,9 +2785,18 @@ async fn keep_screen(ctx: &Ctx, copy: &Held, form: &Form) -> Response<Body> {
         if !episodes.is_empty() {
             films.push(codes(&episodes));
         }
+        joined(&films, "and")
+    };
+    if !from_playing.is_empty() {
         said.push(format!(
             "The library plays it for {}, in place of the copy it plays now.",
-            joined(&films, "and")
+            titles_of(&from_playing)
+        ));
+    }
+    if !from_lost.is_empty() {
+        said.push(format!(
+            "The library plays it for {}.",
+            titles_of(&from_lost)
         ));
     }
     // A set DMM could not split never goes; without its corrections that cannot be told, so the
@@ -5704,6 +5715,8 @@ mod tests {
         /// while another copy's file plays it and the keep would take the slot: not when the copy
         /// plays it already, when no slot names the episode, or when the debrid service does not
         /// list the copy. It always says what keeping does and that the copy goes with its title.
+        /// While the slot names a copy whose files are lost, that is not the one playing, so the
+        /// screen says only what the library plays. A lost copy takes no slot.
         #[tokio::test]
         async fn the_screen_names_the_slot_only_when_another_copy_holds_it() {
             let r = rig().await;
@@ -5746,6 +5759,26 @@ mod tests {
             let (status, body) = r.page(&path).await;
             assert_eq!(status, StatusCode::OK);
             assert!(screen(&body), "another copy plays it");
+            let lose = |hash: &str| {
+                let lost = crate::rd_client::Torrent {
+                    id: format!("id-{hash}"),
+                    hash: hash.into(),
+                    status: "downloaded".into(),
+                    lost: true,
+                    ..Default::default()
+                };
+                r.app.engine.unfinished().note_listing(&[lost], 1);
+            };
+            const PLAYS_IT: &str = "The library plays it for S01E02.";
+            lose(OTHER);
+            let body = r.page(&path).await.1;
+            assert!(!screen(&body), "the copy the slot names is lost");
+            assert!(readable(&body).contains(PLAYS_IT), "{body}");
+            lose(PACK);
+            let body = r.page(&path).await.1;
+            assert!(!screen(&body), "the copy to keep is lost");
+            assert!(!readable(&body).contains("The library plays it"), "{body}");
+            r.app.engine.unfinished().note_listing(&[], 2);
             let slot = episode_slot(1396, 1, 2);
             r.store
                 .put_selection(slot.clone(), entry(PACK, &pack_file(2)))

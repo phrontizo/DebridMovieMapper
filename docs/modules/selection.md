@@ -145,6 +145,7 @@ Of two copies equal in all of that the first is the one of the earlier episode, 
 
 `episode_file` says which file a torrent serves an episode from, and every planner asks it (ruling 114 of the points plan): the slots, dedup, the upgrade pass and the screen that confirms a change of the points.
 So none judges a torrent by another file than the one its slot names or would name.
+`files_a_slot_can_name` gives every file it chooses from, each with whether it is still to be read, for that screen's count of unread files.
 
 - It is the file the slot names, when the slot names this torrent and a file placed on the episode.
 - Otherwise it is the file a slot would be given among those that carry the episode first, or among all when none does: a kept file, else one that is no dub by its path, then by the class of its languages, its `points::rank` and its size (`one_function_says_which_file_a_torrent_serves_an_episode_from`).

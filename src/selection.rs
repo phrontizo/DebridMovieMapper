@@ -840,12 +840,6 @@ impl<'a> EpisodeFile<'a> {
         }
     }
 
-    /// Whether another file the torrent holds of the episode is still to be read, or this one is and
-    /// there is another.
-    pub(crate) fn is_unread(&self) -> bool {
-        self.unread
-    }
-
     /// The quality the episode is served at ([`served_quality`]) from a record [as
     /// judged](Judged::as_judged). The copy counts as due while another file of the torrent is
     /// unread or is about to serve in this one's place, so nothing is made of its points till then.
@@ -1024,6 +1018,33 @@ pub(crate) fn episode_files<'a>(
         .keys()
         .filter_map(|&episode| Some((episode, choice.serving(episode)?)));
     serving.collect()
+}
+
+/// The files of the torrent `hash` that a slot of the show `show` can name, each with whether it is
+/// still to be read. Of an episode the torrent holds in several files that is each of those
+/// [`episode_file`] chooses from, so a file is given once for each episode it can serve. `rec` is the
+/// torrent's record [as judged](Judged::as_judged).
+pub(crate) fn files_a_slot_can_name<'a>(
+    judged: &Judged,
+    hash: &str,
+    rec: &'a TorrentRecord,
+    show: u64,
+    prefs: &crate::config::QualityPrefs,
+) -> Vec<(&'a FileRecord, bool)> {
+    let placed = files_by_episode(judged, hash, rec, show, None);
+    let choice = FileChoice {
+        judged,
+        hash,
+        show,
+        placed: &placed,
+        shown: None,
+        prefs,
+    };
+    let files = placed
+        .keys()
+        .flat_map(|&episode| choice.candidates(episode))
+        .map(|weighed| (weighed.file, weighed.due));
+    files.collect()
 }
 
 /// The choice between the files the torrent `hash` holds of an episode of the show `show`: which

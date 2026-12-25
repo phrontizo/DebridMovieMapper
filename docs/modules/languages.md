@@ -59,7 +59,7 @@ A mark as bad is written under the same lock, so under it `keep` reads the turne
 It writes a row for each file, with the admin's name, the time, the file's size and the slots it is placed on, and then gives each file the slots of its film or episodes (rule 34).
 The rows come first, so a failure between the two is put right by the next selection repoint, which gives a kept file its slots too.
 `slots_to_take` says which slots a keep takes, and the confirming screen draws from it too.
-It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).
+It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair, not lost at the debrid service and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).
 Nor does it take a slot of a title the record holds no copy of.
 Nor does it take a slot the copy is turned away for, or one that names the copy already; for a film, a slot naming any file of the copy counts as the copy's.
 `keep` writes an empty slot with `create_selection_if_absent` and moves a taken one with `repoint_selection_if`, so a slot that changed since it was read is left alone.
@@ -230,6 +230,7 @@ Its slot still moves at once, and a copy DMM fetched is not held back.
 `once_read` takes every file that waits to be read for one that was, of the kinds its names give and with languages that pass.
 The Settings page uses it to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`), and the upgrade engine to ask whether a release would last before it is staged (`upgrade.md`); nothing is moved or removed by it.
 For the same question `with_a_passed_release` adds the release to the standings, and `keep_only` leaves out the torrents that have no say in it.
+`take_as` takes one file to be of a given codec, picture, sound or channel count, whatever was read of it, so the screen of the points can ask the scan's planner what plays once an unread file turns out to be of a kind on "Never".
 `may_state_the_language` says whether a release may state a wanted language: it may, until DMM has read the file wanted and found that it passes without stating one.
 
 ## Waits
