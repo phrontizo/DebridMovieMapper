@@ -763,9 +763,10 @@ enum MovedCheck {
 /// Decision 5 for `rec`, a `Pending` record that names nothing it was fetched for, whose files are
 /// read: the largest copy placed of the first title it holds that is on a list (`listed`), the
 /// film's copy, or the largest file placed on the show's episodes (the first of them when several
-/// are as large) checked by its first episode. [`MovedCheck::Unchecked`] when no title it holds is
-/// on a list, or that title has no such copy, as for a show whose files all sit beside it (rule
-/// 42).
+/// are as large) checked by its first episode; an extra of an episode another file has is not that
+/// file ([`TorrentRecord::episode_files_but_extras`]). [`MovedCheck::Unchecked`] when no title it
+/// holds is on a list, or that title has no such copy, as for a show whose files all sit beside it
+/// (rule 42).
 fn listed_copy(rec: &TorrentRecord, listed: &HashSet<TitleKey>) -> MovedCheck {
     let Some(title) = rec
         .titles
@@ -781,7 +782,9 @@ fn listed_copy(rec: &TorrentRecord, listed: &HashSet<TitleKey>) -> MovedCheck {
         MediaKind::Movie => rec.film_copy(title.tmdb_id),
         MediaKind::Series => {
             let mut largest: Option<(u32, u32, &crate::torrents::FileRecord)> = None;
-            for (season, episode, file) in rec.episode_files(title.tmdb_id) {
+            for (season, episode, file) in
+                rec.episode_files_but_extras(title.tmdb_id, |_| true, |_| false)
+            {
                 if largest.is_none_or(|(_, _, l)| file.bytes > l.bytes) {
                     largest = Some((season, episode, file));
                 }
@@ -2595,17 +2598,15 @@ impl AcquisitionEngine {
             MediaKind::Series
                 if settling.rec.fetched_for.is_none() && settling.rec.files_read() =>
             {
-                // An earlier build placed an extra on the episode its name gives too, and the slot
-                // went to the file listed last.
-                let listed = (crate::vfs::emittable_video_files(info).into_iter())
-                    .map(|f| f.path.as_str())
-                    .collect();
+                // The record can place an extra on the episode of another file too, and of two files
+                // of one episode the slot goes to the one listed last.
+                let is_listed = |f: &crate::torrents::FileRecord| {
+                    listed_file(info, &f.path, f.bytes).is_some_and(|listed| listed.selected == 1)
+                };
                 let placed = crate::keeping::placed_by_a_person(settling.rec, corrections);
-                let without = (settling.rec).without_extras(&listed, |path| placed.contains(path));
-                without
-                    .as_ref()
-                    .map_or(settling.rec, |(record, _)| record)
-                    .episode_files(req.tmdb_id)
+                let by_a_person = |path: &str| placed.contains(path);
+                (settling.rec)
+                    .episode_files_but_extras(req.tmdb_id, is_listed, by_a_person)
                     .into_iter()
                     .filter_map(|(s, e, f)| {
                         listed_file(info, &f.path, f.bytes)

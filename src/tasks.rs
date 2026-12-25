@@ -1061,24 +1061,30 @@ fn pair_by_size(
     paired
 }
 
-/// Whether a correction of `corrections` that names a file of `held` would name another file of the
-/// new list than the one that file is now. A correction goes by name and size
-/// (`corrections::by_listed_path`), so it does not follow a file told by its size alone, and it
-/// could find a file it was not made for.
-fn moves_a_correction(
+/// The path each of `corrections` that names a file of `held` gets where the new list names that
+/// file otherwise, by the path it has now. A correction finds its file by name and size
+/// (`corrections::by_listed_path`), which does not find a file told by its size alone. `None` when
+/// one would find another file of the new list than its own by them.
+fn corrections_renamed(
     new: &NewFileList,
     held: &crate::rd_client::TorrentInfo,
     corrections: &[crate::corrections::Correction],
-) -> bool {
+) -> Option<HashMap<String, String>> {
     let before = crate::corrections::by_listed_path(corrections, held);
     let now = crate::corrections::by_listed_path(corrections, &new.info);
-    now.iter().any(|(path, correction)| {
-        let was = (before.iter()).find(|(_, c)| std::ptr::eq(**c, *correction));
-        was.is_some_and(|(was, _)| {
-            let renamed = new.renamed.iter().find(|(from, _)| from == was);
-            renamed.map_or(was, |(_, to)| to) != path
-        })
-    })
+    let mut moved = HashMap::new();
+    for (was, correction) in before {
+        let renamed = new.renamed.iter().find(|(from, _)| *from == was);
+        let is = renamed.map_or(&was, |(_, to)| to);
+        let found = now.iter().find(|(_, c)| std::ptr::eq(**c, correction));
+        if found.is_some_and(|(found, _)| found != is) {
+            return None;
+        }
+        if renamed.is_some() {
+            moved.insert(correction.path.clone(), is.clone());
+        }
+    }
+    Some(moved)
 }
 
 /// Take up the file list of each `downloaded` torrent of `torrents` whose listing gives another one
@@ -1087,9 +1093,9 @@ fn moves_a_correction(
 /// new list is taken up a read is given another file of the torrent, or none. A list that cannot be
 /// taken up is logged at warn once for each torrent and process, then at debug.
 ///
-/// A correction finds its file by name and size alone. It does not follow a file told by its size,
-/// which keeps its placement in the record, and a list under which it would find another file is not
-/// taken up ([`moves_a_correction`]).
+/// The correction of a file goes with it, also where only its size tells the file. A list under
+/// which a correction would find another file by its name and size is not taken up
+/// ([`corrections_renamed`]).
 ///
 /// The readings of the renumbered files are dropped, since the job may have read another file for
 /// them, and those files are read again. The kept files, the readings, the files of the record and
@@ -1117,17 +1123,19 @@ async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: 
         let hash = torrent.hash.to_ascii_lowercase();
         let new = match new {
             Ok(Some(new)) => match &new.held {
-                None => Ok(new),
+                None => Ok((new, HashMap::new())),
                 Some(held) => match store.corrections_of(hash.clone()).await {
-                    Ok(corrections) if !moves_a_correction(&new, held, &corrections) => Ok(new),
-                    Ok(_) => Err("a correction would go to another file"),
+                    Ok(corrections) => match corrections_renamed(&new, held, &corrections) {
+                        Some(moved) => Ok((new, moved)),
+                        None => Err("a correction would go to another file"),
+                    },
                     Err(_) => Err("the corrections of its files could not be read"),
                 },
             },
             Ok(None) => continue,
             Err(why) => Err(why),
         };
-        let new = match new {
+        let (new, corrected) = match new {
             Ok(new) => new,
             Err(why) => {
                 let told = format!(
@@ -1152,7 +1160,7 @@ async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: 
             if renamed {
                 // By the pairs of the whole list first: a row paired on its own by name and size
                 // could go to another file than the one the list was paired by.
-                store.rename_files(hash.clone(), names).await?;
+                store.rename_files(hash.clone(), names, corrected).await?;
                 store
                     .name_languages_as_listed(hash.clone(), new.info.clone())
                     .await?;
@@ -1189,20 +1197,21 @@ async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: 
     }
 }
 
-/// Put right the records of the torrents `torrents` lists that an earlier build wrote with an extra
-/// on an episode the torrent holds in a file of its own ([`TorrentRecord::without_extras`]), in the
-/// store and in `records`. A slot that names the extra goes to that file first, so a pick keeps its
-/// mark, which names the torrent. A file a person placed (`corrections`) or an admin keeps stays as
-/// it is. A torrent read within the idle window, and one whose record or corrections changed
-/// meanwhile, is left for a later tick. Nothing is deleted.
-async fn take_extras_off_episodes(
+/// Set each extra that a settled record of the torrents `torrents` places on episodes the torrent
+/// holds in other files beside its show ([`TorrentRecord::without_extras`]), whether this tick
+/// placed it or an earlier one. A slot that names the extra goes to the episode's own file first, so
+/// a pick keeps its mark, which names the torrent. A file a person placed (`corrections`) or an
+/// admin keeps stays as it is. A torrent read within the idle window, and one whose record or
+/// corrections changed meanwhile, is left for a later tick. Nothing is deleted, and the tree shows
+/// the change from the next tick on.
+async fn set_extras_beside(
     app: &AppState,
     config: &crate::config::Config,
     torrents: &[&Torrent],
     corrections: &crate::corrections::AllCorrections,
-    records: &mut HashMap<String, TorrentRecord>,
 ) {
     let store = &app.store;
+    let records: HashMap<String, TorrentRecord> = store.all_torrents().await.into_iter().collect();
     let idle_window = Duration::from_secs(config.upgrade.idle_secs);
     let mut keeps = None;
     for torrent in torrents.iter().filter(|t| t.status == "downloaded") {
@@ -1277,7 +1286,7 @@ async fn take_extras_off_episodes(
             let copy = crate::correcting::CopyChange {
                 hash: hash.clone(),
                 before: record.clone(),
-                after: after.clone(),
+                after,
                 corrections: of_it.to_vec(),
                 corrections_before: of_it.to_vec(),
                 slots: Vec::new(),
@@ -1292,14 +1301,11 @@ async fn take_extras_off_episodes(
             store.apply_correction(write).await
         };
         match written.await {
-            Ok(true) => {
-                info!(
-                    "scan: {} episode(s) of {} were placed on extras too; the torrent's own files keep them",
-                    taken_off.len(),
-                    short_hash(&hash)
-                );
-                records.insert(hash, after);
-            }
+            Ok(true) => info!(
+                "scan: {} episode(s) of {} were placed on extras too; the torrent's own files keep them",
+                taken_off.len(),
+                short_hash(&hash)
+            ),
             Ok(false) => debug!(
                 "scan: the record of {} changed while its extras were taken off its episodes; trying again at the next scan",
                 short_hash(&hash)
@@ -1744,8 +1750,7 @@ async fn scan_tick(
 
     // What each listed torrent is shown as comes from its record, read once here: a record whose
     // files are read is shown as it is, and only the files of the others are placed.
-    let mut records: HashMap<String, TorrentRecord> =
-        store.all_torrents().await.into_iter().collect();
+    let records: HashMap<String, TorrentRecord> = store.all_torrents().await.into_iter().collect();
     let removed_lately = removed_since(store, listing_at).await;
     // The tick's TMDB circuit breaker: set by the first placing whose TMDB search failed, after
     // which no placing of the tick that would search asks TMDB again.
@@ -1764,9 +1769,6 @@ async fn scan_tick(
             None
         }
     };
-    if let Some(corrections) = &corrections {
-        take_extras_off_episodes(app, &config, &deduped_torrents, corrections, &mut records).await;
-    }
     let can_place = corrections.is_some();
     let no_corrections = crate::corrections::AllCorrections::default();
     let numberings = store.numberings();
@@ -2245,6 +2247,12 @@ async fn scan_tick(
     // after this.
     if first_read && !app.first_scan.done.swap(true, Ordering::SeqCst) {
         info!("scan: the first read of the library is done");
+    }
+
+    // Every torrent of the listing is placed and recorded, so the shows of its files are known.
+    // Before dedup and the repoint, so neither judges a torrent by an extra or gives one a slot.
+    if let Some(corrections) = &corrections {
+        set_extras_beside(app, &config, &deduped_torrents, corrections).await;
     }
 
     // Duplicate-dedup: now the whole library is owned, plan + (if enabled, idle-gated)
@@ -24827,6 +24835,260 @@ mod scan_tick_tests {
                 assert_ne!(served.as_deref(), Some("hless"));
                 assert_eq!(gone, ["tless"]);
             }
+        }
+    }
+
+    /// What a person said of a file goes with it when TorBox renames the file in a way only its
+    /// size tells: an extra they placed stays on its episode, a file they moved to episode 7 is
+    /// placed there again, and the tree names it so under the torrents' own names too.
+    #[tokio::test]
+    async fn a_correction_goes_with_a_file_told_by_its_size() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        const MB: u64 = 1_000_000;
+        let store = Store::in_memory();
+        let (own, moved) = ("S/C & D S01E01.mkv", "S/C & D S01E03.mkv");
+        let extra = "S/Extras/Clip & S01E01.mkv";
+        let on = |path: &str, bytes, episode| episode_file(path, bytes, 11, &[(1, episode)]);
+        let files = vec![
+            on(own, 270 * MB, 1),
+            on(moved, 280 * MB, 7),
+            on(extra, 40 * MB, 1),
+        ];
+        let made = files[1..].iter().map(|file| {
+            let nothing = crate::torrents::Placement::Nothing { beside: None };
+            let to = file.placement.clone();
+            crate::corrections::fixtures::correction(&file.path, file.bytes, nothing, to)
+        });
+        let row = store.put_corrections("h1".into(), made.collect());
+        row.await.unwrap();
+        let listed: Vec<(&str, u64)> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+        let held = info("t1", "h1", &listed);
+        store.put_infos(vec![("t1".into(), held)]).await.unwrap();
+        let record = added_directly(vec![show(11, "Love", "2001")], files.clone());
+        store.put_torrent("h1".into(), record).await.unwrap();
+
+        let named = |path: &str| path.replace('&', "_");
+        let names = [named(own), named(moved), named(extra)];
+        let new: Vec<(u32, &str, u64)> = (1u32..)
+            .zip(names.iter().zip(&files))
+            .map(|(id, (name, file))| (id, name.as_str(), file.bytes))
+            .collect();
+        let mut shown = scan_listing_files(&store, &new).await;
+        for _ in 0..2 {
+            shown = scan_listing_files(&store, &new).await;
+        }
+        let record = store.get_torrent("h1".into()).await.unwrap();
+        let on_episode = |record: &TorrentRecord| -> Vec<(String, u32)> {
+            let placed = record.episode_files(11).into_iter();
+            placed.map(|(_, e, f)| (f.path.clone(), e)).collect()
+        };
+        let expected = [
+            (names[0].clone(), 1),
+            (names[1].clone(), 7),
+            (names[2].clone(), 1),
+        ];
+        assert_eq!(on_episode(&record), expected);
+        let corrections = store.try_all_corrections().await.unwrap();
+        let (again, _) = crate::renumber::placed_by_numbers_in_force(
+            record,
+            corrections.of("h1"),
+            &crate::numbering::Numberings::default(),
+        );
+        assert_eq!(on_episode(&again), expected);
+        let shown = vec![shown];
+        let corrected = corrected_files(&shown, &corrections);
+        let original = crate::vfs::EpisodeNames::Original;
+        let vfs = DebridVfs::build_corrected(shown, &Default::default(), original, &corrected);
+        let served = crate::vfs::test_support::season_file_names(&vfs, "Season 01");
+        assert!(
+            served.contains(&"Love (2001) - S01E07.mkv".into()),
+            "{served:?}"
+        );
+    }
+
+    /// What a torrent supplies, by show, is the same before and after its extras are set beside
+    /// their show, whether the scan has just placed its files or an earlier build did. Only an extra
+    /// each of whose episodes another file has of the same show is set beside. No name is searched
+    /// for another file's sake, so an extra larger than the episodes leaves them on their show.
+    #[tokio::test]
+    async fn what_a_torrent_supplies_is_the_same_with_its_extras_set_beside() {
+        type Supplied = Vec<(u64, Vec<(u32, u32)>)>;
+        const MB: u64 = 1_000_000;
+        let known: [Known; 5] = [
+            ("tv", "Some Show", 11, "Some Show", "2019-04-06"),
+            ("tv", "Extras", 22, "Extras", "2005-07-21"),
+            ("tv", "Doctor Who", 33, "Doctor Who", "2005-03-26"),
+            (
+                "tv",
+                "Doctor Who Confidential",
+                44,
+                "Doctor Who Confidential",
+                "2005-03-26",
+            ),
+            ("tv", "Storyboards", 55, "Storyboards", "2001-01-01"),
+        ];
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        // The files, what they supply, and the extras set beside.
+        type Shape<'a> = (
+            &'a [(&'a str, u64)],
+            &'a [(u64, &'a [(u32, u32)])],
+            &'a [&'a str],
+        );
+        let shapes: [Shape; 8] = [
+            (
+                &[
+                    ("P/Some Show/Some.Show.S01E01.mkv", 300),
+                    ("P/Extras/Extras.S01E01.mkv", 300),
+                ],
+                &[(11, &[(1, 1)]), (22, &[(1, 1)])],
+                &[],
+            ),
+            (
+                &[
+                    ("Doctor Who/Doctor.Who.S01E01.mkv", 300),
+                    ("Doctor Who/Extras/Doctor.Who.Confidential.S01E01.mkv", 300),
+                ],
+                &[(33, &[(1, 1)]), (44, &[(1, 1)])],
+                &[],
+            ),
+            (
+                &[
+                    ("Some Show/Extras/Animatics - S01E01.mkv", 40),
+                    ("Some Show/Some.Show.S01E01.mkv", 270),
+                    ("Some Show/Some.Show.S01E02.mkv", 270),
+                ],
+                &[(11, &[(1, 1), (1, 2)])],
+                &[],
+            ),
+            (
+                &[
+                    ("P/Some.Show.S01E01.mkv", 250),
+                    ("P/Featurettes/Storyboards - S01E01.mkv", 1_000),
+                ],
+                &[(11, &[(1, 1)]), (55, &[(1, 1)])],
+                &[],
+            ),
+            (
+                &[
+                    ("P/Some.Show.S01E01.mkv", 250),
+                    ("P/Extras/Some.Show.S01E01.Storyboard.mkv", 1_000),
+                ],
+                &[(11, &[(1, 1)])],
+                &["P/Extras/Some.Show.S01E01.Storyboard.mkv"],
+            ),
+            (
+                &[
+                    ("P/Some.Show.S01E01.mkv", 300),
+                    ("P/Extras/Some.Show.S01E01E02.mkv", 200),
+                ],
+                &[(11, &[(1, 1), (1, 2)])],
+                &[],
+            ),
+            (
+                &[
+                    ("P/Specials/Some.Show.S00E01.mkv", 300),
+                    ("P/Extras/Some.Show.S00E01.Clip.mkv", 300),
+                    ("P/Extras/Some.Show.S00E02.mkv", 300),
+                ],
+                &[(11, &[(0, 1), (0, 2)])],
+                &["P/Extras/Some.Show.S00E01.Clip.mkv"],
+            ),
+            (
+                &[
+                    ("P/Extras/Some.Show.S01E01.mkv", 300),
+                    ("P/Extras/Some.Show.S01E02.mkv", 300),
+                ],
+                &[(11, &[(1, 1), (1, 2)])],
+                &[],
+            ),
+        ];
+        for (files, supplies, set_beside) in shapes {
+            let files: Vec<(&str, u64)> = files.iter().map(|(p, mb)| (*p, mb * MB)).collect();
+            let supplies: Supplied = (supplies.iter())
+                .map(|(show, episodes)| (*show, episodes.to_vec()))
+                .collect();
+            let supplied = |record: &TorrentRecord| -> Supplied {
+                let shows = [11, 22, 33, 44, 55].into_iter();
+                let of_each = shows.map(|show| (show, record.episodes_of(show)));
+                of_each
+                    .filter(|(_, episodes)| !episodes.is_empty())
+                    .collect()
+            };
+            let listed = named("tset", "hset", "P", &files);
+            let tmdb = LoopbackTmdb::knowing(&known).await;
+            let idle = || Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+
+            let store = Store::in_memory();
+            let mut app = scanning(&store, listing_of(std::slice::from_ref(&listed)), &tmdb).await;
+            app.read_activity.touch("hset").await;
+            let mut state = start_scan_state(&app).await;
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            let before = store.get_torrent("hset".into()).await.unwrap();
+            assert_eq!(supplied(&before), supplies, "{files:?}");
+            app.read_activity = idle();
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            let after = store.get_torrent("hset".into()).await.unwrap();
+            assert_eq!(supplied(&after), supplies, "{files:?}");
+            let changed = after.read_files().iter().zip(before.read_files());
+            let changed: Vec<&str> = changed
+                .filter(|(now, then)| now.placement != then.placement)
+                .map(|(now, _)| now.path.as_str())
+                .collect();
+            assert_eq!(changed, set_beside);
+            assert_eq!(
+                crate::keeping::protected(&after, &[]),
+                crate::keeping::protected(&before, &[]),
+                "{files:?}"
+            );
+
+            // The same record, as an earlier build left it, and nothing for TMDB to say.
+            let store = Store::in_memory();
+            store.put_torrent("hset".into(), before).await.unwrap();
+            let nobody = LoopbackTmdb::knowing(&[]).await;
+            let app = scanning(&store, listing_of(&[listed]), &nobody).await;
+            let mut state = start_scan_state(&app).await;
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            let stored = store.get_torrent("hset".into()).await.unwrap();
+            assert_eq!(stored.read_files(), after.read_files(), "{files:?}");
+        }
+    }
+
+    /// The series "Extras" in a folder of that name is no extra of the show beside it: its torrent
+    /// stays when a better copy of the other show arrives, which would cost a torrent of that show
+    /// alone.
+    #[tokio::test]
+    async fn dedup_keeps_a_torrent_for_the_series_in_its_extras_folder() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let known: [Known; 2] = [
+            ("tv", "Some Show", 11, "Some Show", "2019-04-06"),
+            ("tv", "Extras", 22, "Extras", "2005-07-21"),
+        ];
+        let some = ("P/Some.Show.S01E01.720p.WEB.mkv", GB);
+        let series = ("P/Extras/Extras.S01E01.720p.WEB.mkv", GB / 2);
+        for (files, goes) in [(&[some, series][..], false), (&[some], true)] {
+            let store = Store::in_memory();
+            let better = ("Some.Show.S01E01.1080p.BluRay.mkv", 2 * GB);
+            let provider = listing_of(&[
+                named("tset", "hset", "P", files),
+                named("tbetter", "hbetter", "Some.Show.S01E01", &[better]),
+            ]);
+            let deleted = provider.deleted.clone();
+            let tmdb = LoopbackTmdb::knowing(&known).await;
+            let mut app = app(store.clone(), Arc::new(provider), None, true).await;
+            app.tmdb_client = tmdb.client.clone();
+            let mut state = start_scan_state(&app).await;
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            for hash in ["hset", "hbetter"] {
+                let mut record = store.get_torrent(hash.into()).await.unwrap();
+                record.added_at = 1_700_000_000;
+                store.put_torrent(hash.into(), record).await.unwrap();
+            }
+            crate::languages::fixtures::read_every_file(&store).await;
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+            let deleted = deleted.lock().unwrap().clone();
+            assert_eq!(deleted == ["tset"], goes, "{deleted:?}");
+            assert_eq!(deleted.is_empty(), !goes, "{deleted:?}");
         }
     }
 

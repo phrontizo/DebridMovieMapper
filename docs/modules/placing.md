@@ -74,10 +74,6 @@ So the difference keeps a torrent placing would let go, and loses one only for a
 The files whose names are not weak are grouped by key, and the number of those groups, the torrent's keys, decides the rest.
 A name that is not weak but gives nothing to search, such as a generic word with a year, counts with the weak ones.
 
-An extra of an episode the torrent holds in another file (`vfs::coded_extras`) counts for no key, though its name can read as a title of its own (`Extras/Animatics - S01E01 Pilot.mkv`).
-It joins the group its own key names when another file gives that key, and else the group of the episode's file, the one that shares the most of its folders (`an_extra_in_a_pack_of_two_shows_goes_with_its_folders_show`).
-So it is placed beside the show and its name is searched for no title (`an_extra_with_the_code_of_an_episode_the_pack_holds_sits_beside_the_show`).
-
 With one group or none, the whole torrent is one group, every weak file with it.
 That is how a film with its undated extras, a coded pack with an uncoded special or one whose episode title reads as a year, an anime batch (`[Group] Some Show 01 [1080p].mkv`), a pack numbered `Some.Show.101`, a pack named by episode titles (`Some Show/Season 1/01 Pilot.m4v`), the streams of a Blu-ray folder (`00001.m2ts`) and a set of undated films are read.
 The weak files are then placed as the title's own rules place them: beside a film, or by rule 12 for a show.

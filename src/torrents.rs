@@ -383,18 +383,19 @@ impl TorrentRecord {
     /// Whether it holds a file DMM could not place (rule 31): one placed on nothing that belongs
     /// beside no title or beside a show. A smaller file of a film, beside the film's copy, is not
     /// one, and nor is a file at one of the paths `placed_by_a_person`: a person placed it. Nor is
-    /// an extra of an episode the torrent holds in another file ([`crate::vfs::coded_extras`]),
-    /// which DMM left out on purpose.
+    /// an extra set beside a show whose episode the torrent holds in another file
+    /// ([`crate::vfs::extras_beside_their_show`]): DMM knows what it is.
     pub fn holds_unplaced_file(
         &self,
         placed_by_a_person: &std::collections::HashSet<String>,
     ) -> bool {
-        let paths: Vec<&str> = self.read_files().iter().map(|f| f.path.as_str()).collect();
-        let extras = crate::vfs::coded_extras(&paths);
+        let placed = self.read_files().iter();
+        let placed = placed.map(|f| (f.path.as_str(), &f.placement));
+        let extras = crate::vfs::extras_beside_their_show(placed);
         self.read_files()
             .iter()
             .filter(|f| !placed_by_a_person.contains(&f.path))
-            .filter(|f| !extras.contains_key(f.path.as_str()))
+            .filter(|f| !extras.contains(f.path.as_str()))
             .any(|f| match f.placement {
                 Placement::Nothing { beside: None } => true,
                 Placement::Nothing { beside: Some(t) } => t.kind == MediaKind::Series,
@@ -605,11 +606,33 @@ impl TorrentRecord {
         changed
     }
 
-    /// The record with each file in a directory of extras ([`crate::vfs::in_extras_dir`]) taken off
-    /// every episode that another file of the torrent is placed on, one outside such directories and
-    /// among the files `listed`. One left with no episode sits beside its show with no quality, as
-    /// `numbering::read` has the scan place such a file. A file `spared` stays as it is. `None` when
-    /// there is nothing to take off. The torrent supplies the episodes it did before.
+    /// [`Self::episode_files`] without the extras: an episode a file outside the directories of
+    /// extras ([`crate::vfs::in_extras_dir`]) is placed on comes with no file inside one. Only a
+    /// file `listed` stands in for an extra, and one `spared` always counts.
+    pub(crate) fn episode_files_but_extras(
+        &self,
+        tmdb_id: u64,
+        listed: impl Fn(&FileRecord) -> bool,
+        spared: impl Fn(&str) -> bool,
+    ) -> Vec<(u32, u32, &FileRecord)> {
+        let mut files = self.episode_files(tmdb_id);
+        let own: std::collections::HashSet<(u32, u32)> = (files.iter())
+            .filter(|(_, _, f)| !crate::vfs::in_extras_dir(&f.path) && listed(f))
+            .map(|(season, episode, _)| (*season, *episode))
+            .collect();
+        files.retain(|(season, episode, f)| {
+            !own.contains(&(*season, *episode))
+                || !crate::vfs::in_extras_dir(&f.path)
+                || spared(&f.path)
+        });
+        files
+    }
+
+    /// The record with each file in a directory of extras ([`crate::vfs::in_extras_dir`]) set beside
+    /// its show, with no quality, when files outside such directories are placed on every episode of
+    /// the same show it is placed on. Only the files `listed` stand in for an extra, and one `spared`
+    /// stays as it is, as does an extra with an episode of its own. `None` when none is set beside.
+    /// The torrent supplies the same episodes of the same shows as before.
     pub(crate) fn without_extras(
         &self,
         listed: &std::collections::HashSet<&str>,
@@ -626,39 +649,37 @@ impl TorrentRecord {
                 continue;
             }
             let show = *tmdb_id;
-            let mut left = Vec::new();
-            for &episode in episodes {
+            let own_file_of = |episode: (u32, u32)| {
                 let has_it = |other: &&FileRecord| {
                     matches!(&other.placement, Placement::Episodes { tmdb_id, episodes }
                         if *tmdb_id == show && episodes.contains(&episode))
                         && listed.contains(other.path.as_str())
                         && !crate::vfs::in_extras_dir(&other.path)
                 };
-                match files.iter().filter(has_it).max_by_key(|f| f.bytes) {
-                    Some(own) => taken_off.push(TakenOff {
+                files.iter().filter(has_it).max_by_key(|f| f.bytes)
+            };
+            let own: Option<Vec<TakenOff>> = (episodes.iter())
+                .map(|&episode| {
+                    Some(TakenOff {
                         show,
                         episode,
                         extra: file.path.clone(),
-                        own: own.path.clone(),
-                    }),
-                    None => left.push(episode),
-                }
-            }
-            if left.is_empty() {
-                after.quality = None;
-                after.numbering = FileNumbering::AsNamed;
-                after.placement = Placement::Nothing {
-                    beside: Some(TitleRef {
-                        kind: MediaKind::Series,
-                        tmdb_id: show,
-                    }),
-                };
-            } else {
-                after.placement = Placement::Episodes {
+                        own: own_file_of(episode)?.path.clone(),
+                    })
+                })
+                .collect();
+            let Some(own) = own.filter(|own| !own.is_empty()) else {
+                continue;
+            };
+            taken_off.extend(own);
+            after.quality = None;
+            after.numbering = FileNumbering::AsNamed;
+            after.placement = Placement::Nothing {
+                beside: Some(TitleRef {
+                    kind: MediaKind::Series,
                     tmdb_id: show,
-                    episodes: left,
-                };
-            }
+                }),
+            };
         }
         (!taken_off.is_empty()).then(|| {
             let record = TorrentRecord {

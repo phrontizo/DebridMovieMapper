@@ -8326,11 +8326,13 @@ impl Store {
     /// Give the files of the torrent `hash` that `names` holds by their path the path it gives them,
     /// in one transaction: in its record, each file keeping its placement and quality, in the slots
     /// that name them, in the slot files of a pick of it that has passed its checks, in the
-    /// decisions to keep a file and in the readings. A row that does not decode stays as it is.
+    /// decisions to keep a file and in the readings. `corrected` holds the same for its corrections,
+    /// by the path each names its file with. A row that does not decode stays as it is.
     pub(crate) async fn rename_files(
         &self,
         hash: String,
         names: HashMap<String, String>,
+        corrected: HashMap<String, String>,
     ) -> Result<(), AppError> {
         let hash = hash.to_ascii_lowercase();
         let db = self.db.clone();
@@ -8345,6 +8347,16 @@ impl Store {
             let txn = db.begin_write().map_err(db_err)?;
             rewrite_rows(&txn, TORRENTS_TABLE, |key, rec: &mut TorrentRecord| {
                 key == hash && rec.rename_files(rename)
+            })?;
+            rewrite_rows(&txn, CORRECTIONS_TABLE, |key, row: &mut Vec<Correction>| {
+                let mut changed = false;
+                for correction in row.iter_mut().filter(|_| key == hash) {
+                    if let Some(path) = corrected.get(&correction.path) {
+                        correction.path = path.clone();
+                        changed = true;
+                    }
+                }
+                changed
             })?;
             rewrite_rows(&txn, SELECTION_TABLE, |_, slot: &mut SelectionEntry| {
                 slot.hash.eq_ignore_ascii_case(&hash) && rename(&mut slot.file_path)
