@@ -396,7 +396,7 @@ fn emittable_video_files_with_links(
 /// `true` the first time this process sees `(kind, torrent_id)`. `build` re-runs every scan tick, so
 /// a per-torrent anomaly it reports (an archive-only torrent, a selected-file/link count mismatch)
 /// is logged at warn once and at debug after that, instead of ~1,440 identical warn lines a day.
-fn warn_once(kind: &'static str, torrent_id: &str) -> bool {
+pub(crate) fn warn_once(kind: &'static str, torrent_id: &str) -> bool {
     static WARNED: LazyLock<std::sync::Mutex<std::collections::HashSet<(&'static str, String)>>> =
         LazyLock::new(Default::default);
     WARNED

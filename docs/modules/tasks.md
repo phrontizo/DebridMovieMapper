@@ -202,9 +202,15 @@ For each complete (`downloaded`) torrent of the listing, the tick takes its list
 A record whose files are read is shown as it holds them, and nothing asks TMDB (`a_restart_shows_the_same_tree_and_asks_tmdb_nothing`).
 Before the tick reads the records, `take_up_new_file_lists` compares the files TorBox's listing gives of each complete torrent with the list DMM holds (`new_file_list`).
 TorBox numbers a torrent's files anew when it fetches the torrent again, and can name them otherwise ("&" becomes "and"); a file is asked for by its number, so with the old list one episode plays as another.
+Each video file DMM holds is found in the new list by its name and size (`torrents::pair_with_listing`).
+One still unmatched is the unmatched listed video of exactly its size, when each list has only one such file left (`pair_by_size`, `a_file_listed_under_any_other_name_is_told_by_its_size`).
 A list that differs is stored, and the record's files, the kept files, the readings, and the slots and passed picks that name a file (`Store::rename_files`) take the new names, each file keeping its placement (`a_scan_takes_up_the_new_numbers_of_a_torrents_files`, `a_scan_takes_up_the_new_names_of_a_torrents_files`).
+A correction still finds its file by name and size alone, so it does not follow a file told by its size: the record keeps the placement the correction gave the file, and the correction names a file that is no longer listed.
+Where the correction would find another file of the old name and size, the list is not taken up (`moves_a_correction`, `a_correction_never_goes_to_another_file_of_its_name_and_size`).
 The reading of a file whose number changed is dropped and the file read again, since the job may have read another file for it; a run of the job that began with the old numbers stores nothing (`AcquisitionEngine::read_tracks`, `a_file_read_under_a_number_it_no_longer_has_is_not_stored`).
 A listing with no files, with a video file of no size, or without every video file DMM holds of the torrent changes nothing (`a_listing_that_lacks_the_files_changes_nothing`): taken up, an incomplete list would drop a film from the record and let dedup delete its only copy.
+Of these, a list that has files and is refused is logged at warn once for each torrent and process, with the reason, and at debug after that (`a_file_list_that_stays_refused_is_warned_of_once`).
+Until such a list is taken up, a file it numbers anew plays as another one or not at all.
 Real-Debrid's listing gives no files.
 A record whose files are unread (a fetch that has just completed, or one the schema step carried over) has them placed with its `fetched_for` as the request, then written through `Store::place_unread`, which keeps its status (`a_fetched_torrent_is_placed_when_first_seen_complete_and_stays_pending`, `an_unread_record_is_placed_when_its_files_are_first_read`).
 Before that write the scan names the files an admin keeps, and the readings, as the listing names them (`Store::name_languages_as_listed`), since the add may have returned no list.

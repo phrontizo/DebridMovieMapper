@@ -263,6 +263,8 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
 `try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
 `try_readings_of(hashes)` reads the readings of several releases alone in one transaction, for the releases a search found (`the_readings_of_the_releases_a_search_found_are_read_alone`).
+`rename_files(hash, names)` gives each file of a release `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
+Of two decisions or two readings that then name one file the newer stays, and a row that does not decode stays as it is.
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).
