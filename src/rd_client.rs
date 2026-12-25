@@ -85,6 +85,15 @@ pub struct Torrent {
     /// states, such as `downloading`, `compressing` and `uploading`). Read as leniently.
     #[serde(default, deserialize_with = "crate::torbox_client::lenient_count")]
     pub speed: Option<u64>,
+    /// The torrent's files as this listing numbers and names them; empty where the listing gives
+    /// none (Real-Debrid's never does). The scan compares them with the list it holds, since TorBox
+    /// numbers a torrent's files anew when it fetches it again.
+    #[serde(skip)]
+    pub files: Vec<TorrentFile>,
+    /// Whether the debrid service lists the torrent as finished and says it no longer has its
+    /// files, so nothing of it plays though its status stays `downloaded` (TorBox only).
+    #[serde(skip)]
+    pub lost: bool,
 }
 
 // Hand-written Debug: `links` are RD restricted capability links (secrets) — print only their

@@ -191,6 +191,10 @@ The test comes before anything else is checked of the copy, and the dead reap's 
 A torrent is stuck while the scan's listings show nothing more of it arriving and do not give a speed above 0, whatever they give of seeders, and a torrent whose status begins with "paused" is never stuck (`unfinished.md`).
 A copy still arriving, however slowly, has no stuck time, and stays however old its record is (`a_copy_that_is_not_stuck_stays_however_long_it_takes`, `a_stuck_copy_that_moves_again_stays`).
 The scan keeps the time in the `stuck_since` table, so a restart does not start it again, and a copy stuck for less than the timeout stays (`a_copy_stuck_for_less_than_the_timeout_stays`, `a_copy_stuck_for_a_minute_less_than_the_timeout_stays`).
+
+A finished torrent whose files the debrid service has lost (`Torrent::lost`) is rejected after the same time as `"Lost"`, blacklisted so that the search does not bring the same release back, and its title is fetched again (`a_copy_lost_for_the_timeout_is_replaced`).
+Before that, `has_no_link` asks for a link to its largest video, at most once an hour, and the copy stays while the service gives one, answers with anything but `Unavailable`, or lists no video of it.
+When more than `MANY_LOST` (5) torrents and more than a tenth of the finished ones are lost at once, the service itself is taken to be at fault: none is removed, and one warning says so (`a_lost_copy_stays_while_it_may_come_back`).
 A copy the listing shows complete stays, though a stuck time older than the timeout may still be stored for it (`a_complete_copy_with_an_old_stuck_time_stays`), and a torrent that is both dead and stuck is rejected as `"Dead"` (`a_dead_torrent_stuck_for_the_timeout_is_rejected_as_dead`).
 A torrent DMM holds no record of is left alone, however long it is stuck (rule 6, `a_stuck_torrent_with_no_record_is_left_alone`).
 Before the build of 12 December 2026 only a `Pending` copy whose progress stood still was given up, timed in memory, so a restart started its time again.

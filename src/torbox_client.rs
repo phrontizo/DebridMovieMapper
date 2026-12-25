@@ -138,6 +138,12 @@ struct TbTorrent {
     download_finished: bool,
     #[serde(default, deserialize_with = "null_to_default")]
     download_state: String,
+    // Whether TorBox has the files, and whether they are in its cache. Kept as sent, so that only a
+    // plain `false` counts as one: a missing or odd value never makes a torrent a lost one.
+    #[serde(default)]
+    download_present: serde_json::Value,
+    #[serde(default)]
+    cached: serde_json::Value,
     // Download progress as a 0.0–1.0 fraction. Mapped to the canonical `Torrent.progress` (scaled to
     // a 0–100 percentage to match Real-Debrid) so the scan's stuck-time tracking (`unfinished.rs`)
     // sees progress rise from one listing to the next for an actively-downloading uncached
@@ -196,6 +202,15 @@ fn tb_status(t: &TbTorrent) -> String {
     } else {
         t.download_state.clone()
     }
+}
+
+/// Whether TorBox lists a finished torrent whose files it no longer has (`download_state` "expired"
+/// or "reported missing"): it says plainly that they are not present, and does not say that they
+/// are in its cache.
+fn tb_lost(t: &TbTorrent) -> bool {
+    t.download_finished
+        && t.download_present.as_bool() == Some(false)
+        && t.cached.as_bool() != Some(true)
 }
 
 /// Clamp a possibly-negative TorBox size (-1 = "not yet known") to a non-negative byte count.
@@ -312,7 +327,7 @@ where
     Ok((all, hit_cap))
 }
 
-/// Map a TorBox torrent to the lightweight canonical `Torrent` (no files).
+/// Map a TorBox torrent to the canonical `Torrent`, with its files as `mylist` gives them.
 fn to_torrent(t: &TbTorrent) -> Torrent {
     Torrent {
         id: t.id.to_string(),
@@ -324,6 +339,8 @@ fn to_torrent(t: &TbTorrent) -> Torrent {
         progress: t.progress * 100.0, // 0.0–1.0 fraction → 0–100 percent (RD scale)
         seeders: t.seeds,
         speed: t.download_speed,
+        files: t.files.iter().map(to_torrent_file).collect(),
+        lost: tb_lost(t),
         ..Default::default()
     }
 }
@@ -346,10 +363,18 @@ fn to_torrent_info(t: &TbTorrent) -> TorrentInfo {
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(3 * 3600); // TorBox links last ~3h
 const RESOLVE_CACHE_MAX: usize = 10_000; // Bound the cache like the RD client does
 
+/// What a cached link is kept under: the torrent's id, the file's number and its path. The path is
+/// part of it because TorBox can give a number to another file, whose link must not be the old one.
+type ResolveKey = (String, u32, String);
+
+fn resolve_key(loc: &FileLocator) -> ResolveKey {
+    (loc.torrent_id.clone(), loc.file_id, loc.file_path.clone())
+}
+
 /// Enforce the resolve-cache bound: drop expired entries, then, if still over `max`,
 /// evict the oldest entries. Called from `cache_put` when the cache exceeds the bound, so the cache
 /// is self-limiting (and expired entries are TTL-checked on read in `cache_get`) — no external sweep.
-fn bound_cache(cache: &mut HashMap<(String, u32), CachedUrl>, max: usize) {
+fn bound_cache(cache: &mut HashMap<ResolveKey, CachedUrl>, max: usize) {
     cache.retain(|_, c| c.at.elapsed() < RESOLVE_CACHE_TTL);
     if cache.len() > max {
         let mut entries: Vec<_> = cache.iter().map(|(k, c)| (k.clone(), c.at)).collect();
@@ -424,7 +449,7 @@ pub struct TorBoxClient {
     // the HTTP methods can be pointed at a local mock server.
     base: String,
     rate_limiter: Arc<AdaptiveRateLimiter>,
-    resolve_cache: Arc<RwLock<HashMap<(String, u32), CachedUrl>>>,
+    resolve_cache: Arc<RwLock<HashMap<ResolveKey, CachedUrl>>>,
     /// Our own deletes, so a multi-page `mylist` can re-list when one may have shifted its pages
     /// (see `provider::DeleteTracker`).
     deletes: crate::provider::DeleteTracker,
@@ -489,7 +514,7 @@ impl TorBoxClient {
     }
 
     async fn cache_get(&self, loc: &FileLocator) -> Option<String> {
-        let key = (loc.torrent_id.clone(), loc.file_id);
+        let key = resolve_key(loc);
         let cache = self.resolve_cache.read().await;
         cache.get(&key).and_then(|c| {
             if c.at.elapsed() < RESOLVE_CACHE_TTL {
@@ -501,7 +526,7 @@ impl TorBoxClient {
     }
 
     async fn cache_put(&self, loc: &FileLocator, url: String) {
-        let key = (loc.torrent_id.clone(), loc.file_id);
+        let key = resolve_key(loc);
         let mut cache = self.resolve_cache.write().await;
         cache.insert(
             key,
@@ -518,7 +543,7 @@ impl TorBoxClient {
 
     // Wired into the `DebridProvider::invalidate` impl.
     async fn invalidate_locator(&self, loc: &FileLocator) {
-        let key = (loc.torrent_id.clone(), loc.file_id);
+        let key = resolve_key(loc);
         self.resolve_cache.write().await.remove(&key);
     }
 
@@ -1453,13 +1478,60 @@ mod tests {
         assert_eq!(parse_rate_headers(&h), None);
     }
 
+    /// TorBox can give a number to another file of a torrent. A link cached for the file that had it
+    /// is not the new one's.
+    #[tokio::test]
+    async fn a_cached_link_is_of_one_file_whatever_its_number() {
+        let client = TorBoxClient::new("k".into()).unwrap();
+        let loc = |path: &str| FileLocator {
+            hash: "h".into(),
+            torrent_id: "1".into(),
+            file_id: 3,
+            file_path: path.into(),
+            link: None,
+        };
+        client
+            .cache_put(&loc("S/E01.mkv"), "https://cdn/1".into())
+            .await;
+        assert_eq!(client.cache_get(&loc("S/E02.mkv")).await, None);
+        assert!(client.cache_get(&loc("S/E01.mkv")).await.is_some());
+    }
+
+    /// The listing carries each torrent's files, and says of a finished one that its files are lost
+    /// only on a plain `download_present: false` that `cached` does not contradict.
+    #[test]
+    fn the_listing_gives_the_files_and_which_torrents_are_lost() {
+        let listed = |fields: &str| {
+            let json = format!(
+                r#"{{"id":1,"hash":"h","download_state":"expired",{fields},"files":[{{"id":4,"name":"S/E01.mkv","size":9}}]}}"#
+            );
+            to_torrent(&serde_json::from_str(&json).unwrap())
+        };
+        let lost = listed(r#""download_finished":true,"download_present":false,"cached":false"#);
+        assert!(lost.lost);
+        assert_eq!(lost.status, "downloaded");
+        let files: Vec<_> = (lost.files.iter())
+            .map(|f| (f.id, f.path.as_str(), f.bytes))
+            .collect();
+        assert_eq!(files, [(4, "S/E01.mkv", 9)]);
+        for fields in [
+            r#""download_finished":true,"download_present":true"#,
+            r#""download_finished":true,"download_present":false,"cached":true"#,
+            r#""download_finished":true,"download_present":null"#,
+            r#""download_finished":true"#,
+            r#""download_finished":false,"download_present":false"#,
+        ] {
+            assert!(!listed(fields).lost, "{fields}");
+        }
+    }
+
     #[test]
     fn bound_cache_evicts_oldest_over_capacity() {
-        let mut cache: HashMap<(String, u32), CachedUrl> = HashMap::new();
+        let mut cache: HashMap<ResolveKey, CachedUrl> = HashMap::new();
         // Insert 5 entries with increasing age (i seconds old); all within TTL.
         for i in 0..5u32 {
             cache.insert(
-                (i.to_string(), i),
+                (i.to_string(), i, String::new()),
                 CachedUrl {
                     url: format!("u{}", i),
                     at: Instant::now() - Duration::from_secs(i as u64),
@@ -1469,31 +1541,31 @@ mod tests {
         bound_cache(&mut cache, 3);
         assert_eq!(cache.len(), 3);
         // The three newest (ages 0,1,2 → keys "0","1","2") must remain.
-        assert!(cache.contains_key(&("0".to_string(), 0)));
-        assert!(cache.contains_key(&("1".to_string(), 1)));
-        assert!(cache.contains_key(&("2".to_string(), 2)));
+        assert!(cache.contains_key(&("0".to_string(), 0, String::new())));
+        assert!(cache.contains_key(&("1".to_string(), 1, String::new())));
+        assert!(cache.contains_key(&("2".to_string(), 2, String::new())));
     }
 
     #[test]
     fn bound_cache_drops_expired_entries() {
-        let mut cache: HashMap<(String, u32), CachedUrl> = HashMap::new();
+        let mut cache: HashMap<ResolveKey, CachedUrl> = HashMap::new();
         cache.insert(
-            ("fresh".to_string(), 1),
+            ("fresh".to_string(), 1, String::new()),
             CachedUrl {
                 url: "u".to_string(),
                 at: Instant::now(),
             },
         );
         cache.insert(
-            ("stale".to_string(), 2),
+            ("stale".to_string(), 2, String::new()),
             CachedUrl {
                 url: "u".to_string(),
                 at: Instant::now() - RESOLVE_CACHE_TTL - Duration::from_secs(1),
             },
         );
         bound_cache(&mut cache, RESOLVE_CACHE_MAX);
-        assert!(cache.contains_key(&("fresh".to_string(), 1)));
-        assert!(!cache.contains_key(&("stale".to_string(), 2)));
+        assert!(cache.contains_key(&("fresh".to_string(), 1, String::new())));
+        assert!(!cache.contains_key(&("stale".to_string(), 2, String::new())));
     }
 
     #[tokio::test]

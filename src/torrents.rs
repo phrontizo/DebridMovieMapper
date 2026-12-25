@@ -587,6 +587,19 @@ impl TorrentRecord {
         true
     }
 
+    /// Give each read file the path `rename` puts in place of its own; `rename` returns whether it
+    /// changed it. Returns whether any changed.
+    pub(crate) fn rename_files(&mut self, rename: impl Fn(&mut String) -> bool) -> bool {
+        let Files::Read(files) = &mut self.files else {
+            return false;
+        };
+        let mut changed = false;
+        for file in files {
+            changed |= rename(&mut file.path);
+        }
+        changed
+    }
+
     /// Its read files; none while they are unread.
     pub(crate) fn read_files(&self) -> &[FileRecord] {
         match &self.files {
@@ -616,7 +629,9 @@ fn placed_title(placement: &Placement) -> Option<(MediaKind, u64)> {
 /// `info.files`, in the order of `files`: the one listed at its path, else one of its name and
 /// size, the closest pairs of a recorded and a listed file first ([`closeness`]), the exact paths
 /// first of all and each listed file to one recorded file at most. So neither the record's order
-/// nor the listing's decides which of two files of one name and size takes which.
+/// nor the listing's decides which of two files of one name and size takes which. A file still
+/// unmatched is the one listed file of its size whose name differs only in "and" for "&"
+/// ([`name_key`]).
 pub(crate) fn pair_with_listing(info: &TorrentInfo, files: &[(&str, u64)]) -> Vec<Option<usize>> {
     let mut taken = vec![false; info.files.len()];
     let mut listed_at: Vec<Option<usize>> = vec![None; files.len()];
@@ -651,7 +666,23 @@ pub(crate) fn pair_with_listing(info: &TorrentInfo, files: &[(&str, u64)]) -> Ve
             listed_at[k] = Some(i);
         }
     }
+    for (k, (path, bytes)) in files.iter().enumerate() {
+        if listed_at[k].is_some() {
+            continue;
+        }
+        if let Some(i) = listed_with_and(info, path, *bytes).filter(|&i| !taken[i]) {
+            taken[i] = true;
+            listed_at[k] = Some(i);
+        }
+    }
     listed_at
+}
+
+/// The file name of `path` as TorBox may list it: with "and" for "&", which it writes once it has
+/// fetched a torrent again.
+fn name_key(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.replace('&', "and")
 }
 
 /// The file of `info` that is a record's file at `path`, of `bytes` ([`matching_file`]): the one
@@ -668,7 +699,8 @@ pub(crate) fn listed_file<'a>(
 
 /// The index of the listed file of `info` that is a record's file at `path`, of `bytes`: the one
 /// listed at that path, else, of the files of that name and size, the closest ([`closeness`]), the
-/// first in the listing's order of those as close. So two episodes of one file name and size in two
+/// first in the listing's order of those as close; else the one listed with "and" for "&"
+/// ([`name_key`]). So two episodes of one file name and size in two
 /// seasons' folders are each found under their own folder, whatever order the listing gives them
 /// in, and a file at the torrent's root is not taken for one of its name in a folder.
 fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
@@ -682,6 +714,17 @@ fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
         .filter_map(|(i, f)| closeness(&f.path, path).map(|key| (key, i)))
         .min()
         .map(|(_, i)| i)
+        .or_else(|| listed_with_and(info, path, bytes))
+}
+
+/// The index of the one listed file of `info`, of `bytes`, whose name is that of `path` with "and"
+/// for "&" ([`name_key`]); `None` when there is none or more than one.
+fn listed_with_and(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
+    let name = name_key(path);
+    let mut found = (info.files.iter().enumerate())
+        .filter(|(_, f)| f.bytes == bytes && name_key(&f.path) == name)
+        .map(|(i, _)| i);
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// How close the listed path `listed` is to the recorded path `recorded` of a file of the same
@@ -1437,6 +1480,35 @@ mod tests {
             "named as listed already"
         );
         assert_eq!(rec, named);
+    }
+
+    /// TorBox lists "&" as "and" once it has fetched a torrent again: such a file is found by that
+    /// name and its size. One of another size or name is not, nor one two listed files could be.
+    #[test]
+    fn a_file_listed_with_and_for_an_ampersand_is_found() {
+        let listed = listing(&[
+            ("L/Love and Robots_S01E02.mkv", 200),
+            ("L/Love and Robots_S01E01.mkv", 100),
+            ("L/A/Twin and One.mkv", 300),
+            ("L/B/Twin and One.mkv", 300),
+            ("L/Cover and Back.mkv", 401),
+            ("L/Other.mkv", 500),
+        ]);
+        let recorded = [
+            ("L/Love & Robots_S01E01.mkv", 100),
+            ("L/Love & Robots_S01E02.mkv", 200),
+            ("L/A/Twin & One.mkv", 300),
+            ("L/Cover & Back.mkv", 400),
+            ("L/One & Other.mkv", 500),
+        ];
+        assert_eq!(
+            pair_with_listing(&listed, &recorded),
+            [Some(1), Some(0), None, None, None]
+        );
+        // One file asked for alone is found the same way.
+        for ((path, bytes), at) in recorded.iter().zip([Some(1), Some(0), None, None, None]) {
+            assert_eq!(matching_file(&listed, path, *bytes), at, "{path}");
+        }
     }
 
     /// Ruling 25 with two files of one name and size in different folders, as the episodes of two

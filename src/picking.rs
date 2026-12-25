@@ -217,9 +217,8 @@ pub(crate) fn failure_words(reason: &str) -> &'static str {
         "BadAudio" => "its sound is not in the language set",
         "EpisodeMissing" => "it lacks the episode",
         FILM_MISSING => "it lacks the film",
-        "Dead" | "Stalled" | "NeverResolved" | "InfoUnfetchable" | "SelectStuck" | ADD_FAILED => {
-            "the debrid service could not fetch it"
-        }
+        "Dead" | "Stalled" | "Lost" | "NeverResolved" | "InfoUnfetchable" | "SelectStuck"
+        | ADD_FAILED => "the debrid service could not fetch it",
         UNVERIFIABLE => "DMM could not check its sound",
         // The reason of a check put off for a day as well as of a file the probe could not fetch.
         PROBE_UNFETCHABLE => "DMM could not check it",
@@ -3683,6 +3682,7 @@ mod job_tests {
             "FilmMissing",
             "Dead",
             "Stalled",
+            "Lost",
             "NeverResolved",
             "InfoUnfetchable",
             "SelectStuck",
