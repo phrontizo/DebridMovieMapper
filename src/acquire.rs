@@ -1349,6 +1349,25 @@ impl AcquisitionEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether [`Self::observe`] would give up the torrent of `rec`, settled or still being checked,
+    /// for a replacement once its files have stayed lost for the stall timeout: fetches are on, the
+    /// last listing did not show too many torrents lost, and a title it holds could be searched for
+    /// again. What the lists say of its titles is the caller's to ask.
+    pub(crate) fn replaces_when_lost(&self, rec: &TorrentRecord) -> bool {
+        let searchable = |(req, holds_title)| {
+            !kept_for_want_of_an_imdb_id(&Settling {
+                rec,
+                req,
+                holds_title,
+                pick: None,
+                numbering: None,
+            })
+        };
+        self.fetching_enabled()
+            && !self.many_lost.load(std::sync::atomic::Ordering::SeqCst)
+            && checked_request(rec).is_some_and(searchable)
+    }
+
     /// The download progress, in percent, that the last scan saw for the copy `hash`, `Pending` or
     /// settled, while it was still downloading at the provider, or `None`: a title's page shows it.
     /// It sends no request and holds the lock only to read.

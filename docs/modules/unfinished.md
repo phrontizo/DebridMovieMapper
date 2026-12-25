@@ -31,8 +31,10 @@ The run goes on while the id it keeps is one of theirs, and a new run takes the 
 
 `stuck_since(hash)` gives the start of the present run, and `None` for a torrent that moves, is complete or was not listed.
 `observe` gives up a copy whose run started `STALL_TIMEOUT_SECS` or more before now (`acquire.md`).
-`is_unfinished(hash)` says whether the last listing noted showed the torrent not complete, stuck or moving.
-The pages' shared model reads it to give each copy its standing, so a settled copy whose torrent it names is on its way and not one to watch (rules 7 and 8, `ui.md`).
+`shown(hash)` says how the last listing noted showed the torrent: `Whole` (complete, or not listed), `Unfinished` (not complete, stuck or moving) or `Lost` (finished, with its files lost).
+A hash two torrents share is `Lost` only when both are (`a_lost_torrent_is_told_apart_from_an_unfinished_one`).
+The pages' shared model reads it to give each copy its standing, so a settled copy of an unfinished torrent is on its way and not one to watch (rules 7 and 8, `ui.md`), and a copy of a lost one is neither.
+The engine asks only `stuck_since`, which counts a lost torrent as stuck.
 `lost_ids()` gives the ids of the torrents that listing showed lost, and none until a listing is noted (`the_lost_torrents_are_those_of_the_last_listing`).
 The tree's build reads it to serve a whole copy before a lost one (`vfs.md`), and the pages' shared model to name the copy the library plays.
 `clear()` forgets everything, the unwritten changes below included; `AcquisitionEngine::forget_account` calls it at a switch to another debrid account.
@@ -52,4 +54,4 @@ The kept changes are held in memory only, so this holds when a write succeeds be
 At start-up `AppState::build` hands the stored rows to `restore`.
 Each counts as a torrent the last listing showed stuck, with the progress and the id it had then.
 So the first listing after a restart goes on with the run when nothing more of the torrent has arrived under the same id, ends it when something has, when the listing gives a speed above 0 or when the torrent is paused, and starts a new one when less has arrived or the hash is listed under another id.
-Until that listing a restored torrent counts as unfinished.
+Until that listing a restored torrent counts as unfinished, a lost one too, since the row does not say which it was.

@@ -646,9 +646,19 @@ impl Points {
     /// Whether `new` puts a kind of the sound or the channels on "Never" that was allowed.
     pub(crate) fn rules_out_another_sound(&self, new: &Points) -> bool {
         let sounds = Sound::ALL.map(AKind::Sound).into_iter();
-        sounds
-            .chain(Channels::ALL.map(AKind::Channels))
-            .any(|kind| new.is_never(kind) && !self.is_never(kind))
+        self.rules_out_another(new, sounds.chain(Channels::ALL.map(AKind::Channels)))
+    }
+
+    /// Whether `new` puts a codec or a kind of picture on "Never" that was allowed.
+    pub(crate) fn rules_out_another_codec_or_picture(&self, new: &Points) -> bool {
+        let codecs = Codec::ALL.map(AKind::Codec).into_iter();
+        self.rules_out_another(new, codecs.chain(Picture::ALL.map(AKind::Picture)))
+    }
+
+    /// Whether `new` puts one of `kinds` on "Never" that was allowed.
+    fn rules_out_another(&self, new: &Points, kinds: impl IntoIterator<Item = AKind>) -> bool {
+        let mut kinds = kinds.into_iter();
+        kinds.any(|kind| new.is_never(kind) && !self.is_never(kind))
     }
 
     /// Whether a file not read for its sound may do under `new` what nobody can tell yet: a kind of
@@ -967,6 +977,8 @@ pub(crate) fn shown_parts(q: &QualitySummary, points: &Points) -> (Parts, Option
 pub struct Revalued {
     /// The new points rule its kind out and the old ones do not.
     pub ruled_out: bool,
+    /// The new points rule its kind out, whatever the old ones do.
+    pub on_never: bool,
     /// Its points under the new set against those under the old one: `Less` when it loses some.
     pub points: std::cmp::Ordering,
 }
@@ -980,8 +992,10 @@ pub fn revalued(
     (is, new): (Option<&QualitySummary>, &Points),
 ) -> Revalued {
     let [was, is] = [was, is].map(|q| q.map(QualitySummary::kinds).unwrap_or_default());
+    let on_never = new.ruled_out(&is).is_some();
     Revalued {
-        ruled_out: new.ruled_out(&is).is_some() && old.ruled_out(&was).is_none(),
+        ruled_out: on_never && old.ruled_out(&was).is_none(),
+        on_never,
         points: new.total(&is).cmp(&old.total(&was)),
     }
 }
@@ -2485,6 +2499,8 @@ mod tests {
         assert_eq!(says(Some(&remux), &old, &new), (true, Greater));
         assert_eq!(says(Some(&remux), &new, &old), (false, Less));
         assert_eq!(says(Some(&remux), &new, &new), (false, Equal));
+        let still = revalued((Some(&remux), &new), (Some(&remux), &new));
+        assert!(still.on_never, "ruled out before the change too");
         assert_eq!(says(Some(&q(1080, 6_000)), &old, &new), (false, Equal));
         assert_eq!(says(None, &old, &new), (false, Less));
 

@@ -7,15 +7,17 @@ use crate::error::AppError;
 use crate::keeping::{self, StaysWith, TitleKey};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
-use crate::store::{episode_of_slot, title_of_miss_slot, ListSnapshot, OwnedStatus};
+use crate::store::{episode_of_slot, title_of_miss_slot, ListSnapshot, OwnedStatus, Store};
 use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{NextEpisode, ShowStatus};
 use crate::torrents::{Placement, TitleCopy, TorrentRecord};
+use crate::unfinished::Shown;
 use crate::users::UserRecord;
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
+use crate::watchlist::ListEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::warn;
 
@@ -66,42 +68,96 @@ pub(crate) enum CopyStanding {
     Available,
     /// Coming in: its record is `Pending`, or the last listing showed its torrent not complete.
     OnItsWay,
-    /// Neither: a settled copy whose torrent has left the account.
+    /// In the account with its files lost, so it neither plays nor comes in.
+    Lost,
+    /// None of these: a settled copy whose torrent has left the account.
     Gone,
 }
 
-/// The standing of a copy whose record is `status`, whose torrent is among the stored details
-/// when `in_details`, and which the last listing the scan noted showed not complete when
-/// `unfinished` (`Unfinished::is_unfinished`). A copy [`is_on_its_way`] is on its way, a
-/// `Verified` one among the stored details and shown complete is available, and any other is
-/// gone.
-pub(crate) fn copy_standing(
-    status: OwnedStatus,
-    in_details: bool,
-    unfinished: bool,
-) -> CopyStanding {
-    if is_on_its_way(status, unfinished) {
-        CopyStanding::OnItsWay
-    } else if in_details {
-        CopyStanding::Available
-    } else {
-        CopyStanding::Gone
+impl CopyStanding {
+    /// Whether the copy plays or is coming in. Any other counts for nothing in its title's state
+    /// (rule 8).
+    pub(crate) fn counts(self) -> bool {
+        matches!(self, CopyStanding::Available | CopyStanding::OnItsWay)
     }
 }
 
-/// Whether a copy whose record is `status`, and whose torrent the last listing the scan noted
-/// showed not complete when `unfinished`, is on its way (rule 8): its record is `Pending`, or it
-/// is unfinished. A title's page asks it of each copy's line, so the line and the card agree.
-pub(crate) fn is_on_its_way(status: OwnedStatus, unfinished: bool) -> bool {
-    status == OwnedStatus::Pending || unfinished
+/// The standing of a copy whose record is `status`, whose torrent is among the stored details
+/// when `in_details`, and which the last listing the scan noted showed as `shown`. A copy whose
+/// files are lost is lost whatever its record says, one that is `Pending` or unfinished is on its
+/// way (rule 8), a `Verified` one among the stored details is available, and any other is gone. A
+/// title's page asks it of each copy's line too, so the line and the card agree.
+pub(crate) fn copy_standing(status: OwnedStatus, in_details: bool, shown: Shown) -> CopyStanding {
+    match shown {
+        Shown::Lost => CopyStanding::Lost,
+        Shown::Unfinished => CopyStanding::OnItsWay,
+        Shown::Whole if status == OwnedStatus::Pending => CopyStanding::OnItsWay,
+        Shown::Whole if in_details => CopyStanding::Available,
+        Shown::Whole => CopyStanding::Gone,
+    }
+}
+
+/// Those of `episodes` of the show `show` that the episode monitor would fetch were no copy to
+/// supply them, by the rule it fetches by (`wanted::reconcile_title`), for the users whose
+/// `entries` list the show: never a special, and not an episode every lister has watched unless one
+/// of them keeps the show forever, since the library owned it. A show nobody lists yet is fetched
+/// for once it goes on the designated user's list, so its episodes count as fetched. A read of the
+/// plays that fails is an `Err`.
+pub(crate) async fn episodes_fetched_again(
+    store: &Store,
+    entries: &[ListEntry],
+    show: u64,
+    episodes: &[(u32, u32)],
+) -> Result<Vec<(u32, u32)>, AppError> {
+    let mut listers = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|e| e.media_type == MediaType::Show && e.tmdb_id == show)
+    {
+        let watched = store
+            .try_watch_of_titles(entry.user_id.clone(), vec![(MediaType::Show, show)])
+            .await?
+            .get(&(MediaType::Show, show))
+            .map(|w| w.watched(entry.counts_from))
+            .unwrap_or_default();
+        listers.push(crate::wanted::Lister {
+            user_id: entry.user_id.clone(),
+            watched_episodes: watched,
+            keep_forever: entry.keep_forever,
+            ui_added_at: None,
+        });
+    }
+    if listers.is_empty() {
+        let regular = episodes.iter().copied().filter(is_regular_episode);
+        return Ok(regular.collect());
+    }
+    let view = crate::wanted::TitleView {
+        tmdb_id: show,
+        media_type: MediaType::Show,
+        listers,
+        owned: Some(crate::wanted::Owned {
+            available: true,
+            owned_episodes: episodes.to_vec(),
+            covered_episodes: Vec::new(),
+        }),
+        aired_episodes: episodes.to_vec(),
+    };
+    let fetched = crate::wanted::reconcile_title(&view).into_iter();
+    let fetched = fetched.filter_map(|action| match action {
+        crate::wanted::Action::AcquireEpisode {
+            season, episode, ..
+        } => Some((season, episode)),
+        crate::wanted::Action::AcquireMovie { .. } => None,
+    });
+    Ok(fetched.collect())
 }
 
 /// What is known about one title, enough to decide its status.
 pub(crate) struct TitleFacts {
     pub listed: bool,
     pub kept: bool,
-    /// One of its copies is available or on its way: a copy whose torrent has left the account
-    /// ([`CopyStanding::Gone`]) counts for nothing (rule 8).
+    /// One of its copies is available or on its way: a copy whose torrent has left the account, or
+    /// whose files the debrid service has lost, counts for nothing ([`CopyStanding::counts`]).
     pub in_library: bool,
     /// One of its copies is available ([`CopyStanding::Available`]).
     pub available: bool,
@@ -382,8 +438,7 @@ pub(crate) struct ShowFacts<'a> {
     /// The episodes the episode monitor last planned to fetch (`store::EpisodePlan`); `None` when
     /// the show has no stored plan.
     pub plan: Option<&'a [(u32, u32)]>,
-    /// A slot of the show carries the mark of a title with no IMDB id, which holds back the whole
-    /// show (`fetch_pacing::FetchMiss::no_imdb_id`).
+    /// The show has no IMDB id, which holds back the whole of it ([`TitleFacts::cannot_fetch`]).
     pub marked: bool,
     /// The episodes whose slot holds a miss.
     pub missed: &'a HashSet<(u32, u32)>,
@@ -1312,7 +1367,7 @@ async fn read_library(
                 let standing = copy_standing(
                     copy.status,
                     present.contains(&hash),
-                    unfinished.is_unfinished(&hash),
+                    unfinished.shown(&hash),
                 );
                 copies_of
                     .entry((media_type_of(title.kind), title.tmdb_id))
@@ -1416,9 +1471,7 @@ async fn read_library(
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
-            in_library: copies
-                .iter()
-                .any(|(_, _, standing)| *standing != CopyStanding::Gone),
+            in_library: copies.iter().any(|(_, _, standing)| standing.counts()),
             available: copies
                 .iter()
                 .any(|(_, _, standing)| *standing == CopyStanding::Available),
@@ -1438,8 +1491,26 @@ async fn read_library(
         // slots and the episodes each copy supplies, as the library's tree places its files. A
         // copy on its way whose files are placed on no episode yet supplies the episode it was
         // fetched for, as the title's page and the episode monitor count it; an available copy
-        // placed on no episode supplies none, since its episodes are unknown (rule 11).
+        // placed on no episode supplies none, since its episodes are unknown (rule 11). The episode
+        // monitor plans no episode a lost copy holds while the copy is in the account, so those DMM
+        // would fetch count as planned here.
         let missing = if key.0 == MediaType::Show && facts.listed {
+            let mut planned = plans.get(&key.1).map(|plan| plan.episodes.clone());
+            let lost: Vec<(u32, u32)> = copies
+                .iter()
+                .filter(|(_, _, standing)| *standing == CopyStanding::Lost)
+                .flat_map(|(_, copy, _)| crate::tasks::supplied_episodes(copy))
+                .collect();
+            if !lost.is_empty() && facts.available {
+                match episodes_fetched_again(store, &lists.entries, key.1, &lost).await {
+                    Ok(wanted) => planned.get_or_insert_default().extend(wanted),
+                    Err(e) => warn!(
+                        "The library could not read who watched the episodes of tmdb {} whose copy \
+                         is lost: {e}",
+                        key.1
+                    ),
+                }
+            }
             let shown: Vec<(Vec<(u32, u32)>, CopyStanding)> = copies
                 .iter()
                 .map(|(_, copy, standing)| {
@@ -1453,8 +1524,8 @@ async fn read_library(
                 .collect();
             let none = HashSet::new();
             missing_of(episode_states(&ShowFacts {
-                plan: plans.get(&key.1).map(|plan| plan.episodes.as_slice()),
-                marked,
+                plan: planned.as_deref(),
+                marked: cannot_fetch,
                 missed: missed_episodes.get(&key.1).unwrap_or(&none),
                 copies: &shown,
             }))
@@ -1462,12 +1533,12 @@ async fn read_library(
             Vec::new()
         };
         // The copy the library plays, or else the one the planners rank best, before any whose
-        // torrent has left the account.
+        // torrent has left the account or whose files are lost.
         let place = |(hash, _, standing): &&(String, TitleCopy, CopyStanding)| {
             let place = by_hash
                 .get(hash)
                 .map(|rec| order.place(hash, rec, MediaKind::from(&key.0), key.1));
-            (*standing != CopyStanding::Gone, place)
+            (standing.counts(), place)
         };
         let best = match copies {
             [only] => Some(only),
@@ -2344,24 +2415,28 @@ mod tests {
     /// Rules 7 and 8: a copy is on its way while its record is `Pending` or the last listing showed
     /// its torrent not complete, available when it is `Verified`, among the stored details and
     /// shown complete, and gone when it is `Verified` and its torrent is neither among the stored
-    /// details nor shown unfinished.
+    /// details nor shown unfinished. One whose files are lost is lost whatever else holds.
     #[test]
     fn a_copys_standing_for_each_record_details_and_listing() {
-        use CopyStanding::{Available, Gone, OnItsWay};
-        for (status, in_details, unfinished, standing) in [
-            (OwnedStatus::Pending, false, false, OnItsWay),
-            (OwnedStatus::Pending, false, true, OnItsWay),
-            (OwnedStatus::Pending, true, false, OnItsWay),
-            (OwnedStatus::Pending, true, true, OnItsWay),
-            (OwnedStatus::Verified, false, false, Gone),
-            (OwnedStatus::Verified, false, true, OnItsWay),
-            (OwnedStatus::Verified, true, false, Available),
-            (OwnedStatus::Verified, true, true, OnItsWay),
+        use CopyStanding::{Available, Gone, Lost, OnItsWay};
+        for (status, in_details, shown, standing) in [
+            (OwnedStatus::Pending, false, Shown::Whole, OnItsWay),
+            (OwnedStatus::Pending, false, Shown::Unfinished, OnItsWay),
+            (OwnedStatus::Pending, false, Shown::Lost, Lost),
+            (OwnedStatus::Pending, true, Shown::Whole, OnItsWay),
+            (OwnedStatus::Pending, true, Shown::Unfinished, OnItsWay),
+            (OwnedStatus::Pending, true, Shown::Lost, Lost),
+            (OwnedStatus::Verified, false, Shown::Whole, Gone),
+            (OwnedStatus::Verified, false, Shown::Unfinished, OnItsWay),
+            (OwnedStatus::Verified, false, Shown::Lost, Lost),
+            (OwnedStatus::Verified, true, Shown::Whole, Available),
+            (OwnedStatus::Verified, true, Shown::Unfinished, OnItsWay),
+            (OwnedStatus::Verified, true, Shown::Lost, Lost),
         ] {
             assert_eq!(
-                copy_standing(status, in_details, unfinished),
+                copy_standing(status, in_details, shown),
                 standing,
-                "{status:?}, in the details: {in_details}, unfinished: {unfinished}"
+                "{status:?}, in the details: {in_details}, {shown:?}"
             );
         }
     }
@@ -4536,6 +4611,122 @@ mod tests {
             .note_listing(&[listed_torrent(&hash(1), "downloaded", 100.0)], 100);
         let cards = library_for(&l, &sam).await.cards();
         assert_eq!(by_id(&cards, 1).status, CardStatus::Listed);
+    }
+
+    /// `hash` as the debrid service lists a finished torrent whose files it has lost.
+    fn lost_torrent(hash: &str) -> crate::rd_client::Torrent {
+        crate::rd_client::Torrent {
+            lost: true,
+            ..listed_torrent(hash, "downloaded", 100.0)
+        }
+    }
+
+    /// A copy whose files the debrid service has lost is not coming in and counts for nothing in
+    /// its title's state: a listed film whose only copy it is waits to be fetched, as one with no
+    /// copy does, one on no list is not in the library, and a second copy that plays makes the film
+    /// a plain listed one.
+    #[tokio::test]
+    async fn a_title_whose_only_copy_is_lost_reads_as_one_with_no_copy() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        for id in [1, 2, 3] {
+            hold(&l.store, MediaType::Movie, id).await;
+        }
+        for id in [1, 2] {
+            list(&l.store, &sam, MediaType::Movie, id, false).await;
+        }
+        let second = hash(102);
+        l.store
+            .put_owned(
+                second.clone(),
+                record(MediaType::Movie, 2, OwnedStatus::Verified),
+            )
+            .await
+            .unwrap();
+        l.store
+            .put_infos(vec![(format!("id-{second}"), info(&second, "file.mkv"))])
+            .await
+            .unwrap();
+        l.app.engine.unfinished().note_listing(
+            &[
+                lost_torrent(&hash(1)),
+                lost_torrent(&hash(2)),
+                lost_torrent(&hash(3)),
+                listed_torrent(&second, "downloaded", 100.0),
+            ],
+            100,
+        );
+
+        let cards = library_for(&l, &sam).await.cards();
+        let only = by_id(&cards, 1);
+        assert_eq!(only.status, CardStatus::Waiting);
+        assert_eq!(only.reason, "On your list, waiting to be fetched");
+        assert_eq!(by_id(&cards, 2).status, CardStatus::Listed);
+        assert_eq!(by_id(&cards, 3).status, CardStatus::NotInLibrary);
+    }
+
+    /// The episodes only a lost copy holds are missing though the plan does not name them, since the
+    /// episode monitor counts the copy until `observe` removes it: each that DMM would fetch waits.
+    /// One every lister has watched is not wanted, so the card does not say it is missing.
+    #[tokio::test]
+    async fn a_shows_card_names_the_wanted_episodes_only_a_lost_copy_holds() {
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        let l = lib().await;
+        let s = &l.store;
+        let sam = person(s, "Sam").await;
+        hold_episodes(s, 1, &[(1, 1), (1, 2)]).await;
+        list(s, &sam, MediaType::Show, 1, false).await;
+        let pack = TitleCopy {
+            provides: vec![(0, 1), (1, 2), (2, 1), (2, 2), (2, 3)],
+            ..record(MediaType::Show, 1, OwnedStatus::Verified)
+        };
+        s.put_owned(hash(101), pack).await.unwrap();
+        let watched = WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 1,
+            item: ItemWatch {
+                season: 2,
+                episode: 1,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(500),
+            },
+        };
+        s.merge_watch(sam.id.clone(), vec![watched]).await.unwrap();
+        l.app.engine.unfinished().note_listing(
+            &[
+                listed_torrent(&hash(1), "downloaded", 100.0),
+                lost_torrent(&hash(101)),
+            ],
+            100,
+        );
+
+        let card = library_for(&l, &sam)
+            .await
+            .card((MediaType::Show, 1))
+            .unwrap();
+        assert_eq!(card.status, CardStatus::Waiting);
+        assert_eq!(
+            card.reason,
+            "On your list, S02E02 and S02E03 waiting to be fetched"
+        );
+
+        // A show TMDB gives no IMDB id cannot be searched for, as a film's card says of itself.
+        let no_id = TitleRecord {
+            title: "Identified 1".into(),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        s.put_title(MediaType::Show, 1, no_id).await.unwrap();
+        let card = library_for(&l, &sam)
+            .await
+            .card((MediaType::Show, 1))
+            .unwrap();
+        assert_eq!(
+            card.reason,
+            "On your list, S02E02 and S02E03 cannot be fetched. The show's details are incomplete."
+        );
     }
 
     /// Rule 8: a copy whose torrent has left the account, settled and no longer among the stored
