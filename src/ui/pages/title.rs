@@ -1593,7 +1593,9 @@ async fn show(
             .is_some_and(|(status, _)| *status == CardStatus::Waiting);
     let on_a_list =
         |e: &crate::watchlist::ListEntry| (&e.media_type, e.tmdb_id) == (&title.0, title.1);
-    let searched_for = has_imdb_id && library.lists().entries.iter().any(on_a_list);
+    // A title an earlier run marked as one it cannot fetch says so above, so its copy promises none.
+    let searched_for =
+        has_imdb_id && !cannot_fetch && library.lists().entries.iter().any(on_a_list);
     let lines = holds.as_deref().unwrap_or_default();
     let files_lost = lost_words(ctx, library.lists(), &records, &title, lines, searched_for).await;
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
@@ -4837,6 +4839,8 @@ mod tests {
         others_lost: usize,
         /// Whether the library holds a second copy, which plays.
         a_second_copy: bool,
+        /// Whether a run marked the film as one with no IMDb id.
+        marked: bool,
         status: OwnedStatus,
     }
 
@@ -4882,6 +4886,10 @@ mod tests {
         r.app.engine.set_fetching_enabled(film.fetching);
         let now = crate::now_unix_secs();
         r.app.engine.unfinished().note_listing(&listing, now);
+        if film.marked {
+            let slot = crate::store::movie_slot(1);
+            r.store.record_no_imdb_id(slot, now).await.unwrap();
+        }
         // `observe` is what counts the lost; it would also check a copy still being checked.
         if film.others_lost > 0 {
             r.app.engine.observe(&listing).await;
@@ -4906,11 +4914,21 @@ mod tests {
             fetching: true,
             others_lost: 0,
             a_second_copy: false,
+            marked: false,
             status: OwnedStatus::Verified,
         };
         let waiting = "On your list, waiting to be fetched";
         for (case, film, state, again) in [
             ("listed", FILM, waiting, true),
+            (
+                "marked as one with no IMDb id by an earlier run",
+                LostFilm {
+                    marked: true,
+                    ..FILM
+                },
+                "On your list, cannot be fetched: its details are incomplete",
+                false,
+            ),
             (
                 "still being checked",
                 LostFilm {

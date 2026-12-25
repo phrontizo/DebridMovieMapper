@@ -568,10 +568,10 @@ Its counts of titles and duplicates are what the scan's own planners give, on th
 | Count | What it is |
 |---|---|
 | copies ruled out | The files of films and episodes of a kind the new points rule out and the old ones did not, and how many of them the upgrade engine may replace. |
-| copies that lose or gain points | The files whose total falls or rises (`points::revalued`). |
+| copies that lose or gain points | The files whose total falls or rises (`points::revalued`), without those counted as ruled out (`a_ruled_out_copy_is_not_said_to_lose_points_too`). |
 | titles played from another copy | The films and episodes whose slot `selection::plan_slots` moves under the new points, the films it makes one for, which play from another copy until then, and those played from a duplicate counted next. |
 | duplicates | The torrents `tasks::plan_dedup` removes under the new points, less those `tasks::needed_torrents` keeps. It is 0 while the removal of duplicates is off. |
-| files not read yet | The files that wait to be read for their picture (rule 19), or for their sound where the new points make a difference there (rule 40), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
+| files not read yet | The files a slot can name (`selection::files_a_slot_can_name`) that wait to be read for their picture (rule 19), or for their sound where the new points make a difference there (rule 40), and how many more titles and duplicates there can be once each has turned out to be what its names say. |
 
 Each file is judged once under the stored points and once under the new ones, since the points say which of its sound tracks counts (`Judged::under`, `a_change_of_the_sound_is_counted_by_the_track_it_picks`).
 
@@ -586,11 +586,18 @@ That is a number at most, since a file can turn out to be something else.
 Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
 Where the new points put a kind of the sound, the channels, the codec or the picture on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
 For a codec or a picture those are the files not read at all, since one that waits for its sound alone has said both.
+Of an episode a torrent holds in several files each is asked about by what is unread of that file (`each_file_of_an_episode_is_asked_about_by_what_is_unread_of_it`).
 A file whose name gives a kind on "Never" is not counted there, since the first line has it already, and beside such files the sentence says "more copies" (`a_file_its_name_rules_out_is_said_once`).
-It then says what DMM does with them as the first line does, by what the upgrade engine may replace: "and replaces those when it finds a release you allow", "and replaces up to 2 of those …", or "and leaves those as they are", as for a title that is leaving (`a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do`).
+It then says what DMM does with them (`can_be_found`).
+Where the scan would play each film or episode of the file from another copy, it says "and plays its title from another copy the library has", also with the upgrade engine off, and promises no replacement (`a_copy_that_can_turn_out_ruled_out_gives_way_to_another_the_library_has`).
+`OtherCopies` asks that of the scan's own planner (`selection::plan_slots`), over the copies that hold the film or episode, with the file taken to be of the kind (`languages::Judged::take_as`).
+So a copy that is lost, ruled out itself or in the wrong language is no other copy.
+For the rest it goes by what the upgrade engine may replace, as the first line does: "and replaces those when it finds a release you allow", "and replaces up to 2 of those …", or "and leaves those as they are", as for a title that is leaving (`a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do`).
+Its words are for one or for several by how many can turn out so, and not by how many are unread (`one_copy_and_one_title_read_as_one`).
 
 What the upgrade engine may replace is its own answer (`upgrade::RuledOutCopies`, `upgrade.md`), without the copies that are duplicates, which go or stay but are not fetched anew (ruling 66, `a_ruled_out_copy_is_promised_only_what_the_engine_may_do`).
 Only settled copies whose files are read count, and the cached listings stand for the debrid account, so the page asks the provider nothing.
+A torrent whose files the debrid service has lost is left out of them, as the scan leaves it out (`a_lost_copy_moves_no_title_and_makes_no_duplicate`).
 The planners are asked as they will run once the day of hold after this change is over: what an admin decided and what the files count as is read as of a day later, and neither a hold that is running nor a library in use turns a count into 0.
 They run on a thread of their own, since they go through the whole library several times.
 
@@ -599,9 +606,10 @@ A save asks in any of these cases, and is saved at once in every other (`a_chang
 - A copy is ruled out, or loses or gains points.
 - The new points move a title or remove a duplicate that the stored ones do not, now or once every file is read.
 - A day of hold runs, that after this build's first start among them, and the new points move or remove anything, now or then.
-- A file is still to be read for its sound, and the new points put a kind of the sound or the channels on "Never" or tell the kinds of one of the two rows apart for the first time (`Points::asks_more_of_the_sound`, `a_sound_no_name_gives_is_asked_about_until_the_files_are_read_for_it`).
+- A file is still to be read for its sound, and the new points tell the kinds of the sound or of the channels apart for the first time (`Points::starts_to_weigh_the_sound`).
+- A file can turn out to be of a kind the new points put on "Never" once it is read for that kind (`Preview::can_be_ruled_out`, `a_sound_no_name_gives_is_asked_about_until_the_files_are_read_for_it`, `a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read`).
   Names seldom say mono, so the counts alone would let such a change through unseen.
-- A file is still to be read for its codec and picture, and the new points put a codec or a kind of picture on "Never" (`Points::rules_out_another_codec_or_picture`, `a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read`).
+  A file whose name gives a kind on "Never" already asks nothing (`an_unread_file_ruled_out_before_asks_nothing`).
 - The upgrade engine is on, the library holds a settled copy, and releases can beat copies that kept their points: the step falls, a kind's number rises, or a "Never" is taken off (`Points::lets_more_win`, ruling 65, `a_change_that_lets_other_releases_win_asks`).
 
 With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).
@@ -1155,7 +1163,7 @@ The figure is rounded down and shown only below 100, and it can be a scan interv
 A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
 A copy whose files the debrid service has lost ends with how it arrived, and a `p.lost` under its line says "The debrid service no longer has its files." (`title::lost_words`).
 That goes on "DMM fetches another copy if they do not come back." only where `observe` would have one fetched (`a_lost_film_says_so_and_whether_dmm_fetches_another`):
-the title is on a list and has an IMDB id, no other copy of it plays or comes in, and `AcquisitionEngine::replaces_when_lost` answers yes, which it does not while fetches are off or too many torrents are lost at once.
+the title is on a list and has an IMDB id, no run marked it as one that cannot be fetched, no other copy of it plays or comes in, and `AcquisitionEngine::replaces_when_lost` answers yes, which it does not while fetches are off or too many torrents are lost at once.
 For a show it takes one episode of the copy that no other copy holds and the episode monitor would fetch (`a_lost_pack_is_fetched_again_only_for_episodes_that_are_wanted`).
 No line shows a hash or a file name.
 On an admin's page each line links to its copy's page, `/ui/copy/{id}` (`copy::copy_path`); a member's lines are plain text, so a member's page carries no copy's address.
@@ -1383,7 +1391,7 @@ A file kept for every slot offers "Stop keeping it", a link to `…/unkeep?file=
 A file that passed, one due a read and one beside a title offer neither (`a_file_that_passes_or_is_due_offers_nothing`).
 
 `GET …/keep` draws the confirming screen (`Steps::confirms`), headed by the link's words, under the file's name, size and what it is shown as, or the release's name, with one filled button, "Keep it", which waits as "Keeping…", and "Back to the copy".
-Its sentences say "DMM no longer judges it by its languages, and no upgrade replaces it.", or the first clause alone where the upgrade pass would not replace the file (ruling AD); "The library plays it for S02E03, in place of the copy it plays now." only while another copy's file holds a slot the keep would take (`languages::slots_to_take`; `the_screen_names_the_slot_only_when_another_copy_holds_it`); and "It still goes when nobody lists Breaking Bad (2008).", left out for a set DMM could not split (`a_set_dmm_could_not_split_does_not_say_it_goes`) and, logged at warn, while the copy's corrections cannot be read, since such a set cannot then be told.
+Its sentences say "DMM no longer judges it by its languages, and no upgrade replaces it.", or the first clause alone where the upgrade pass would not replace the file (ruling AD); "The library plays it for S02E03, in place of the copy it plays now." only while another copy's file holds a slot the keep would take (`languages::slots_to_take`; `the_screen_names_the_slot_only_when_another_copy_holds_it`), or only "The library plays it for S02E03." while the copy that slot names has lost its files, since that one does not play now; and "It still goes when nobody lists Breaking Bad (2008).", left out for a set DMM could not split (`a_set_dmm_could_not_split_does_not_say_it_goes`) and, logged at warn, while the copy's corrections cannot be read, since such a set cannot then be told.
 Several films or episodes are joined with "and" in the first and "or" in the second, "Heat (1995), Ronin (1998) or S01E02" (`copy::joined`).
 Its form carries the file's index and its path (`file` and `path`).
 A file it cannot keep gets a sentence with 409 and no button: "The file no longer fails the language check.", "The copy's files have changed." for one that is gone, "The debrid service no longer lists this copy.", "The file is marked as bad.", "DMM never fetches this release again." or "DMM has not checked its languages yet." (`copy::nothing_to_keep`); one kept already gets "Kept." as a plain notice (`Steps::done_already`), with 200 and no button (`the_notices_follow_the_store`).

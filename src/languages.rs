@@ -8,7 +8,7 @@ use crate::acquire::{audio_unchecked, lang_req};
 use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::error::AppError;
-use crate::points::{Channels, Picture, Points, Sound};
+use crate::points::{AKind, Channels, Picture, Points, Sound};
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, Verify,
     Video,
@@ -500,6 +500,8 @@ struct JudgedFile {
     sound_due: bool,
     /// A person placed it on its episodes by a correction ([`Judged::with_corrections`]).
     placed_by_a_person: bool,
+    /// The kind it is taken to be of, whatever was read of it ([`Judged::take_as`]).
+    taken_as: Option<AKind>,
 }
 
 /// The tracks of a file and the languages wanted of its sound, from which the points pick the track
@@ -804,6 +806,13 @@ impl JudgedFile {
         let heard = (self.heard.as_deref())
             .map(|heard| (heard.tracks.as_slice(), heard.languages.as_ref()));
         let counted = put_kinds(quality, self.named, self.video, heard, points);
+        match self.taken_as {
+            Some(AKind::Codec(codec)) => quality.codec = Some(codec),
+            Some(AKind::Picture(picture)) => quality.picture = Some(picture),
+            Some(AKind::Sound(sound)) => quality.sound = Some(sound),
+            Some(AKind::Channels(channels)) => quality.channels = Some(channels),
+            Some(AKind::Resolution(_) | AKind::Source(_)) | None => {}
+        }
         quality.kinds_due = self.kinds_due(points);
         counted
     }
@@ -926,6 +935,7 @@ impl Stored<'_> {
             picture_due: is_due_for_its_picture(path, video),
             sound_due: readable && !reading.is_some_and(|r| r.sound_read),
             placed_by_a_person: false,
+            taken_as: None,
         }
     }
 
@@ -1320,6 +1330,7 @@ impl Judged {
             picture_due: false,
             sound_due: false,
             placed_by_a_person: false,
+            taken_as: None,
         };
         let release = JudgedTorrent {
             files: paths.map(|path| (path, passed.clone())).collect(),
@@ -1350,6 +1361,16 @@ impl Judged {
             }
         }
         self
+    }
+
+    /// Take the file `path` of the torrent `hash` to be of `kind`, a codec, a picture, a sound or a
+    /// channel count, or with `None` as what was read of it again. For asking what the planners would
+    /// do once an unread file turns out to be of that kind; nothing is moved or removed by it.
+    pub(crate) fn take_as(&mut self, hash: &str, path: &str, kind: Option<AKind>) {
+        let torrent = self.torrents.get_mut(&hash.to_ascii_lowercase());
+        if let Some(file) = torrent.and_then(|torrent| torrent.files.get_mut(path)) {
+            file.taken_as = kind;
+        }
     }
 
     /// Whether the file `path` of the torrent `hash` has the wrong sound but does not make its copy
@@ -1688,7 +1709,9 @@ pub(crate) async fn slots_to_take(
         return Ok(Vec::new());
     }
     let infos = store.load_all_infos().await;
-    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    let mut hidden = app.repair_manager.hidden_torrent_ids().await;
+    // The repoint moves no slot onto a copy whose files are lost either.
+    hidden.extend(app.engine.unfinished().lost_ids());
     let corrections = store.try_all_corrections().await?;
     let listed = infos
         .values()

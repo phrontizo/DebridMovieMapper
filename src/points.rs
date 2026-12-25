@@ -643,31 +643,33 @@ impl Points {
         [differs(&sound), differs(&channels)]
     }
 
-    /// Whether `new` puts a kind of the sound or the channels on "Never" that was allowed.
-    pub(crate) fn rules_out_another_sound(&self, new: &Points) -> bool {
+    /// A kind of the sound or the channels that was allowed and that `new` puts on "Never".
+    pub(crate) fn rules_out_another_sound(&self, new: &Points) -> Option<AKind> {
         let sounds = Sound::ALL.map(AKind::Sound).into_iter();
         self.rules_out_another(new, sounds.chain(Channels::ALL.map(AKind::Channels)))
     }
 
-    /// Whether `new` puts a codec or a kind of picture on "Never" that was allowed.
-    pub(crate) fn rules_out_another_codec_or_picture(&self, new: &Points) -> bool {
+    /// A codec or a kind of picture that was allowed and that `new` puts on "Never".
+    pub(crate) fn rules_out_another_codec_or_picture(&self, new: &Points) -> Option<AKind> {
         let codecs = Codec::ALL.map(AKind::Codec).into_iter();
         self.rules_out_another(new, codecs.chain(Picture::ALL.map(AKind::Picture)))
     }
 
-    /// Whether `new` puts one of `kinds` on "Never" that was allowed.
-    fn rules_out_another(&self, new: &Points, kinds: impl IntoIterator<Item = AKind>) -> bool {
+    /// The first of `kinds` that was allowed and that `new` puts on "Never".
+    fn rules_out_another(
+        &self,
+        new: &Points,
+        kinds: impl IntoIterator<Item = AKind>,
+    ) -> Option<AKind> {
         let mut kinds = kinds.into_iter();
-        kinds.any(|kind| new.is_never(kind) && !self.is_never(kind))
+        kinds.find(|kind| new.is_never(*kind) && !self.is_never(*kind))
     }
 
-    /// Whether a file not read for its sound may do under `new` what nobody can tell yet: a kind of
-    /// the sound or the channels is ruled out, or one of the two rows starts to make a difference
-    /// (rule 29).
-    pub(crate) fn asks_more_of_the_sound(&self, new: &Points) -> bool {
+    /// Whether the sound or the channels start to make a difference under `new`, so that a file not
+    /// read for its sound holds back what is compared with it from then on (rule 29).
+    pub(crate) fn starts_to_weigh_the_sound(&self, new: &Points) -> bool {
         let (was, is) = (self.sound_rows_that_matter(), new.sound_rows_that_matter());
-        let mut rows = was.into_iter().zip(is);
-        rows.any(|(was, is)| is && !was) || self.rules_out_another_sound(new)
+        was.into_iter().zip(is).any(|(was, is)| is && !was)
     }
 
     /// Whether neither the format nor the channel count of a sound track is "Never", and how many
