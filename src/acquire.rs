@@ -2576,8 +2576,16 @@ impl AcquisitionEngine {
             MediaKind::Series
                 if settling.rec.fetched_for.is_none() && settling.rec.files_read() =>
             {
-                settling
-                    .rec
+                // An earlier build placed an extra on the episode its name gives too, and the slot
+                // went to the file listed last.
+                let listed = (crate::vfs::emittable_video_files(info).into_iter())
+                    .map(|f| f.path.as_str())
+                    .collect();
+                let placed = crate::keeping::placed_by_a_person(settling.rec, corrections);
+                let without = (settling.rec).without_extras(&listed, |path| placed.contains(path));
+                without
+                    .as_ref()
+                    .map_or(settling.rec, |(record, _)| record)
                     .episode_files(req.tmdb_id)
                     .into_iter()
                     .filter_map(|(s, e, f)| {
@@ -16801,6 +16809,74 @@ mod tests {
             "A/Show.S01E01.mkv",
             "the slot serves the file observe probed"
         );
+    }
+
+    /// An extra that carries an episode's code is no copy of it beside the episode's own file: that
+    /// one is probed and gets the slot, though the extra is listed first. An episode the torrent
+    /// holds in its extras folder alone is still supplied by it.
+    #[tokio::test]
+    async fn observe_slots_the_episode_and_not_an_extra_listed_before_it() {
+        let extra = "Show S01/Extras/Animatics - S01E01 Pilot [720p].mkv";
+        let own = "Show S01/[rls] Show S01E01 Pilot [1080p].mkv";
+        let misplaced = "Show S01/Extras/Show S01E02 [1080p].mkv";
+        for (episode, serves, probed) in
+            [(1, own, "https://cdn/f1"), (2, misplaced, "https://cdn/f2")]
+        {
+            let (st, _, prober) = observe_show_torrent(&[extra, own, misplaced], 1, episode).await;
+            let rec = st.get_owned("hp".into()).await.unwrap();
+            assert_eq!(rec.status, OwnedStatus::Verified);
+            assert_eq!(rec.provides, [(1, 1), (1, 2)]);
+            assert_eq!(*prober.urls.lock().unwrap(), [probed]);
+            let slot = crate::store::episode_slot(27205, 1, episode);
+            let entry = st.get_selection(slot).await.unwrap();
+            assert_eq!(entry.file_path, serves);
+        }
+    }
+
+    /// A pack a move brought over, whose record places an extra on the episode of another file as
+    /// an earlier build did, is checked by that other file, and its slot goes to it, though the
+    /// extra is listed last.
+    #[tokio::test]
+    async fn a_moved_pack_gets_no_slot_on_an_extra_its_record_places_on_an_episode() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let own = "Show S01/[rls] Show S01E01 Pilot [1080p].mkv";
+        let extra = "Show S01/extras/Animatics - S01E01 Pilot [720p].mkv";
+        let st = store();
+        let title = crate::vfs::MediaType::Show;
+        let origin = crate::watchlist::EntryOrigin::Ui;
+        crate::tasks::test_support::list(&st, "alex", title, 27205, origin, 1).await;
+        let files = vec![
+            episode_file(own, 270_000_000, 27205, &[(1, 1)]),
+            episode_file(extra, 40_000_000, 27205, &[(1, 1)]),
+        ];
+        let record = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..added_directly(vec![show(27205, "Show", "2023")], files)
+        };
+        st.put_torrent("hp".into(), record).await.unwrap();
+        waiting_in_a_move(&st, "hp").await;
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("hp", "hp", "downloaded", 100.0)],
+            torrent_info: Some(TI {
+                id: "hp".into(),
+                hash: "hp".into(),
+                status: "downloaded".into(),
+                files: vec![
+                    video(1, own, 270_000_000, 1),
+                    video(2, extra, 40_000_000, 1),
+                ],
+                ..Default::default()
+            }),
+            resolved_url: Some("https://cdn/f1".into()),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), vec![], &st);
+        eng.observe(&provider.torrents).await;
+        let settled = st.get_torrent("hp".into()).await.unwrap();
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        let slot = crate::store::episode_slot(27205, 1, 1);
+        let entry = st.get_selection(slot).await.unwrap();
+        assert_eq!(entry.file_path, own);
     }
 
     /// A pack whose files carry `NxM` codes (`Show - 2x05 - Title.mkv`) supplies the episode it was

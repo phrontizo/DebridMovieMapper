@@ -1189,6 +1189,129 @@ async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: 
     }
 }
 
+/// Put right the records of the torrents `torrents` lists that an earlier build wrote with an extra
+/// on an episode the torrent holds in a file of its own ([`TorrentRecord::without_extras`]), in the
+/// store and in `records`. A slot that names the extra goes to that file first, so a pick keeps its
+/// mark, which names the torrent. A file a person placed (`corrections`) or an admin keeps stays as
+/// it is. A torrent read within the idle window, and one whose record or corrections changed
+/// meanwhile, is left for a later tick. Nothing is deleted.
+async fn take_extras_off_episodes(
+    app: &AppState,
+    config: &crate::config::Config,
+    torrents: &[&Torrent],
+    corrections: &crate::corrections::AllCorrections,
+    records: &mut HashMap<String, TorrentRecord>,
+) {
+    let store = &app.store;
+    let idle_window = Duration::from_secs(config.upgrade.idle_secs);
+    let mut keeps = None;
+    for torrent in torrents.iter().filter(|t| t.status == "downloaded") {
+        let hash = torrent.hash.to_ascii_lowercase();
+        let Some(record) = records.get(&hash) else {
+            continue;
+        };
+        let on_an_episode = |f: &crate::torrents::FileRecord| {
+            matches!(f.placement, crate::torrents::Placement::Episodes { .. })
+        };
+        let mut files = record.read_files().iter();
+        let holds_an_extra = files.any(|f| on_an_episode(f) && crate::vfs::in_extras_dir(&f.path));
+        if !holds_an_extra
+            || record.status != crate::store::OwnedStatus::Verified
+            || corrections.unreadable.contains(&hash)
+        {
+            continue;
+        }
+        let Some(info) = store.get_info(torrent.id.clone()).await else {
+            continue;
+        };
+        if keeps.is_none() {
+            match store.try_all_keeps().await {
+                Ok(read) => keeps = Some(read),
+                Err(e) => {
+                    warn!("scan: the files an admin keeps could not be read ({e}); no extra is taken off an episode this tick");
+                    return;
+                }
+            }
+        }
+        let kept = keeps.as_ref().and_then(|keeps| keeps.get(&hash));
+        let of_it = corrections.of(&hash);
+        let placed = crate::keeping::placed_by_a_person(record, of_it);
+        let spared = |path: &str| {
+            placed.contains(path) || kept.is_some_and(|files| files.contains_key(path))
+        };
+        let listed = (crate::vfs::emittable_video_files(&info).into_iter())
+            .map(|f| f.path.as_str())
+            .collect();
+        let Some((after, taken_off)) = record.without_extras(&listed, spared) else {
+            continue;
+        };
+        if !app.read_activity.torrents_idle([&hash], idle_window).await {
+            debug!(
+                "scan: extras of {} are placed on episodes; put right once it is not being read",
+                short_hash(&hash)
+            );
+            continue;
+        }
+        let written = async {
+            for off in &taken_off {
+                let slot = crate::store::episode_slot(off.show, off.episode.0, off.episode.1);
+                let held = store.get_selection(slot.clone()).await;
+                let held = held.filter(|entry| {
+                    entry.hash.eq_ignore_ascii_case(&hash) && entry.file_path == off.extra
+                });
+                if let Some(expected) = held {
+                    let new = crate::store::SelectionEntry {
+                        hash: expected.hash.clone(),
+                        file_path: off.own.clone(),
+                    };
+                    let unless = Some(expected.hash.clone());
+                    let moved = crate::store::SlotMove {
+                        slot,
+                        expected,
+                        new,
+                        unless,
+                    };
+                    store.repoint_selections_unless_picked(vec![moved]).await?;
+                }
+            }
+            let copy = crate::correcting::CopyChange {
+                hash: hash.clone(),
+                before: record.clone(),
+                after: after.clone(),
+                corrections: of_it.to_vec(),
+                corrections_before: of_it.to_vec(),
+                slots: Vec::new(),
+            };
+            let write = crate::store::CorrectionWrite {
+                copies: vec![copy],
+                lists: Vec::new(),
+                plays: Vec::new(),
+                now: crate::now_unix_secs(),
+                numbering: None,
+            };
+            store.apply_correction(write).await
+        };
+        match written.await {
+            Ok(true) => {
+                info!(
+                    "scan: {} episode(s) of {} were placed on extras too; the torrent's own files keep them",
+                    taken_off.len(),
+                    short_hash(&hash)
+                );
+                records.insert(hash, after);
+            }
+            Ok(false) => debug!(
+                "scan: the record of {} changed while its extras were taken off its episodes; trying again at the next scan",
+                short_hash(&hash)
+            ),
+            Err(e) => warn!(
+                "scan: the extras of {} could not be taken off its episodes ({e}); trying again at the next scan",
+                short_hash(&hash)
+            ),
+        }
+    }
+}
+
 /// How a [`scan_tick`] ended.
 enum TickEnd {
     /// Shutdown was requested during the identity reads (nothing was recorded) or while the tick
@@ -1621,7 +1744,8 @@ async fn scan_tick(
 
     // What each listed torrent is shown as comes from its record, read once here: a record whose
     // files are read is shown as it is, and only the files of the others are placed.
-    let records: HashMap<String, TorrentRecord> = store.all_torrents().await.into_iter().collect();
+    let mut records: HashMap<String, TorrentRecord> =
+        store.all_torrents().await.into_iter().collect();
     let removed_lately = removed_since(store, listing_at).await;
     // The tick's TMDB circuit breaker: set by the first placing whose TMDB search failed, after
     // which no placing of the tick that would search asks TMDB again.
@@ -1640,6 +1764,9 @@ async fn scan_tick(
             None
         }
     };
+    if let Some(corrections) = &corrections {
+        take_extras_off_episodes(app, &config, &deduped_torrents, corrections, &mut records).await;
+    }
     let can_place = corrections.is_some();
     let no_corrections = crate::corrections::AllCorrections::default();
     let numberings = store.numberings();
@@ -24676,6 +24803,79 @@ mod scan_tick_tests {
                 assert_eq!(gone, ["tless"]);
             }
         }
+    }
+
+    /// A record an earlier build wrote places an extra on the episode of another file too, and a
+    /// slot can name the extra, as on Rick and Morty's first season. The scan takes the extra off
+    /// and moves the slot, a pick's mark kept, once the torrent is not being read. The torrent
+    /// supplies the same episodes, so nothing is deleted or due. An extra a person placed, one an
+    /// admin keeps and an episode only the extras folder holds stay as they are.
+    #[tokio::test]
+    async fn a_stored_extra_comes_off_an_episode_the_torrent_holds_in_another_file() {
+        use crate::torrents::fixtures::{added_directly, beside, episode_file, show};
+        const MB: u64 = 1_000_000;
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let own = |e: u32| format!("S1/[pseudo] Show S01E{e:02} [1080p].mkv");
+        let extra = |e: u32| format!("S1/Extras/Animatics - S01E{e:02} [720p].mkv");
+        let store = Store::in_memory();
+        let on = |path: &str, bytes, episode| episode_file(path, bytes, 11, &[(1, episode)]);
+        let mut files: Vec<_> = (1..=4).map(|e| on(&extra(e), 40 * MB, e)).collect();
+        files.extend((1..=3).map(|e| on(&own(e), 270 * MB, e)));
+        let record = added_directly(vec![show(11, "Show", "2013")], files.clone());
+        store.put_torrent("h1".into(), record).await.unwrap();
+        crate::languages::fixtures::read_every_file(&store).await;
+        // A person placed the second extra on its episode, and an admin keeps the third.
+        let nothing = crate::torrents::Placement::Nothing { beside: None };
+        let placed = files[1].placement.clone();
+        let made = crate::corrections::fixtures::correction(&extra(2), 40 * MB, nothing, placed);
+        let row = store.put_corrections("h1".into(), vec![made]);
+        row.await.unwrap();
+        keep(&store, &extra(3), 40 * MB).await;
+        let slot = crate::store::episode_slot(11, 1, 1);
+        let on_the = |path: String| crate::store::SelectionEntry {
+            hash: "h1".into(),
+            file_path: path,
+        };
+        let entry = on_the(extra(1));
+        store.put_selection(slot.clone(), entry).await.unwrap();
+        let marks = vec![(slot.clone(), crate::selection::fixtures::mark("h1"))];
+        store.put_slot_picks(marks).await.unwrap();
+
+        let listed: Vec<(&str, u64)> = files.iter().map(|f| (f.path.as_str(), f.bytes)).collect();
+        let provider = listing_of(&[named("t1", "h1", "S1", &listed)]);
+        let deleted = provider.deleted.clone();
+        let mut app = app(store.clone(), Arc::new(provider), None, true).await;
+        app.read_activity.touch("h1").await;
+        let mut state = start_scan_state(&app).await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let stored = || async { store.get_torrent("h1".into()).await.unwrap() };
+        let placed_as = |rec: &TorrentRecord| -> Vec<_> {
+            let files = rec.read_files().iter();
+            files.map(|f| f.placement.clone()).collect()
+        };
+        let before: Vec<_> = files.iter().map(|f| f.placement.clone()).collect();
+        assert_eq!(placed_as(&stored().await), before, "it is being read");
+
+        app.read_activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let mut after = before.clone();
+        after[0] = beside("", 0, crate::scraper::MediaKind::Series, 11).placement;
+        assert_eq!(placed_as(&stored().await), after);
+        assert_eq!(stored().await.read_files()[0].quality, None);
+        assert_eq!(
+            stored().await.episodes_of(11),
+            [(1, 1), (1, 2), (1, 3), (1, 4)]
+        );
+        let entry = store.get_selection(slot.clone()).await.unwrap();
+        assert_eq!(entry, on_the(own(1)));
+        let marks = store.try_live_slot_picks().await.unwrap();
+        assert!(marks.contains_key(&slot));
+        let served = served_season_01(&app).await;
+        assert!(
+            served.contains(&"Show (2013) - S01E01.mkv".to_string()),
+            "{served:?}"
+        );
+        assert!(deleted.lock().unwrap().is_empty());
     }
 
     /// While the copy a film's slot names is lost, the tree serves the best whole one by the

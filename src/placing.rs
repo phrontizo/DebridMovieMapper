@@ -270,7 +270,9 @@ fn sizes_unknown(
 /// 17). A torrent is split only when its names tell two titles apart for certain. The files whose
 /// names are not weak ([`FileName`]) and give something to search are grouped by key. When they
 /// make one group or none, the whole torrent is one group. When they make two or more, each other
-/// file is a group of its own.
+/// file is a group of its own. An extra of an episode the torrent holds in another file
+/// ([`vfs::coded_extras`]) tells no title apart: it is in the group its own name gives, when a file
+/// that is no such extra gives that one too, and else in the group of that other file.
 pub(crate) fn name_groups(info: &TorrentInfo) -> Vec<Vec<usize>> {
     named_groups(info)
         .into_iter()
@@ -301,6 +303,11 @@ fn named_groups(info: &TorrentInfo) -> Vec<(Vec<usize>, Search)> {
         .into_iter()
         .map(|i| (i, FileName::read(&info.files[i].path, torrent_name)))
         .collect();
+    let path = |i: usize| info.files[i].path.as_str();
+    let paths: Vec<&str> = names.iter().map(|&(i, _)| path(i)).collect();
+    let of_an_episode = vfs::coded_extras(&paths);
+    let (extras, names): (Vec<_>, Vec<_>) =
+        (names.into_iter()).partition(|&(i, _)| of_an_episode.contains_key(path(i)));
     let mut groups: Vec<(Vec<usize>, Search)> = Vec::new();
     let mut by_key: HashMap<TitleKey, usize> = HashMap::new();
     for (i, name) in &names {
@@ -317,7 +324,8 @@ fn named_groups(info: &TorrentInfo) -> Vec<(Vec<usize>, Search)> {
         }
     }
     if groups.len() <= 1 {
-        let all: Vec<usize> = names.into_iter().map(|(i, _)| i).collect();
+        let mut all: Vec<usize> = names.into_iter().chain(extras).map(|(i, _)| i).collect();
+        all.sort_unstable();
         return if all.is_empty() {
             Vec::new()
         } else {
@@ -332,6 +340,19 @@ fn named_groups(info: &TorrentInfo) -> Vec<(Vec<usize>, Search)> {
                 Search::NotSearched
             };
             groups.push((vec![i], search));
+        }
+    }
+    for (i, name) in extras {
+        let named = (name.title.as_ref().filter(|_| !name.weak))
+            .and_then(|title| by_key.get(&title.key()).copied());
+        let of = of_an_episode[path(i)];
+        let group = named.or_else(|| {
+            let holds_it = |(group, _): &(Vec<usize>, Search)| group.iter().any(|&j| path(j) == of);
+            groups.iter().position(holds_it)
+        });
+        if let Some(group) = group {
+            groups[group].0.push(i);
+            groups[group].0.sort_unstable();
         }
     }
     groups.sort_by_key(|(group, _)| group[0]);
@@ -3469,6 +3490,79 @@ mod tests {
             placed.files.iter().find(|f| f.path == BARE),
             Some(&translated(BARE, GB, &[(3, 2)]))
         );
+    }
+
+    /// The extras of a pack that carry its episodes' codes and a title of their own sit beside the
+    /// show, wherever the listing puts them. Their name is searched for no title. An extra coded for
+    /// an episode only the extras folder holds is that episode.
+    #[tokio::test]
+    async fn an_extra_with_the_code_of_an_episode_the_pack_holds_sits_beside_the_show() {
+        const RICK_AND_MORTY: Answer = ("tv", "Rick and Morty", 60625, "Rick and Morty", "2013");
+        let folder = "Rick and Morty Season 1 [UNCENSORED]";
+        let own = |e| format!("{folder}/[pseudo] Rick and Morty S01E{e:02} [BDRip] [1080p].mkv");
+        let extra = |e| format!("{folder}/Extras/Animatics - S01E{e:02} [720p] [pseudo].mkv");
+        let misplaced = format!("{folder}/Extras/[pseudo] Rick and Morty S01E03 [1080p].mkv");
+        let (own, extra) = ([own(1), own(2)], [extra(1), extra(2)]);
+        let (mb, on) = (1_000_000, |path: &str, bytes, episode| {
+            episode_file(path, bytes, 60625, &[(1, episode)])
+        });
+        let show = found(MediaKind::Series, 60625, "Rick and Morty", "2013");
+        let aside = |path: &str| beside(path, 80 * mb, MediaKind::Series, 60625);
+        let expected = [
+            aside(&extra[0]),
+            on(&own[0], 270 * mb, 1),
+            on(&own[1], 270 * mb, 2),
+            on(&misplaced, 270 * mb, 3),
+            aside(&extra[1]),
+        ];
+        let listed: Vec<(&str, u64)> = expected
+            .iter()
+            .map(|f| (f.path.as_str(), f.bytes))
+            .collect();
+        let info = torrent(folder, &listed);
+        let (server, tmdb) = tmdb(&[RICK_AND_MORTY], &[]).await;
+        let placed = placed(&info, &tmdb).await;
+        assert_eq!(placed.titles, [show]);
+        assert_eq!(placed.files, expected);
+        let searched = searches(&server);
+        assert!(
+            !searched.iter().any(|q| q.contains("Animatics")),
+            "{searched:?}"
+        );
+    }
+
+    /// In a pack of two shows an extra goes with the show whose episode it carries the code of: the
+    /// one its folder is in, when both have the episode.
+    #[tokio::test]
+    async fn an_extra_in_a_pack_of_two_shows_goes_with_its_folders_show() {
+        const SOME: &str = "Pack/Some Show/Some.Show.S01E01.mkv";
+        const OTHER: &str = "Pack/Other Show/Other.Show.S01E01.mkv";
+        const EXTRA: &str = "Pack/Other Show/Featurettes/Storyboards - S01E01.mkv";
+        let (_server, tmdb) = tmdb(&[SOME_SHOW, OTHER_SHOW], &[]).await;
+        let info = torrent("Pack", &[(SOME, GB), (OTHER, GB), (EXTRA, GB / 2)]);
+        let placed = placed(&info, &tmdb).await;
+        let expected = [
+            episode_file(SOME, GB, 11, &[(1, 1)]),
+            episode_file(OTHER, GB, 33, &[(1, 1)]),
+            beside(EXTRA, GB / 2, MediaKind::Series, 33),
+        ];
+        assert_eq!(placed.files, expected);
+    }
+
+    /// An extra takes no part in choosing a release's numbering, and is told by the number its name
+    /// and the episode's both give.
+    #[tokio::test]
+    async fn an_extra_is_told_from_its_episode_under_a_translation() {
+        let (_server, tmdb) = tmdb(&[MONEY_HEIST], &[]).await;
+        let own = "Heist.S05/Money.Heist.S05E01.1080p.mkv";
+        let extra = "Heist.S05/Bonus/Making - S05E01.mkv";
+        let info = torrent("Heist.S05", &[(extra, GB / 2), (own, GB)]);
+        let placed = placed_with_money_heist(&info, None, &[], &tmdb).await;
+        let expected = [
+            beside(extra, GB / 2, MediaKind::Series, 71446),
+            translated(own, GB, &[(3, 1)]),
+        ];
+        assert_eq!(placed.files, expected);
     }
 
     /// Rule 8: a release is read in one numbering for each show it holds. Some Show has no

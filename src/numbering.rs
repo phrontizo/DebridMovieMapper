@@ -396,11 +396,16 @@ struct FileReading {
 /// for.
 ///
 /// A file's numbers are its name's codes ([`vfs::parse_se_all`]), else the one
-/// [`vfs::codeless_episode_files`] maps it to. The release is in the search's numbering when the
-/// search has every one of them, specials aside, and a search by TMDB's own number for `searched`
-/// does not say otherwise ([`Numbering::are_the_searchs`]). Each number is then translated, and one
-/// with no TMDB episode is left out. In every other case, and with no `numbering`, the numbers are
-/// TMDB's. A special keeps its number either way.
+/// [`vfs::codeless_episode_files`] maps it to. A coded file in a directory of extras
+/// ([`vfs::in_extras_dir`]) has only the numbers no file outside such a directory is coded for, of
+/// `videos` or of its own name group ([`crate::placing::name_groups`]): a clip about an episode
+/// carries its code, and an episode in the wrong folder is the only file that does.
+///
+/// The release is in the search's numbering when the search has every one of the numbers, specials
+/// aside, and a search by TMDB's own number for `searched` does not say otherwise
+/// ([`Numbering::are_the_searchs`]). Each number is then translated, and one with no TMDB episode is
+/// left out. In every other case, and with no `numbering`, the numbers are TMDB's. A special keeps
+/// its number either way.
 pub fn read(
     info: &TorrentInfo,
     videos: &[&TorrentFile],
@@ -411,17 +416,38 @@ pub fn read(
         .into_iter()
         .map(|(season, episode, path)| (path, (season, episode)))
         .collect();
-    let named: Vec<(&TorrentFile, Vec<Ep>)> = videos
+    let coded = |f: &TorrentFile| vfs::parse_se_all(f.path.rsplit('/').next().unwrap_or(&f.path));
+    let mut named: Vec<(&TorrentFile, Vec<Ep>)> = videos
         .iter()
         .map(|&f| {
-            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-            let mut numbers = vfs::parse_se_all(name);
+            let mut numbers = coded(f);
             if numbers.is_empty() {
                 numbers.extend(codeless.get(&f.path));
             }
             (f, numbers)
         })
         .collect();
+    if videos.iter().any(|f| vfs::in_extras_dir(&f.path)) {
+        // By the names alone: an episode a person moved the show's own file away from is not left
+        // to an extra either.
+        let groups = crate::placing::name_groups(info);
+        for (file, numbers) in &mut named {
+            if numbers.is_empty() || !vfs::in_extras_dir(&file.path) {
+                continue;
+            }
+            let of_its_group = (groups.iter())
+                .find(|group| group.iter().any(|&i| info.files[i].path == file.path))
+                .into_iter()
+                .flatten()
+                .map(|&i| &info.files[i]);
+            let outside: HashSet<Ep> = of_its_group
+                .chain(videos.iter().copied())
+                .filter(|f| !vfs::in_extras_dir(&f.path))
+                .flat_map(coded)
+                .collect();
+            numbers.retain(|ep| !outside.contains(ep));
+        }
+    }
     let translation = numbering.and_then(|n| {
         let search: HashMap<Ep, Option<Ep>> = n.search.iter().copied().collect();
         // `None` when the search lacks one of the numbers.
@@ -757,6 +783,26 @@ mod tests {
     /// What [`read_codes`] gives for files that each have the one episode of `episodes`.
     fn each(episodes: &[Ep], numbering: FileNumbering) -> Vec<(Vec<Ep>, FileNumbering)> {
         episodes.iter().map(|&ep| (vec![ep], numbering)).collect()
+    }
+
+    /// A coded file in a directory of extras has the episodes no file outside one is coded for,
+    /// each on its own, and in a folder of extras that holds every file each keeps its code.
+    #[test]
+    fn a_file_among_extras_has_only_the_episodes_no_other_file_is_coded_for() {
+        let paths = [
+            "Show/Deleted.Scenes/Clip - S01E01.mkv",
+            "Show/Show.S01E01.mkv",
+            "Show/Extras/Show.S01E01E02.mkv",
+        ];
+        let reading = read_all(&release(&paths), None, None);
+        let episodes = paths.map(|path| reading.episodes_of(path));
+        let [clip, own, misplaced]: [&[Ep]; 3] = [&[], &[(1, 1)], &[(1, 2)]];
+        assert_eq!(episodes, [clip, own, misplaced]);
+        for path in ["Extras/Extras.S01E01.mkv", "Extras/Extras.S01E02.mkv"] {
+            let both = ["Extras/Extras.S01E01.mkv", "Extras/Extras.S01E02.mkv"];
+            let reading = read_all(&release(&both), None, None);
+            assert_eq!(reading.episodes_of(path).len(), 1, "{path}");
+        }
     }
 
     /// The order of the two lists is no part of the translation, so a list that comes in another

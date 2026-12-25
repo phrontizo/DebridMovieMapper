@@ -1594,6 +1594,8 @@ struct PlacedTorrent<'a> {
     placements: HashMap<&'a str, &'a Placement>,
     /// How the name of each placed file was read, by path.
     numberings: HashMap<&'a str, FileNumbering>,
+    /// Its listed files that are extras though their names carry episode codes ([`coded_extras`]).
+    extras: std::collections::HashSet<&'a str>,
     /// The titles it holds that a listed file is placed on or beside (rule 5).
     listed_titles: Vec<TitleRef>,
     /// The title of its largest listed file placed on a title it holds or beside one: its files
@@ -1636,10 +1638,14 @@ impl<'a> PlacedTorrent<'a> {
             .iter()
             .max_by_key(|&&(bytes, _)| bytes)
             .map(|&(_, title)| title);
+        let videos: Vec<&str> = (emittable_video_files(&shown.info).into_iter())
+            .map(|f| f.path.as_str())
+            .collect();
         PlacedTorrent {
             shown,
             placements,
             numberings,
+            extras: coded_extras(&videos).into_keys().collect(),
             listed_titles: listed.into_iter().map(|(_, title)| title).collect(),
             largest_placed_title,
         }
@@ -1741,14 +1747,20 @@ impl<'a> GroupMember<'a> {
     /// the torrent's largest placed file (rule 19). A file with no placement is not shown until the
     /// scan places it, and nor is a file whose name gives episodes TMDB does not have
     /// ([`FileNumbering::NotInTmdb`]): a player would take it for the episodes TMDB has under those
-    /// numbers. A torrent shown by its fallback gives every video file, with no placement.
+    /// numbers. Nor is an extra whose name carries the code of an episode another file has
+    /// ([`coded_extras`]), unless it is placed on a film or an episode, as a person can have it. A
+    /// torrent shown by its fallback gives every video file but such extras, with no placement.
     fn files(self) -> impl Iterator<Item = FolderFile<'a>> + 'a {
         let torrent = self.torrent;
         emittable_video_files_with_links(&torrent.shown.info).filter_map(move |(file, link)| {
+            let is_an_extra = torrent.extras.contains(file.path.as_str());
             let Some(title) = self.title else {
-                return Some((file, link, None));
+                return (!is_an_extra).then_some((file, link, None));
             };
             let placement = *torrent.placements.get(file.path.as_str())?;
+            if is_an_extra && matches!(placement, Placement::Nothing { .. }) {
+                return None;
+            }
             if self.numbering_of(&file.path) == FileNumbering::NotInTmdb {
                 return None;
             }
@@ -2186,7 +2198,8 @@ static EXCLUDED_PROMO_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Directory names that indicate extras/bonus content. Checked case-insensitively, for files with no
-/// episode code only (a real episode may be mis-foldered under one).
+/// episode code only (a real episode may be mis-foldered under one; [`coded_extras`] says when a
+/// coded file is an extra all the same).
 const EXCLUDED_DIRS: &[&str] = &[
     "extras",
     "bonus",
@@ -2295,6 +2308,57 @@ pub fn is_video_file(path: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether one of the directories of `path` is one of extras ([`EXCLUDED_DIRS`]). A video file in
+/// one is no file of the torrent's for [`is_video_file`], unless its name carries an episode code.
+/// Whether that makes it a copy of the episode is told by the torrent's other files
+/// ([`coded_extras`], `numbering::read`).
+pub(crate) fn in_extras_dir(path: &str) -> bool {
+    let mut components = path.rsplit('/');
+    components.next();
+    components.any(|dir| {
+        let dir = dir.to_ascii_lowercase();
+        EXCLUDED_DIRS.contains(&normalize_dir_component(&dir).as_ref())
+    })
+}
+
+/// The files of `paths`, a torrent's video files, that are extras though their names carry episode
+/// codes: each in a directory of extras ([`in_extras_dir`]), with a file outside such directories
+/// coded for every episode it names. Each comes with the outside file it is an extra of: of those
+/// coded for its first episode the one that shares the most of its outer folders, then the first.
+pub(crate) fn coded_extras<'a>(paths: &[&'a str]) -> HashMap<&'a str, &'a str> {
+    let mut extras = HashMap::new();
+    if !paths.iter().any(|path| in_extras_dir(path)) {
+        return extras;
+    }
+    let codes = |path: &str| parse_se_all(path.rsplit('/').next().unwrap_or(path));
+    let (inside, outside): (Vec<&str>, Vec<&str>) =
+        paths.iter().copied().partition(|path| in_extras_dir(path));
+    let mut coded_for: HashMap<(u32, u32), Vec<&str>> = HashMap::new();
+    for path in outside {
+        for episode in codes(path) {
+            coded_for.entry(episode).or_default().push(path);
+        }
+    }
+    for extra in inside {
+        let episodes = codes(extra);
+        if !episodes.iter().all(|ep| coded_for.contains_key(ep)) {
+            continue;
+        }
+        let shared = |path: &str| {
+            let folders = path.split('/').zip(extra.split('/'));
+            folders.take_while(|(a, b)| a == b).count()
+        };
+        let of = episodes.first().and_then(|ep| {
+            let files = coded_for[ep].iter().copied().rev();
+            files.max_by_key(|path| shared(path))
+        });
+        if let Some(of) = of {
+            extras.insert(extra, of);
+        }
+    }
+    extras
 }
 
 /// Collapse `.`/`_`/`-`/space runs in a directory component to single spaces so scene-style names
@@ -4363,6 +4427,50 @@ mod tests {
             &corrected(&[]),
         );
         assert_eq!(names_in(&vfs, &season), [RENUMBERED, SAME]);
+    }
+
+    /// An extra with the code of an episode the torrent holds in another file is in the tree under
+    /// neither naming, whether the torrent is placed or shown by its fallback. One a person placed
+    /// on an episode is, and so is an episode only the extras folder holds.
+    #[test]
+    fn an_extra_of_an_episode_the_torrent_holds_is_not_served() {
+        const OWN: &str = "S1/Show.S01E01.mkv";
+        const EXTRA: &str = "S1/Extras/Animatics - S01E01.mkv";
+        const ALONE: &str = "S1/Extras/Show.S01E02.mkv";
+        let aside = beside(EXTRA, GB, MediaKind::Series, 1396);
+        let placed = |extra| {
+            let files = vec![
+                episode_file(OWN, GB, 1396, &[(1, 1)]),
+                extra,
+                episode_file(ALONE, GB, 1396, &[(1, 2)]),
+            ];
+            placed_torrent(vec![breaking_bad()], files)
+        };
+        let by_a_person = episode_file(EXTRA, GB, 1396, &[(1, 5)]);
+        let fallback = ShownTorrent {
+            placed: Placed {
+                titles: vec![],
+                files: vec![],
+            },
+            ..placed(aside.clone())
+        };
+        for names in BOTH_NAMINGS {
+            for (torrent, files) in [
+                (placed(aside.clone()), 2),
+                (fallback.clone(), 2),
+                (placed(by_a_person.clone()), 3),
+            ] {
+                let vfs = DebridVfs::build_corrected(
+                    vec![torrent],
+                    &SelectionMap::new(),
+                    names,
+                    &corrected(&[EXTRA]),
+                );
+                let shown = super::test_support::season_file_names(&vfs, "Season 01");
+                assert_eq!(shown.len(), files, "{names:?}: {shown:?}");
+                assert!(!shown.iter().any(|name| name.starts_with("Animatics")));
+            }
+        }
     }
 
     /// Rule 14 of the re-match design: a corrected file whose name gives no episode goes in the

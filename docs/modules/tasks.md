@@ -213,6 +213,10 @@ A listing with no files, with a video file of no size, or without every video fi
 Of these, a list that has files and is refused is logged at warn once for each torrent and process, with the reason, and at debug after that (`a_file_list_that_stays_refused_is_warned_of_once`).
 Until such a list is taken up, a file it numbers anew plays as another one or not at all.
 Real-Debrid's listing gives no files.
+An earlier build placed an extra that carries an episode's code on that episode, beside the torrent's own file of it, and a slot could name the extra.
+Once the tick has read the records and the corrections, `take_extras_off_episodes` puts such a `Verified` record right (`TorrentRecord::without_extras`): the extra sits beside the show, and a slot that named it goes to the episode's own file, a pick's mark kept (`a_stored_extra_comes_off_an_episode_the_torrent_holds_in_another_file`).
+A file a person placed or an admin keeps stays as it is, and so does an extra whose episode no other listed file of the torrent is placed on, so no torrent supplies less than before.
+It waits while the torrent was read within the idle window, and deletes nothing.
 A record whose files are unread (a fetch that has just completed, or one the schema step carried over) has them placed with its `fetched_for` as the request, then written through `Store::place_unread`, which keeps its status (`a_fetched_torrent_is_placed_when_first_seen_complete_and_stays_pending`, `an_unread_record_is_placed_when_its_files_are_first_read`).
 Before that write the scan names the files an admin keeps, and the readings, as the listing names them (`Store::name_languages_as_listed`), since the add may have returned no list.
 When the kept files cannot be named, the record's files stay unread and the next tick tries again (`a_records_files_are_not_read_before_its_kept_files_are_named_as_listed`).
