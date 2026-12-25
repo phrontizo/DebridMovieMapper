@@ -264,7 +264,9 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
 `try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
 `try_readings_of(hashes)` reads the readings of several releases alone in one transaction, for the releases a search found (`the_readings_of_the_releases_a_search_found_are_read_alone`).
-`rename_files(hash, names, corrected)` gives each file of a release `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
+`set_extras_beside(copy, taken_off)` writes a record whose extras were set beside their show as `apply_correction` writes a correction, and moves each slot that names such an extra to the episode's own file in the same transaction.
+It writes nothing when an admin keeps one of the extras by then, or the record or the corrections row has changed (`an_extra_is_set_beside_with_its_slot_or_not_at_all`).
+`rename_files((id, info), names, corrected)` stores a torrent's new listing and gives each of its files that `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
 `corrected` holds the new path of each correction to rename, by the path it names its file with.
 Of two decisions or two readings that then name one file the newer stays, and a row that does not decode stays as it is.
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).

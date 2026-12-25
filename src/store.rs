@@ -9,7 +9,7 @@ use crate::short_hash;
 use crate::titles::TitleRecord;
 #[cfg(test)]
 use crate::torrents::Origin;
-use crate::torrents::{Files, HeldTitle, TitleCopy, TorrentRecord};
+use crate::torrents::{Files, HeldTitle, TakenOff, TitleCopy, TorrentRecord};
 use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
 use crate::watch_state::{TitleWatch, WatchUpdate};
@@ -464,6 +464,45 @@ fn rewrite_rows<T: serde::Serialize + serde::de::DeserializeOwned>(
         table.insert(key.as_str(), row.as_slice()).map_err(db_err)?;
     }
     Ok(())
+}
+
+/// Move, in `txn`, each slot of a release of `copies` that names an extra of `taken_off` for the
+/// episode it is taken off to the release's own file of the episode. `false`, for the caller to
+/// abort `txn`, when an admin keeps one of the extras; a decision that does not decode counts.
+fn move_slots_off_extras(
+    txn: &redb::WriteTransaction,
+    copies: &[crate::correcting::CopyChange],
+    taken_off: &[TakenOff],
+) -> Result<bool, AppError> {
+    if taken_off.is_empty() {
+        return Ok(true);
+    }
+    let kept = txn.open_table(KEPT_FILES_TABLE).map_err(db_err)?;
+    let mut selection = txn.open_table(SELECTION_TABLE).map_err(db_err)?;
+    for copy in copies {
+        for off in taken_off {
+            let key = file_key(&copy.hash, &off.extra);
+            if kept.get(key.as_str()).map_err(db_err)?.is_some() {
+                return Ok(false);
+            }
+            let slot = episode_slot(off.show, off.episode.0, off.episode.1);
+            let entry = selection.get(slot.as_str()).map_err(db_err)?;
+            let entry =
+                entry.and_then(|raw| serde_json::from_slice::<SelectionEntry>(raw.value()).ok());
+            let names_the_extra = |entry: &SelectionEntry| {
+                entry.hash.eq_ignore_ascii_case(&copy.hash) && entry.file_path == off.extra
+            };
+            if let Some(mut entry) = entry.filter(names_the_extra) {
+                entry.file_path = off.own.clone();
+                let row = serde_json::to_vec(&entry)
+                    .map_err(|_| AppError::Task("a slot does not encode".into()))?;
+                selection
+                    .insert(slot.as_str(), row.as_slice())
+                    .map_err(db_err)?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Move each row of `def`, a table keyed by [`file_key`], that names a file of the release `hash` by
@@ -4781,6 +4820,36 @@ impl Store {
     /// removal is deleting one of its releases ([`Self::claim_for_removal`]). The write's `numbering` row, if any, is
     /// written in the same transaction and given by [`Self::numberings`] once it has committed.
     pub async fn apply_correction(&self, write: CorrectionWrite) -> Result<bool, AppError> {
+        self.write_correction(write, Vec::new()).await
+    }
+
+    /// Write `copy`, whose record sets the extras of `taken_off` beside their show
+    /// (`TorrentRecord::without_extras`), as [`Self::apply_correction`] writes one, with each slot
+    /// that names an extra for an episode it is taken off moved to the torrent's own file of the
+    /// episode, in one transaction. The slot stays on the release, so a pick keeps its mark.
+    /// `Ok(false)`, with nothing written, also when an admin keeps one of the extras by now.
+    pub(crate) async fn set_extras_beside(
+        &self,
+        copy: crate::correcting::CopyChange,
+        taken_off: Vec<TakenOff>,
+    ) -> Result<bool, AppError> {
+        let write = CorrectionWrite {
+            copies: vec![copy],
+            lists: Vec::new(),
+            plays: Vec::new(),
+            now: crate::now_unix_secs(),
+            numbering: None,
+        };
+        self.write_correction(write, taken_off).await
+    }
+
+    /// [`Self::apply_correction`], with the extras `taken_off` the episodes of the write's copies
+    /// ([`Self::set_extras_beside`]).
+    async fn write_correction(
+        &self,
+        write: CorrectionWrite,
+        taken_off: Vec<TakenOff>,
+    ) -> Result<bool, AppError> {
         let db = self.db.clone();
         let deleting = self.deleting.clone();
         let written = self.corrections_written.clone();
@@ -4806,7 +4875,9 @@ impl Store {
                 return Ok(false);
             }
             let txn = db.begin_write().map_err(db_err)?;
-            if !Self::drawn_from_what_is_stored(&txn, &write.copies)? {
+            if !Self::drawn_from_what_is_stored(&txn, &write.copies)?
+                || !move_slots_off_extras(&txn, &write.copies, &taken_off)?
+            {
                 txn.abort().map_err(db_err)?;
                 return Ok(false);
             }
@@ -8323,17 +8394,21 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Give the files of the torrent `hash` that `names` holds by their path the path it gives them,
-    /// in one transaction: in its record, each file keeping its placement and quality, in the slots
-    /// that name them, in the slot files of a pick of it that has passed its checks, in the
-    /// decisions to keep a file and in the readings. `corrected` holds the same for its corrections,
-    /// by the path each names its file with. A row that does not decode stays as it is.
+    /// Cache `info` as the listing of the torrent `id` ([`Self::put_infos`]) and give its files that
+    /// `names` holds by their path the path it gives them, in one transaction: in its record, each
+    /// file keeping its placement and quality, in the slots that name them, in the slot files of a
+    /// pick of it that has passed its checks, in the decisions to keep a file and in the readings.
+    /// `corrected` holds the same for its corrections, by the path each names its file with. A row
+    /// that does not decode stays as it is.
     pub(crate) async fn rename_files(
         &self,
-        hash: String,
+        (id, info): (String, TorrentInfo),
         names: HashMap<String, String>,
         corrected: HashMap<String, String>,
     ) -> Result<(), AppError> {
+        let hash = info.hash.clone();
+        let listing = serde_json::to_vec(&info)
+            .map_err(|_| AppError::Task("a listing does not encode".into()))?;
         let hash = hash.to_ascii_lowercase();
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
@@ -8345,6 +8420,10 @@ impl Store {
                 _ => false,
             };
             let txn = db.begin_write().map_err(db_err)?;
+            txn.open_table(TORRENT_INFOS_TABLE)
+                .map_err(db_err)?
+                .insert(id.as_str(), listing.as_slice())
+                .map_err(db_err)?;
             rewrite_rows(&txn, TORRENTS_TABLE, |key, rec: &mut TorrentRecord| {
                 key == hash && rec.rename_files(rename)
             })?;
@@ -16256,6 +16335,59 @@ mod tests {
 
         drop(claim);
         assert!(st.apply_correction(write).await.unwrap());
+    }
+
+    /// Setting an extra beside its show moves the slot that names it in the same transaction, and
+    /// writes nothing at all once an admin keeps the extra or the record has changed.
+    #[tokio::test]
+    async fn an_extra_is_set_beside_with_its_slot_or_not_at_all() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let (own, extra) = ("S/Show.S01E01.mkv", "S/Extras/Clip.S01E01.mkv");
+        let on = |path: &str| episode_file(path, 9, 11, &[(1, 1)]);
+        let record = added_directly(vec![show(11, "Show", "2013")], vec![on(own), on(extra)]);
+        let listed = [own, extra].into();
+        let (after, taken_off) = record.without_extras(&listed, |_| false).unwrap();
+        let copy = crate::correcting::CopyChange {
+            hash: "aaaa".into(),
+            before: record.clone(),
+            after: after.clone(),
+            corrections: vec![],
+            corrections_before: vec![],
+            slots: vec![],
+        };
+        let slot = episode_slot(11, 1, 1);
+        let entry = |path: &str| SelectionEntry {
+            hash: "aaaa".into(),
+            file_path: path.into(),
+        };
+        let keep = Keep {
+            by: "a1".into(),
+            by_name: "alice".into(),
+            at: 1,
+            bytes: 9,
+            ended_for: vec![],
+            slots: vec![],
+        };
+        for (kept, changed) in [(true, false), (false, true), (false, false)] {
+            let st = Store::in_memory();
+            let mut stored = record.clone();
+            stored.added_at += u64::from(changed);
+            st.put_torrent("aaaa".into(), stored.clone()).await.unwrap();
+            st.put_selection(slot.clone(), entry(extra)).await.unwrap();
+            if kept {
+                let files = vec![(extra.to_string(), keep.clone())];
+                st.keep_files("aaaa".into(), files).await.unwrap();
+            }
+            let written = st.set_extras_beside(copy.clone(), taken_off.clone());
+            let written = written.await.unwrap();
+            assert_eq!(written, !kept && !changed);
+            let (rec, path) = match written {
+                true => (after.clone(), own),
+                false => (stored, extra),
+            };
+            assert_eq!(st.get_torrent("aaaa".into()).await, Some(rec));
+            assert_eq!(st.get_selection(slot.clone()).await, Some(entry(path)));
+        }
     }
 
     /// A removal does not claim a release whose record or corrections row changed after it was

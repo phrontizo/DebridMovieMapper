@@ -705,6 +705,36 @@ impl ShownTorrent {
     pub fn shown_by_fallback(&self) -> bool {
         PlacedTorrent::new(self).largest_placed_title.is_none()
     }
+
+    /// The paths of its listed files that are placed on nothing and would be shown in the folder of
+    /// its one show (rule 19) as episodes the torrent holds in other files: each lies in a
+    /// directory of extras, and files outside such directories have every episode its name gives
+    /// ([`extras_beside_their_show`]). None in a torrent of several titles, where a file placed on
+    /// nothing can belong to any of them. A file named as its directory of extras is
+    /// ([`is_named_as_its_extras_dir`]) is left out too, since it looks like a series of that name.
+    pub(crate) fn unplaced_extras(&self) -> Vec<String> {
+        let [title] = self.placed.titles.as_slice() else {
+            return Vec::new();
+        };
+        if title.kind != MediaKind::Series {
+            return Vec::new();
+        }
+        let torrent = PlacedTorrent::new(self);
+        let of_nothing = |path: &str| {
+            let placement = torrent.placements.get(path);
+            matches!(placement, Some(Placement::Nothing { beside: None }))
+        };
+        let listed = emittable_video_files(&self.info).into_iter();
+        let listed = listed.filter_map(|f| {
+            let path = f.path.as_str();
+            Some((path, *torrent.placements.get(path)?))
+        });
+        extras_of_held_episodes(listed, Some(title.tmdb_id))
+            .into_iter()
+            .filter(|path| of_nothing(path) && !is_named_as_its_extras_dir(path))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 pub struct DebridVfs {
@@ -2341,6 +2371,15 @@ pub(crate) fn is_named_as_its_extras_dir(path: &str) -> bool {
 pub(crate) fn extras_beside_their_show<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a Placement)>,
 ) -> std::collections::HashSet<&'a str> {
+    extras_of_held_episodes(files, None)
+}
+
+/// [`extras_beside_their_show`], with the files placed on nothing and beside no title taken as
+/// files beside the show `of_nothing`.
+fn extras_of_held_episodes<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a Placement)>,
+    of_nothing: Option<u64>,
+) -> std::collections::HashSet<&'a str> {
     let codes = |path: &str| parse_se_all(path.rsplit('/').next().unwrap_or(path));
     /// A file's path, and the show and the episodes it is placed on.
     type OnEpisodes<'p> = (&'p str, u64, &'p [(u32, u32)]);
@@ -2356,6 +2395,9 @@ pub(crate) fn extras_beside_their_show<'a>(
                         tmdb_id,
                     }),
             } => beside.push((path, *tmdb_id)),
+            Placement::Nothing { beside: None } => {
+                beside.extend(of_nothing.map(|show| (path, show)));
+            }
             Placement::Nothing { .. } | Placement::Film { .. } => {}
         }
     }
