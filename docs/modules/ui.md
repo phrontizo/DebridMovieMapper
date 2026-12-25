@@ -783,9 +783,11 @@ The torrent records and the cached listings are read without a failure signal: w
 When the records cannot be read, listed titles show as "Waiting" and a title on no list has no card; when the cached listings cannot be read, no torrent counts as in the account, so a listed title with a copy shows as "Fetching" and a title on no list is shown as if no set held it.
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 Each copy has a standing (`model::CopyStanding`, from `model::copy_standing`; rules 7 and 8 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), which `load_library` keeps beside the copy.
-A copy is available when it is checked (`Verified`), its torrent is among the cached listings, and the last listing the scan noted did not show the torrent unfinished (`Unfinished::is_unfinished`, read from the fetch engine's memory, so the page asks the debrid service nothing).
+A copy is available when it is checked (`Verified`), its torrent is among the cached listings, and the last listing the scan noted showed the torrent whole (`Unfinished::shown`, read from the fetch engine's memory, so the page asks the debrid service nothing).
 A copy is on its way while its record is `Pending` or that listing showed its torrent unfinished.
-A checked copy whose torrent is neither among the cached listings nor shown unfinished is gone.
+A copy is lost when that listing showed the files of its torrent lost (`Torrent::lost`), whatever its record says.
+A checked copy whose torrent is neither among the cached listings nor shown unfinished or lost is gone.
+A lost copy counts for nothing in its title's state, as a gone one does (`CopyStanding::counts`): a listed title with no other copy reads "Waiting", "Not found yet" or "Cannot be fetched" as one with no copy does, one on no list reads "Not in the library" or its leaving date, and one with a copy that plays reads as ever (`a_title_whose_only_copy_is_lost_reads_as_one_with_no_copy`).
 A title is available when one of its copies is, so a listed title whose only settled copy went back to unfinished at the debrid service is "Fetching" (`a_settled_copy_the_last_listing_shows_unfinished_is_not_available`).
 It is a copy to watch again once the debrid service has all of it.
 `observe` replaces it if it stays stuck for `STALL_TIMEOUT_SECS`, or at its next pass if the debrid service reports it dead (`acquire.md`).
@@ -797,7 +799,9 @@ A suspect empty listing is not noted, so the listing before it still decides.
 A listed show with an available copy can still miss episodes (rules 10 to 15 of the watchlist-fetch-states design).
 `load_library` reads the episode plans once (`Store::all_episode_plans`), and keeps the misses of each show by episode (`store::episode_of_slot`), leaving out a mark of no IMDB id, which counts for the whole show.
 `model::episode_states` gives each episode no available copy supplies a state when the show's plan names it or a copy of it is on its way.
-The state is the first that fits: "Cannot be fetched" when the plan names it and a slot of the show carries a mark; "Not found yet" when the plan names it and its slot holds a miss; "Fetching" when a copy of it is on its way; "Waiting" when the plan names it.
+The episode monitor plans no episode a lost copy holds while the copy is in the account, so `load_library` adds to the plan those of its episodes that the monitor would fetch without it (`model::episodes_fetched_again`): no special, and none that every lister has watched unless one keeps the show forever (`a_shows_card_names_the_wanted_episodes_only_a_lost_copy_holds`).
+The plays are read for that only for a listed show with both a lost copy and one that plays.
+The state is the first that fits: "Cannot be fetched" when the plan names it and the show has no IMDB id, by a mark on one of its slots or by its record as for any title; "Not found yet" when the plan names it and its slot holds a miss; "Fetching" when a copy of it is on its way; "Waiting" when the plan names it.
 The episodes a copy supplies are its `TitleCopy::provides`, the episodes the scan placed its files on through `vfs::parse_se_all`, which the library's tree serves too, so a card never names as missing an episode the library holds.
 A show with no available copy has the title's state, as above, and so does a show with an available copy whose episodes DMM could not read, since that copy may hold the very episodes the plan names (`a_listed_shows_card_names_the_episodes_it_is_missing`).
 A show with no stored plan can still miss an episode that is on its way.
@@ -835,7 +839,7 @@ The title's page counts its copies through the same standing (`title::held_copie
 A copy `observe` has just settled reads as gone until identification stores its details: for the rest of that tick, or longer while the lookup of its file list fails or TMDB is failing, its card reads "Waiting" and its title's page leaves the copy out.
 Nothing acts on that state: the standing is read by the pages alone.
 For a show's missing episodes, a copy on its way whose files name no episode supplies the episode it was fetched for, through `tasks::supplied_episodes`, the code the monitor and the title's page use; a special (season 0) on a copy on its way is left out with `is_regular_episode`, as the monitor leaves it out.
-The card's best copy is the first in `selection::CopyOrder` (`selection.md`), before any whose torrent has left the account: for a film the copy the library plays, and for a show the one the planners rank best (`a_card_names_the_copy_the_library_plays`).
+The card's best copy is the first in `selection::CopyOrder` (`selection.md`), before any whose torrent has left the account or whose files are lost: for a film the copy the library plays, and for a show the one the planners rank best (`a_card_names_the_copy_the_library_plays`).
 Its quality is worded as the record has it.
 `Library` reads the order once for its page (`Library::copy_order`), and a title's page lists its copies by it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
@@ -1145,6 +1149,10 @@ A copy with no recorded quality is "Unknown quality".
 A `Pending` copy, and a checked one whose torrent the last listing the scan noted showed unfinished (rule 8 of the watchlist-fetch-states design), ends " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash), in place of how it arrived, so a line does not say "fetched" twice: "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (fix round 1, P-M7; `a_checked_copy_shown_unfinished_is_being_fetched`).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
 A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
+A copy whose files the debrid service has lost ends with how it arrived, and a `p.lost` under its line says "The debrid service no longer has its files." (`title::lost_words`).
+That goes on "DMM fetches another copy if they do not come back." only where `observe` would have one fetched (`a_lost_film_says_so_and_whether_dmm_fetches_another`):
+the title is on a list and has an IMDB id, no other copy of it plays or comes in, and `AcquisitionEngine::replaces_when_lost` answers yes, which it does not while fetches are off or too many torrents are lost at once.
+For a show it takes one episode of the copy that no other copy holds and the episode monitor would fetch (`a_lost_pack_is_fetched_again_only_for_episodes_that_are_wanted`).
 No line shows a hash or a file name.
 On an admin's page each line links to its copy's page, `/ui/copy/{id}` (`copy::copy_path`); a member's lines are plain text, so a member's page carries no copy's address.
 Under the lines, a viewer who is not an admin and to whom `correcting::may_correct` answers any film or episode, so who lists the title and has a play of it, gets a row of links (`div.actions`): "This is not Skyfall?" to `…/change`, and on a show's page "One episode is something else?" to `…/started` (rule 36 of the re-match design; below).
@@ -1342,7 +1350,7 @@ A line ends " Nothing else was found." when a slot the copy still fills in `sele
 
 `GET …/bad` draws the form for the whole copy, headed "Mark as bad", under the release's name, and `GET …/bad?file={index}` the form for that file, headed "Mark this episode as bad", under the file's name, size and what it is shown as; an index that is no video file placed on episodes answers 404.
 A list of sentences says what the mark does, "DMM never fetches this release again.", "DMM never fetches this set again, for any of its titles." for a record of several titles, or "DMM never fetches this release again for S02E03 to S02E04.", and what DMM does next (`copy::next_after_mark`): "Nothing is fetched until setup is finished." before setup (rule 34), "DMM fetches a replacement and keeps this copy until one passes its checks." when any title the mark covers is fetched for, and "Nothing is fetched, since nobody lists it." when each is leaving or only came along (rule 32; `releases::is_fetched_for`, the test a pick uses), with no sentence when the lists or the records cannot be read (`a_form_whose_records_cannot_be_read_says_nothing_of_what_is_fetched`).
-For an episode file the replacement is promised only where the episode monitor would fetch one, by its own rule (`wanted::reconcile_title`, through `copy::episodes_fetched_again`).
+For an episode file the replacement is promised only where the episode monitor would fetch one, by its own rule (`wanted::reconcile_title`, through `model::episodes_fetched_again`).
 The episode monitor never fetches a special, so the sentence is then "Nothing is fetched, since DMM does not fetch specials." (`a_mark_of_a_special_says_nothing_is_fetched_for_it`).
 It does not fetch an episode every lister has watched unless one of them keeps the show forever, so the sentence is then "Nothing is fetched, since everyone who lists the show has watched it.", and there is no sentence when their plays cannot be read (`a_mark_of_an_episode_every_lister_watched_says_nothing_is_fetched_for_it`).
 A show nobody lists yet, and that is not leaving, counts as fetched for, since it goes on the designated user's list.

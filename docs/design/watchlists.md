@@ -38,9 +38,11 @@ A copy that is `Pending`, or whose torrent that listing showed unfinished, is on
 Once the debrid service has all of the copy again, it is one to watch again.
 `observe` replaces the copy if it stays stuck for `STALL_TIMEOUT_SECS`, or at its next pass if the debrid service reports it dead (rule 5).
 A copy `observe` leaves in place, because its title has no IMDB id or first-start setup is not finished, keeps its title at "Fetching" for as long as it stays.
+A copy whose files the debrid service has lost is neither to watch nor on its way, so its title has the state it would have without the copy: "Waiting" for a listed title with no other.
+The title's page says under the copy's line that the files are gone, and that DMM fetches another copy where `observe` would have one fetched.
 
 A listed show with a copy to watch can still miss episodes, and its card says which (rules 10 to 15).
-An episode no available copy supplies has a state when the episode monitor's last plan for the show names it (the `episode_plans` table) or a copy of it is on its way.
+An episode no available copy supplies has a state when the episode monitor's last plan for the show names it (the `episode_plans` table), a copy of it is on its way, or a copy that holds it is lost and DMM would fetch it again.
 It cannot be fetched when the plan names it and the show was marked for having no IMDB id, is not found yet when the plan names it and a search of it missed, is being fetched when a copy of it is on its way, and waits when the plan names it.
 The card takes the ribbon of the first of those states that any of its episodes is in, in place of "Kept", and its line names the episodes of each state: "On your list, S02E05 not found yet, S02E06 and S02E07 waiting to be fetched. DMM keeps looking.", or "5 episodes waiting to be fetched" beyond three.
 The reason an episode cannot be fetched closes the line as a sentence that names the show: "S02E01 cannot be fetched, S02E02 being fetched. The show's details are incomplete."

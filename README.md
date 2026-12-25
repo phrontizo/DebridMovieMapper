@@ -384,6 +384,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)".
+  A copy whose files the debrid service has lost says "The debrid service no longer has its files.", and that DMM fetches another copy if they do not come back, where it will.
   Once it is in, a copy says how it arrived: "fetched for a list" when DMM fetched it for this title, "came with Quantum of Solace" when DMM fetched it for another title, and "added directly" when someone added it at the debrid service.
   A copy whose torrent holds several titles, which the pages call a set, says so first, such as "Film · 1080p BluRay · part of a set of 24 films · came with Quantum of Solace".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.

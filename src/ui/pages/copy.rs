@@ -46,7 +46,9 @@ use crate::ui::html::{layout, title_path, Nav, Notice};
 use crate::ui::http::{
     page, read_form, redirect, title_of_value, title_value, Form, MAX_FORM_BYTES,
 };
-use crate::ui::model::{in_a_sentence, possessives, short_date, UNKNOWN_TITLE};
+use crate::ui::model::{
+    episodes_fetched_again, in_a_sentence, possessives, short_date, UNKNOWN_TITLE,
+};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::{is_video_file, parse_se_all, MediaType};
@@ -2092,15 +2094,15 @@ async fn next_after_turning_away(
         return Some(FETCHES_A_REPLACEMENT);
     };
     match episodes_fetched_again(store, &lists.entries, show, episodes).await {
-        Ok(true) => Some(FETCHES_A_REPLACEMENT),
-        Ok(false)
+        Ok(fetched) if !fetched.is_empty() => Some(FETCHES_A_REPLACEMENT),
+        Ok(_)
             if episodes
                 .iter()
                 .all(|e| !crate::wanted::is_regular_episode(e)) =>
         {
             Some(NO_SPECIALS)
         }
-        Ok(false) => Some(ALL_WATCHED),
+        Ok(_) => Some(ALL_WATCHED),
         Err(e) => {
             warn!(
                 "A copy's mark as bad could not read the plays for {}: {e}",
@@ -2109,52 +2111,6 @@ async fn next_after_turning_away(
             None
         }
     }
-}
-
-/// Whether the episode monitor would fetch any of `episodes` of `show` once a mark leaves them
-/// without a copy, by the rule it fetches by (`wanted::reconcile_title`): never a special, and not
-/// an episode every lister has watched unless one of them keeps the show forever, since the
-/// library owned it. A show nobody lists yet is fetched for once it goes on the designated user's
-/// list, so its episodes count as fetched. A read of the plays that fails is an `Err`.
-async fn episodes_fetched_again(
-    store: &Store,
-    entries: &[crate::watchlist::ListEntry],
-    show: u64,
-    episodes: &[(u32, u32)],
-) -> Result<bool, crate::error::AppError> {
-    let mut listers = Vec::new();
-    for entry in entries
-        .iter()
-        .filter(|e| e.media_type == MediaType::Show && e.tmdb_id == show)
-    {
-        let watched = store
-            .try_watch_of_titles(entry.user_id.clone(), vec![(MediaType::Show, show)])
-            .await?
-            .get(&(MediaType::Show, show))
-            .map(|w| w.watched(entry.counts_from))
-            .unwrap_or_default();
-        listers.push(crate::wanted::Lister {
-            user_id: entry.user_id.clone(),
-            watched_episodes: watched,
-            keep_forever: entry.keep_forever,
-            ui_added_at: None,
-        });
-    }
-    if listers.is_empty() {
-        return Ok(episodes.iter().any(crate::wanted::is_regular_episode));
-    }
-    let view = crate::wanted::TitleView {
-        tmdb_id: show,
-        media_type: MediaType::Show,
-        listers,
-        owned: Some(crate::wanted::Owned {
-            available: true,
-            owned_episodes: episodes.to_vec(),
-            covered_episodes: Vec::new(),
-        }),
-        aired_episodes: episodes.to_vec(),
-    };
-    Ok(!crate::wanted::reconcile_title(&view).is_empty())
 }
 
 /// The notice after a mark as bad, from the address's `did` and `file`, drawn only while the store
