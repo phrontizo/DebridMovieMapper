@@ -548,7 +548,8 @@ impl Affected {
 /// ones do not, when releases can now beat the library (ruling 65), and in a day of hold whenever
 /// the new points move or delete anything (ruling 63). While a file is not read for its sound, the
 /// admin is also asked when the new points put a kind of the sound or the channels on "Never", or
-/// first tell the kinds of one of these rows apart: names seldom say them, so no count can.
+/// first tell the kinds of one of these rows apart: names seldom say them, so no count can. While a
+/// file is not read at all, "Never" on another codec or picture is asked about for the same reason.
 fn affected(
     records: &[(String, TorrentRecord)],
     library: &Library,
@@ -568,6 +569,10 @@ fn affected(
     };
     let [tables, tables_then] = [old, new].map(|prefs| under(&library.tables, prefs));
     let once_read_then = under(&library.once_read, new);
+    // What a file not read yet can turn out to be: it says its codec and its picture with the rest,
+    // so one that waits for its sound alone has said those.
+    let rules_out_a_sound = old.points.rules_out_another_sound(&new.points);
+    let rules_out_a_picture = old.points.rules_out_another_codec_or_picture(&new.points);
     // A file waits to be read before something of what the new points do can happen.
     let mut one_waits = false;
     let settled =
@@ -602,7 +607,10 @@ fn affected(
             counts.for_the_sound += usize::from(unread && for_the_sound);
             if change.ruled_out {
                 ruled_out.push((hash, rec, file.clone()));
-            } else if unread && !change.on_never {
+            } else if unread
+                && (rules_out_a_sound || (rules_out_a_picture && !for_the_sound))
+                && !change.on_never
+            {
                 not_told.push((hash, rec, file.clone()));
             }
         }
@@ -611,11 +619,9 @@ fn affected(
     counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
     // A file that waits to be read for anything has not been read for its sound.
     let waits = counts.by_name_only > 0;
-    if !old.points.rules_out_another_sound(&new.points) {
-        not_told.clear();
-    }
     counts.can_be_ruled_out = not_told.len();
     let sound_is_open = waits && old.points.asks_more_of_the_sound(&new.points);
+    let picture_is_open = rules_out_a_picture && counts.by_name_only > counts.for_the_sound;
 
     let plan = |tables: &DecidedTables, tables_then: &DecidedTables| {
         let old = library.plan(records, tables, old);
@@ -666,6 +672,7 @@ fn affected(
     let asks = counts.changes_a_copy()
         || counts.more_win
         || sound_is_open
+        || picture_is_open
         || more_now
         || more_then
         || (library.holding && counts.does_something());
@@ -2274,6 +2281,46 @@ mod tests {
                  replaces up to 2 of those when it finds a release you allow.",
             ]
         );
+    }
+
+    /// "Never" on a codec or a picture is asked about as one on a sound is, while files are not read
+    /// for it, since a name can leave either out. A file read for all but its sound has said both.
+    #[tokio::test]
+    async fn a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read() {
+        const ONE: &str = "1 file has not been read yet, so it is counted by its name. Until DMM \
+             reads it, nothing in the library is replaced or deleted for its points. DMM can then \
+             find that it is of a kind you rule out";
+        let unread = Held { read: None, ..COPY };
+        for engine_on in [true, false] {
+            let mut stored = record();
+            stored.upgrades.upgrade_interval_secs = u64::from(engine_on) * 86_400;
+            let ending = match engine_on {
+                true => ", and replaces it when it finds a release you allow.",
+                false => ".",
+            };
+            for never in ["never_av1", "never_dolby_vision_only"] {
+                let f = fixture_with(&stored).await;
+                put_film(&f, 1, unread).await;
+                let said = asked(&f, &[(never, "on")]).await;
+                assert_eq!(said, Some(vec![format!("{ONE}{ending}")]), "{never}");
+
+                let f = fixture_with(&stored).await;
+                put_film_unheard(&f, 1, COPY).await;
+                assert_eq!(asked(&f, &[(never, "on")]).await, None, "{never}");
+            }
+        }
+
+        // The files that wait for their sound alone are told apart from those not read for this.
+        let mut weighs_the_sound = Points::default();
+        weighs_the_sound.dts.points = 5;
+        let f = fixture_with(&record().with_points(weighs_the_sound)).await;
+        put_film(&f, 1, unread).await;
+        for (id, hash) in [(2, "a2"), (3, "a3")] {
+            put_film_unheard(&f, id, Held { hash, ..COPY }).await;
+        }
+        let counted = preview_of(&f, |p| p.av1.never = true).await;
+        let of_the_files = (counted.by_name_only, counted.for_the_sound);
+        assert_eq!((of_the_files, counted.can_be_ruled_out), ((3, 2), 1));
     }
 
     /// Rule 43: a form 99f926c drew, left open over the update, has no field of the sound and the

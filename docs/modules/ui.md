@@ -584,7 +584,8 @@ A file that is not read yet is in the first two rows by its names, and it moves 
 The planners are therefore asked a second time with each such file taken as read, of the kinds its names give and with languages that pass (`languages::Judged::once_read`), and the sentence on these files says what that adds (ruling 64, `the_unread_files_say_what_they_can_add`).
 That is a number at most, since a file can turn out to be something else.
 Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
-Where the new points put a kind of the sound or the channels on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
+Where the new points put a kind of the sound, the channels, the codec or the picture on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
+For a codec or a picture those are the files not read at all, since one that waits for its sound alone has said both.
 A file whose name gives a kind on "Never" is not counted there, since the first line has it already, and beside such files the sentence says "more copies" (`a_file_its_name_rules_out_is_said_once`).
 It then says what DMM does with them as the first line does, by what the upgrade engine may replace: "and replaces those when it finds a release you allow", "and replaces up to 2 of those …", or "and leaves those as they are", as for a title that is leaving (`a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do`).
 
@@ -600,6 +601,7 @@ A save asks in any of these cases, and is saved at once in every other (`a_chang
 - A day of hold runs, that after this build's first start among them, and the new points move or remove anything, now or then.
 - A file is still to be read for its sound, and the new points put a kind of the sound or the channels on "Never" or tell the kinds of one of the two rows apart for the first time (`Points::asks_more_of_the_sound`, `a_sound_no_name_gives_is_asked_about_until_the_files_are_read_for_it`).
   Names seldom say mono, so the counts alone would let such a change through unseen.
+- A file is still to be read for its codec and picture, and the new points put a codec or a kind of picture on "Never" (`Points::rules_out_another_codec_or_picture`, `a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read`).
 - The upgrade engine is on, the library holds a settled copy, and releases can beat copies that kept their points: the step falls, a kind's number rises, or a "Never" is taken off (`Points::lets_more_win`, ruling 65, `a_change_that_lets_other_releases_win_asks`).
 
 With the upgrade engine off the screen promises no replacement (`with_the_engine_or_dedup_off_nothing_is_promised`), and when a table cannot be read it says that DMM could not count the copies and still offers "Save" (`a_table_that_cannot_be_read_still_lets_it_save`).

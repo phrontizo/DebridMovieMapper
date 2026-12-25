@@ -646,9 +646,19 @@ impl Points {
     /// Whether `new` puts a kind of the sound or the channels on "Never" that was allowed.
     pub(crate) fn rules_out_another_sound(&self, new: &Points) -> bool {
         let sounds = Sound::ALL.map(AKind::Sound).into_iter();
-        sounds
-            .chain(Channels::ALL.map(AKind::Channels))
-            .any(|kind| new.is_never(kind) && !self.is_never(kind))
+        self.rules_out_another(new, sounds.chain(Channels::ALL.map(AKind::Channels)))
+    }
+
+    /// Whether `new` puts a codec or a kind of picture on "Never" that was allowed.
+    pub(crate) fn rules_out_another_codec_or_picture(&self, new: &Points) -> bool {
+        let codecs = Codec::ALL.map(AKind::Codec).into_iter();
+        self.rules_out_another(new, codecs.chain(Picture::ALL.map(AKind::Picture)))
+    }
+
+    /// Whether `new` puts one of `kinds` on "Never" that was allowed.
+    fn rules_out_another(&self, new: &Points, kinds: impl IntoIterator<Item = AKind>) -> bool {
+        let mut kinds = kinds.into_iter();
+        kinds.any(|kind| new.is_never(kind) && !self.is_never(kind))
     }
 
     /// Whether a file not read for its sound may do under `new` what nobody can tell yet: a kind of
