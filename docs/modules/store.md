@@ -266,8 +266,10 @@ A table that cannot be read fails `try_all_keeps`, and nothing may then be repla
 `try_readings_of(hashes)` reads the readings of several releases alone in one transaction, for the releases a search found (`the_readings_of_the_releases_a_search_found_are_read_alone`).
 `set_extras_beside(copy, taken_off)` writes a record whose extras were set beside their show as `apply_correction` writes a correction, and moves each slot that names such an extra to the episode's own file in the same transaction.
 It writes nothing when an admin keeps one of the extras by then, or the record or the corrections row has changed (`an_extra_is_set_beside_with_its_slot_or_not_at_all`).
-`rename_files((id, info), names, corrected)` stores a torrent's new listing and gives each of its files that `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
+`rename_files((id, info), names, corrected, renumbered)` stores a torrent's new listing and gives each of its files that `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
 `corrected` holds the new path of each correction to rename, by the path it names its file with.
+A correction it does not hold, written after the scan read them, takes the path `names` gives.
+The readings of the files in `renumbered` are dropped in the same transaction (`a_new_file_list_takes_a_late_correction_and_drops_what_was_read_by_the_old_numbers`).
 Of two decisions or two readings that then name one file the newer stays, and a row that does not decode stays as it is.
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).

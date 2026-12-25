@@ -349,7 +349,16 @@ impl Steps<'_> {
             .into_values()
             .map(|info| (info.hash.to_ascii_lowercase(), info))
             .collect();
-        let said = sentences_for(&plan, &users, &listings, &|_| None, Some(&self.ctx.user.id));
+        // The tree shows an extra an admin keeps, and every one while this cannot be read.
+        let keeps = match self.ctx.app.store.try_all_keeps().await {
+            Ok(keeps) => Some(keeps),
+            Err(e) => {
+                warn!("{} could not read the kept files: {e}", self.words.asker);
+                None
+            }
+        };
+        let viewer = Some(self.ctx.user.id.as_str());
+        let said = sentences_for(&plan, &users, &listings, keeps.as_ref(), &|_| None, viewer);
         let status = problem.map_or(StatusCode::OK, self.words.status);
         let mut confirm = confirm;
         confirm.fields.push(("drawn", drawn));

@@ -72,7 +72,11 @@ An episode code (any `SxxEyy`, `NxM` or dash-concatenated `Show - 105 - Title` f
 The scan sets such a file in an extras directory beside its show once files outside one are placed on every episode of that show it is placed on (`tasks.md`).
 The tree does not serve it then (`extras_beside_their_show`, `an_extra_of_an_episode_the_torrent_holds_is_not_served`).
 Only the episodes of the extra's own show tell it (`an_extra_beside_a_show_is_told_by_that_shows_episodes`), and one a person placed on an episode or a film is served as its placement says.
-The scan has the build leave out a coded extra that is placed on nothing as well, when it would be shown as an episode the torrent's one show has in another file (`ShownTorrent::unplaced_extras`, `tasks.md`).
+A file outside the extras folders has the episodes it is placed on.
+One read in its show's translation (`FileNumbering::Translated`) has those its name gives too, since the extra is named in the same numbers.
+The name of a file a person moved to another episode counts for nothing, so an extra of the episode it was moved from is shown.
+The scan has the build leave out a coded extra that is placed on nothing as well, when it would be shown as an episode the torrent's one show has in another file (`unplaced_extras`, `tasks.md`).
+`extras_left_out` gives both kinds for a copy's page.
 A `trailer`/`extra(s)`/`bonus`/`featurette` word after the code is part of the episode title (`Show.S03E07.The.Extra.1080p`, `Show - S02E05 - Bonus Round`, `Show - 105 - The Extra Mile`) unless it is the first word after the code and only the end of the name, a release tag or a trailing `-GROUP` follows it (`Show.S01E05.Featurette`, `Show.S01E05-trailer`, `Show.S01E05.Extras.1080p`), or it sits after the first release tag (`Show.S01E01.1080p.WEB-GRP.featurette`); those are still extras clips.
 So an episode titled with the bare keyword (`S01E05.Extras.1080p`) is still excluded, and `S01E05.Featurette.Making.Of` is kept.
 The archive-only and selected-file/link-count warnings fire once per torrent per process, then at debug.

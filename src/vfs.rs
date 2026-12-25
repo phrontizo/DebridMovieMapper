@@ -2,7 +2,7 @@ use crate::numbering::FileNumbering;
 use crate::provider::FileLocator;
 use crate::rd_client::TorrentInfo;
 use crate::scraper::MediaKind;
-use crate::torrents::{Placed, Placement, TitleRef};
+use crate::torrents::{FileRecord, Placed, Placement, TitleRef};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -705,36 +705,61 @@ impl ShownTorrent {
     pub fn shown_by_fallback(&self) -> bool {
         PlacedTorrent::new(self).largest_placed_title.is_none()
     }
+}
 
-    /// The paths of its listed files that are placed on nothing and would be shown in the folder of
-    /// its one show (rule 19) as episodes the torrent holds in other files: each lies in a
-    /// directory of extras, and files outside such directories have every episode its name gives
-    /// ([`extras_beside_their_show`]). None in a torrent of several titles, where a file placed on
-    /// nothing can belong to any of them. A file named as its directory of extras is
-    /// ([`is_named_as_its_extras_dir`]) is left out too, since it looks like a series of that name.
-    pub(crate) fn unplaced_extras(&self) -> Vec<String> {
-        let [title] = self.placed.titles.as_slice() else {
-            return Vec::new();
-        };
-        if title.kind != MediaKind::Series {
-            return Vec::new();
-        }
-        let torrent = PlacedTorrent::new(self);
-        let of_nothing = |path: &str| {
-            let placement = torrent.placements.get(path);
-            matches!(placement, Some(Placement::Nothing { beside: None }))
-        };
-        let listed = emittable_video_files(&self.info).into_iter();
-        let listed = listed.filter_map(|f| {
-            let path = f.path.as_str();
-            Some((path, *torrent.placements.get(path)?))
-        });
-        extras_of_held_episodes(listed, Some(title.tmdb_id))
-            .into_iter()
-            .filter(|path| of_nothing(path) && !is_named_as_its_extras_dir(path))
-            .map(str::to_string)
-            .collect()
+/// The files of `placed` that `info`, the torrent's listing, shows as videos.
+fn listed_files<'a>(
+    info: &'a TorrentInfo,
+    placed: &'a Placed,
+) -> impl Iterator<Item = &'a FileRecord> {
+    let listed: std::collections::HashSet<&str> = emittable_video_files(info)
+        .into_iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    let files = placed.files.iter();
+    files.filter(move |f| listed.contains(f.path.as_str()))
+}
+
+/// The paths of the files of a torrent, `placed` and listed in `info`, that are placed on nothing
+/// and would be shown in the folder of its one show (rule 19) as episodes the torrent holds in other
+/// files: each lies in a directory of extras, and files outside such directories have every episode
+/// its name gives ([`extras_beside_their_show`]). None in a torrent of several titles, where a file
+/// placed on nothing can belong to any of them. A file named as its directory of extras is
+/// ([`is_named_as_its_extras_dir`]) is no such file either, since it looks like a series of that
+/// name.
+pub(crate) fn unplaced_extras(info: &TorrentInfo, placed: &Placed) -> Vec<String> {
+    let [title] = placed.titles.as_slice() else {
+        return Vec::new();
+    };
+    if title.kind != MediaKind::Series {
+        return Vec::new();
     }
+    let extras = extras_of_held_episodes(listed_files(info, placed), Some(title.tmdb_id));
+    let on_nothing = (placed.files.iter())
+        .filter(|f| f.placement == Placement::Nothing { beside: None })
+        .map(|f| f.path.as_str());
+    on_nothing
+        .filter(|path| extras.contains(path) && !is_named_as_its_extras_dir(path))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The paths of every extra of a torrent, `placed` and listed in `info`, that the tree leaves out
+/// since the torrent holds its episodes in other files: those beside their show
+/// ([`extras_beside_their_show`]), and those placed on nothing ([`unplaced_extras`]) but the ones
+/// `spared`, which a person placed or an admin keeps. A copy's page says so of each.
+pub(crate) fn extras_left_out(
+    info: &TorrentInfo,
+    placed: &Placed,
+    spared: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    let mut unplaced = unplaced_extras(info, placed);
+    unplaced.retain(|path| !spared(path));
+    extras_beside_their_show(listed_files(info, placed))
+        .into_iter()
+        .map(str::to_string)
+        .chain(unplaced)
+        .collect()
 }
 
 pub struct DebridVfs {
@@ -1668,12 +1693,7 @@ impl<'a> PlacedTorrent<'a> {
             .iter()
             .max_by_key(|&&(bytes, _)| bytes)
             .map(|&(_, title)| title);
-        let placed = emittable_video_files(&shown.info).into_iter();
-        let placed = placed.filter_map(|f| {
-            let path = f.path.as_str();
-            Some((path, *placements.get(path)?))
-        });
-        let extras = extras_beside_their_show(placed);
+        let extras = extras_beside_their_show(listed_files(&shown.info, &shown.placed));
         PlacedTorrent {
             shown,
             placements,
@@ -2367,9 +2387,12 @@ pub(crate) fn is_named_as_its_extras_dir(path: &str) -> bool {
 /// The paths of the extras the scan set beside their show (`TorrentRecord::without_extras`), of
 /// `files`, a torrent's files with what each is placed on: each lies in a directory of extras
 /// ([`in_extras_dir`]) and beside a show, and its name gives episodes that files outside such
-/// directories have, by their placement on that same show or by the names of files placed on it.
+/// directories have, by their placement on that same show. A file read in its show's translation
+/// ([`FileNumbering::Translated`]) has those its name gives too, since an extra is named in the
+/// same numbers. The name of any other file says nothing, for a person can have moved the file to
+/// another episode.
 pub(crate) fn extras_beside_their_show<'a>(
-    files: impl IntoIterator<Item = (&'a str, &'a Placement)>,
+    files: impl IntoIterator<Item = &'a FileRecord>,
 ) -> std::collections::HashSet<&'a str> {
     extras_of_held_episodes(files, None)
 }
@@ -2377,17 +2400,24 @@ pub(crate) fn extras_beside_their_show<'a>(
 /// [`extras_beside_their_show`], with the files placed on nothing and beside no title taken as
 /// files beside the show `of_nothing`.
 fn extras_of_held_episodes<'a>(
-    files: impl IntoIterator<Item = (&'a str, &'a Placement)>,
+    files: impl IntoIterator<Item = &'a FileRecord>,
     of_nothing: Option<u64>,
 ) -> std::collections::HashSet<&'a str> {
     let codes = |path: &str| parse_se_all(path.rsplit('/').next().unwrap_or(path));
-    /// A file's path, and the show and the episodes it is placed on.
-    type OnEpisodes<'p> = (&'p str, u64, &'p [(u32, u32)]);
     let mut beside: Vec<(&str, u64)> = Vec::new();
-    let mut outside: Vec<OnEpisodes> = Vec::new();
-    for (path, placement) in files {
-        match placement {
-            Placement::Episodes { tmdb_id, episodes } => outside.push((path, *tmdb_id, episodes)),
+    // The show and the episodes of each file outside the directories of extras.
+    let mut outside: Vec<(u64, Vec<(u32, u32)>)> = Vec::new();
+    for file in files {
+        let path = file.path.as_str();
+        match &file.placement {
+            Placement::Episodes { .. } if in_extras_dir(path) => {}
+            Placement::Episodes { tmdb_id, episodes } => {
+                let mut has = episodes.clone();
+                if file.numbering == FileNumbering::Translated {
+                    has.extend(codes(path));
+                }
+                outside.push((*tmdb_id, has));
+            }
             Placement::Nothing {
                 beside:
                     Some(TitleRef {
@@ -2401,17 +2431,13 @@ fn extras_of_held_episodes<'a>(
             Placement::Nothing { .. } | Placement::Film { .. } => {}
         }
     }
-    beside.retain(|(path, _)| in_extras_dir(path));
-    if beside.is_empty() {
-        return Default::default();
-    }
-    outside.retain(|(path, ..)| !in_extras_dir(path));
     let has = |show: u64, episode: &(u32, u32)| {
-        let mut of_it = outside.iter().filter(|(_, id, _)| *id == show);
-        of_it.any(|(path, _, on)| on.contains(episode) || codes(path).contains(episode))
+        let mut of_it = outside.iter().filter(|(id, _)| *id == show);
+        of_it.any(|(_, episodes)| episodes.contains(episode))
     };
     beside
         .into_iter()
+        .filter(|(path, _)| in_extras_dir(path))
         .filter(|(path, show)| {
             let episodes = codes(path);
             !episodes.is_empty() && episodes.iter().all(|episode| has(*show, episode))
@@ -4522,21 +4548,29 @@ mod tests {
     }
 
     /// An extra is told by the episodes of its own show: a file beside another show with the same
-    /// code, or with one no outside file has, is no extra DMM knows.
+    /// code, or with one no outside file has, is no extra DMM knows. A file read in its show's
+    /// translation has the episode its name gives, and one a person moved to another episode has
+    /// not.
     #[test]
     fn an_extra_beside_a_show_is_told_by_that_shows_episodes() {
         let extra = |show: u64| beside("Extras/Clip S01E01.mkv", GB, MediaKind::Series, show);
         let own = episode_file("Show.S01E01.mkv", GB, 1396, &[(1, 1)]);
         let renumbered = episode_file("Show.S01E07.mkv", GB, 1396, &[(1, 1)]);
         let other = episode_file("Show.S01E02.mkv", GB, 1396, &[(1, 2)]);
+        let moved = episode_file("Show.S01E01.mkv", GB, 1396, &[(1, 2)]);
+        let translated = crate::torrents::FileRecord {
+            numbering: FileNumbering::Translated,
+            ..moved.clone()
+        };
         for (files, is_an_extra) in [
             ([own.clone(), extra(1396)], true),
             ([renumbered, extra(1396)], true),
+            ([translated, extra(1396)], true),
+            ([moved, extra(1396)], false),
             ([own, extra(1399)], false),
             ([other, extra(1396)], false),
         ] {
-            let placed = files.iter().map(|f| (f.path.as_str(), &f.placement));
-            let extras = extras_beside_their_show(placed);
+            let extras = extras_beside_their_show(&files);
             assert_eq!(!extras.is_empty(), is_an_extra, "{files:?}");
         }
         assert!(is_named_as_its_extras_dir("Pack/Extras/Extras.S01E01.mkv"));

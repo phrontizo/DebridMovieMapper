@@ -1087,13 +1087,14 @@ fn corrections_renamed(
 /// The correction of a file goes with it, also where only its size tells the file
 /// ([`corrections_renamed`]).
 ///
-/// The readings of the renumbered files are dropped, since the job may have read another file for
-/// them, and those files are read again. The kept files, the readings, the files of the record and
-/// the slots and picks that name them take the listed names, each file keeping its placement, in
-/// the transaction that stores the list ([`Store::rename_files`]). A run of the reading job that
-/// began with the old numbers stores nothing once it is stored (`AcquisitionEngine::read_tracks`),
-/// so the readings are dropped once more after it. Runs before the tick reads the records. When
-/// that transaction fails the list held stays, and the next tick tries again.
+/// The kept files, the readings, the files of the record and the slots and picks that name them take
+/// the listed names, each file keeping its placement, in the transaction that stores the list
+/// ([`Store::rename_files`]). The readings of the renumbered files are dropped in it, since the job
+/// may have read another file for them, and those files are read again. A run of the reading job that
+/// began with the old numbers stores nothing once the list is stored
+/// (`AcquisitionEngine::read_tracks`), but one can have asked for the list just before and store its
+/// reading just after, so the readings are dropped once more. Runs before the tick reads the
+/// records. When the transaction fails the list held stays, and the next tick tries again.
 async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: &[&Torrent]) {
     for torrent in torrents {
         if torrent.status != "downloaded" || torrent.files.is_empty() {
@@ -1146,11 +1147,11 @@ async fn take_up_new_file_lists(store: &Store, state: &mut ScanState, torrents: 
             let names: HashMap<String, String> = new.renamed.iter().cloned().collect();
             let listed_as = |path: &String| names.get(path).unwrap_or(path).clone();
             let now_named: Vec<String> = new.renumbered.iter().map(listed_as).collect();
-            store.forget_readings(hash.clone(), new.renumbered).await?;
             // By the pairs of the whole list first: a row paired on its own by name and size could
             // go to another file than the one the list was paired by.
             let listing = (id.clone(), new.info.clone());
-            store.rename_files(listing, names, corrected).await?;
+            let written = store.rename_files(listing, names, corrected, new.renumbered);
+            written.await?;
             Ok::<_, AppError>(now_named)
         };
         let now_named = match written.await {
@@ -2608,9 +2609,10 @@ fn served_torrents(
 
 /// Take the placement off each file of `torrents`, what the tree is built from, that is an extra
 /// placed on nothing which would be shown as an episode the torrent holds in another file
-/// ([`ShownTorrent::unplaced_extras`]): the tree shows no file without one. One a person placed
+/// ([`crate::vfs::unplaced_extras`]): the tree shows no file without one. One a person placed
 /// (`corrected`, [`corrected_files`]) or an admin keeps is shown, and so is every one while what is
-/// kept cannot be read. The records stay as they are.
+/// kept cannot be read. The records stay as they are, and a copy's page says of the same files that
+/// they are not shown ([`crate::vfs::extras_left_out`]).
 async fn leave_out_unplaced_extras(
     store: &Store,
     torrents: &mut [ShownTorrent],
@@ -2618,7 +2620,7 @@ async fn leave_out_unplaced_extras(
 ) {
     let mut keeps = None;
     for shown in torrents {
-        let mut extras = shown.unplaced_extras();
+        let mut extras = crate::vfs::unplaced_extras(&shown.info, &shown.placed);
         if extras.is_empty() {
             continue;
         }

@@ -4075,7 +4075,8 @@ mod tests {
                 plan.lists.retain(
                     |c| matches!(c, ListChange::Add(e) if ids.contains(&e.user_id.as_str())),
                 );
-                copy::sentences_for(&plan, &users, &HashMap::new(), &|_| None, Some(&sam.id))
+                let listings = HashMap::new();
+                copy::sentences_for(&plan, &users, &listings, None, &|_| None, Some(&sam.id))
             };
             let said = added_for(&[&sam.id]);
             assert!(
@@ -4116,8 +4117,9 @@ mod tests {
             second.from.2 = (1, 1);
             second.to.2 = (1, 6);
             episodes.plays.push(second);
-            let said =
-                copy::sentences_for(&episodes, &users, &HashMap::new(), &|_| None, Some(&sam.id));
+            let listings = HashMap::new();
+            let viewer = Some(sam.id.as_str());
+            let said = copy::sentences_for(&episodes, &users, &listings, None, &|_| None, viewer);
             assert!(
                 said.contains(
                     &"Your plays of 2 episodes of Breaking Bad (2008) move to other episodes of it."

@@ -389,9 +389,7 @@ impl TorrentRecord {
         &self,
         placed_by_a_person: &std::collections::HashSet<String>,
     ) -> bool {
-        let placed = self.read_files().iter();
-        let placed = placed.map(|f| (f.path.as_str(), &f.placement));
-        let extras = crate::vfs::extras_beside_their_show(placed);
+        let extras = crate::vfs::extras_beside_their_show(self.read_files());
         self.read_files()
             .iter()
             .filter(|f| !placed_by_a_person.contains(&f.path))

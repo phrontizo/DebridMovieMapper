@@ -534,6 +534,22 @@ fn rename_file_rows<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
+/// Remove the rows of `def`, a table keyed by [`file_key`], for the files `paths` of the release
+/// `hash`.
+fn remove_file_rows(
+    txn: &redb::WriteTransaction,
+    def: BytesTable,
+    hash: &str,
+    paths: &[String],
+) -> Result<(), AppError> {
+    let mut table = txn.open_table(def).map_err(db_err)?;
+    for path in paths {
+        let key = file_key(hash, path);
+        table.remove(key.as_str()).map_err(db_err)?;
+    }
+    Ok(())
+}
+
 /// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
 /// same time. A new pick of the scope replaces a waiting or failed request, so a job that read a
 /// request moves it on or removes it only while it is still there.
@@ -8398,13 +8414,17 @@ impl Store {
     /// `names` holds by their path the path it gives them, in one transaction: in its record, each
     /// file keeping its placement and quality, in the slots that name them, in the slot files of a
     /// pick of it that has passed its checks, in the decisions to keep a file and in the readings.
-    /// `corrected` holds the same for its corrections, by the path each names its file with. A row
-    /// that does not decode stays as it is.
+    /// `corrected` holds the same for its corrections, by the path each names its file with; one it
+    /// does not hold, written since the caller read them, takes the path `names` gives. The readings
+    /// of `renumbered`, the files the listing gives another number, by their path before it, are
+    /// dropped in the same transaction, since another file may have been read for them. A row that
+    /// does not decode stays as it is.
     pub(crate) async fn rename_files(
         &self,
         (id, info): (String, TorrentInfo),
         names: HashMap<String, String>,
         corrected: HashMap<String, String>,
+        renumbered: Vec<String>,
     ) -> Result<(), AppError> {
         let hash = info.hash.clone();
         let listing = serde_json::to_vec(&info)
@@ -8430,10 +8450,14 @@ impl Store {
             rewrite_rows(&txn, CORRECTIONS_TABLE, |key, row: &mut Vec<Correction>| {
                 let mut changed = false;
                 for correction in row.iter_mut().filter(|_| key == hash) {
-                    if let Some(path) = corrected.get(&correction.path) {
-                        correction.path = path.clone();
-                        changed = true;
-                    }
+                    let path = &mut correction.path;
+                    changed |= match corrected.get(path) {
+                        Some(listed) => {
+                            *path = listed.clone();
+                            true
+                        }
+                        None => rename(path),
+                    };
                 }
                 changed
             })?;
@@ -8458,6 +8482,7 @@ impl Store {
                 },
             )?;
             rename_file_rows(&txn, KEPT_FILES_TABLE, &hash, &names, |k: &Keep| k.at)?;
+            remove_file_rows(&txn, FILE_LANGUAGES_TABLE, &hash, &renumbered)?;
             rename_file_rows(
                 &txn,
                 FILE_LANGUAGES_TABLE,
@@ -8483,13 +8508,7 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            {
-                let mut table = txn.open_table(FILE_LANGUAGES_TABLE).map_err(db_err)?;
-                for path in &paths {
-                    let key = file_key(&hash, path);
-                    table.remove(key.as_str()).map_err(db_err)?;
-                }
-            }
+            remove_file_rows(&txn, FILE_LANGUAGES_TABLE, &hash, &paths)?;
             txn.commit().map_err(db_err)
         })
         .await;
@@ -16335,6 +16354,50 @@ mod tests {
 
         drop(claim);
         assert!(st.apply_correction(write).await.unwrap());
+    }
+
+    /// Taking up a file list gives a correction written since the scan read them the new path of its
+    /// file, and drops the reading of a file with another number in the same write. The reading of
+    /// a file that only has another name goes with it.
+    #[tokio::test]
+    async fn a_new_file_list_takes_a_late_correction_and_drops_what_was_read_by_the_old_numbers() {
+        let nothing = crate::torrents::Placement::Nothing { beside: None };
+        let correction = |path: &str| {
+            crate::corrections::fixtures::correction(path, 9, nothing.clone(), nothing.clone())
+        };
+        let st = Store::in_memory();
+        // The scan read the first alone, which was made under another debrid service's paths.
+        let row = vec![correction("/A.mkv"), correction("S/B.mkv")];
+        st.put_corrections("aaaa".into(), row).await.unwrap();
+        for path in ["S/A.mkv", "S/B.mkv", "S/C.mkv", "S/D.mkv"] {
+            let read = Probed::default();
+            let stored = st.put_reading("aaaa".into(), path.into(), 9, read, 1);
+            stored.await.unwrap();
+        }
+        let info = TorrentInfo {
+            hash: "AAAA".into(),
+            ..Default::default()
+        };
+        let named = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            let pairs = pairs.iter();
+            pairs.map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        st.rename_files(
+            ("t1".into(), info),
+            named(&[("S/A.mkv", "S/A2.mkv"), ("S/B.mkv", "S/B2.mkv")]),
+            named(&[("/A.mkv", "S/A2.mkv")]),
+            vec!["S/B.mkv".into(), "S/C.mkv".into()],
+        )
+        .await
+        .unwrap();
+
+        let corrections = st.corrections_of("aaaa".into()).await.unwrap();
+        let of: Vec<&str> = corrections.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(of, ["S/A2.mkv", "S/B2.mkv"]);
+        let readings = st.all_readings().await;
+        let mut read: Vec<&str> = readings["aaaa"].keys().map(String::as_str).collect();
+        read.sort_unstable();
+        assert_eq!(read, ["S/A2.mkv", "S/D.mkv"]);
     }
 
     /// Setting an extra beside its show moves the slot that names it in the same transaction, and

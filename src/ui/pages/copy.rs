@@ -28,7 +28,7 @@ use super::{form_error, home_link, message, not_found};
 use crate::correcting::{self, Plan, Refused, Subject, Target};
 use crate::corrections::{by_listed_path, Correction};
 use crate::fetch_pacing::FetchMiss;
-use crate::languages::{slots_of, Judged, Keep, Reading, Standing, Why};
+use crate::languages::{slots_of, Judged, Keep, Keeps, Reading, Standing, Why};
 use crate::numbering::FileNumbering;
 use crate::points::{self, AKind, Channels, Codec, Points, Sound};
 use crate::probe::{to_iso639_2, Track, TrackKind};
@@ -161,6 +161,8 @@ struct Held {
     /// The records that hold any title the copy holds, its own among them: what the page judges
     /// the languages of its files by.
     relatives: Vec<(String, TorrentRecord)>,
+    /// The paths of its extras that the tree leaves out ([`left_out`]).
+    left_out: HashSet<String>,
 }
 
 /// The copy whose hash starts with `id`: `None` when no copy's does, or more than one's.
@@ -190,11 +192,21 @@ async fn find(store: &Store, id: &str) -> Result<Option<Held>, crate::error::App
         .into_iter()
         .map(|(_, info)| info)
         .find(|info| info.hash.eq_ignore_ascii_case(&hash));
+    // The page says itself what it cannot read of these two.
+    let corrections = store.corrections_of(hash.clone()).await;
+    let keeps = store.try_languages_of(&hash).await;
+    let left_out = match (&corrections, &keeps) {
+        (Ok(corrections), Ok((_, keeps))) => {
+            left_out(&record, listing.as_ref(), corrections, Some(keeps))
+        }
+        _ => left_out(&record, listing.as_ref(), &[], None),
+    };
     Ok(Some(Held {
         hash,
         record,
         listing,
         relatives,
+        left_out,
     }))
 }
 
@@ -419,29 +431,64 @@ fn as_served(placement: &Placement, beside: Option<TitleRef>) -> Placement {
     }
 }
 
-/// `file` as the library shows it: as [`as_served`] has it, except a file whose name gives only
-/// episodes TMDB does not list (`FileNumbering::NotInTmdb`), which the tree leaves out (rule 12 of
-/// the episode numbering design) and so is shown as nothing.
-fn served(file: &FileRecord, beside: Option<TitleRef>) -> Placement {
-    match file.numbering {
-        FileNumbering::NotInTmdb => Placement::Nothing { beside: None },
-        _ => as_served(&file.placement, beside),
+/// The paths of the extras of `record` the tree leaves out since the copy holds their episodes in
+/// other files, asked of the tree itself (`vfs::extras_left_out`) over the debrid service's
+/// `listing`, or over the record's files with none stored. The tree still shows one placed on
+/// nothing that a person placed, by the release's `corrections`, or an admin keeps, by its `keeps`,
+/// and every such one while `keeps` could not be read, which is `None` here.
+fn left_out(
+    record: &TorrentRecord,
+    listing: Option<&TorrentInfo>,
+    corrections: &[Correction],
+    keeps: Option<&HashMap<String, Option<Keep>>>,
+) -> HashSet<String> {
+    let Some(placed) = record.placed() else {
+        return HashSet::new();
+    };
+    let of_its_files;
+    let listing = match listing {
+        Some(listing) => listing,
+        None => {
+            of_its_files = correcting::listing_of_files(&placed.files);
+            &of_its_files
+        }
+    };
+    let corrected = by_listed_path(corrections, listing);
+    crate::vfs::extras_left_out(listing, &placed, |path| {
+        corrected.contains_key(path) || keeps.is_none_or(|kept| kept.contains_key(path))
+    })
+}
+
+/// Why the tree leaves `file` out, as the end of a sentence, or `None` when it shows it. It leaves
+/// out a file whose name gives only episodes TMDB does not list (`FileNumbering::NotInTmdb`, rule
+/// 12 of the episode numbering design), and the extras in `left_out` ([`left_out`]).
+fn why_not_shown(file: &FileRecord, left_out: &HashSet<String>) -> Option<&'static str> {
+    if file.numbering == FileNumbering::NotInTmdb {
+        return Some("TMDB lists none of the episodes its name gives");
+    }
+    (left_out.contains(&file.path)).then_some("this copy holds the episode's own file")
+}
+
+/// `file` as the library shows it: as [`as_served`] has it, except a file the tree leaves out
+/// ([`why_not_shown`]), which is shown as nothing.
+fn served(file: &FileRecord, beside: Option<TitleRef>, left_out: &HashSet<String>) -> Placement {
+    match why_not_shown(file, left_out) {
+        Some(_) => Placement::Nothing { beside: None },
+        None => as_served(&file.placement, beside),
     }
 }
 
-/// The line under a file that says how the library shows it, "Shown as: S03E09 of Money Heist
-/// (2017)", or that it is not shown, for a file the tree leaves out because TMDB lists none of the
-/// episodes its name gives.
+/// The line under a file of `copy` that says how the library shows it, "Shown as: S03E09 of Money
+/// Heist (2017)", or that it is not shown and why ([`why_not_shown`]).
 fn shown_line(
+    copy: &Held,
     file: &FileRecord,
     beside: Option<TitleRef>,
     name: &dyn Fn(TitleRef) -> String,
 ) -> Markup {
-    match file.numbering {
-        FileNumbering::NotInTmdb => html! {
-            p.shown { "Not shown: TMDB lists none of the episodes its name gives." }
-        },
-        _ => html! {
+    match why_not_shown(file, &copy.left_out) {
+        Some(why) => html! { p.shown { "Not shown: " (why) "." } },
+        None => html! {
             p.shown { "Shown as: " (what(&as_served(&file.placement, beside), name)) }
         },
     }
@@ -1029,11 +1076,14 @@ fn file_name(path: &str) -> &str {
 /// in `users`, in alphabetical order whatever its case. The viewer's list is "your list", as the
 /// other pages name it ("your list and Jo's", "your list and on James's and Jo's"), and their play
 /// "Your play". A copy's files on nothing are shown beside the title the tree shows them beside,
-/// read from its listing in `listings`, keyed by hash in lower case ([`served_beside`]).
+/// read from its listing in `listings`, keyed by hash in lower case ([`served_beside`]). The extras
+/// the tree leaves out are shown as nothing ([`left_out`]); `keeps` holds the files an admin keeps,
+/// `None` when they could not be read.
 pub(crate) fn sentences_for(
     plan: &Plan,
     users: &HashMap<String, UserRecord>,
     listings: &HashMap<String, TorrentInfo>,
+    keeps: Option<&Keeps>,
     name_of: &dyn Fn(&(MediaType, u64)) -> Option<String>,
     viewer: Option<&str>,
 ) -> Vec<String> {
@@ -1058,21 +1108,28 @@ pub(crate) fn sentences_for(
 
     // The files each copy moves, together, each as the library shows it before and after: a file
     // on nothing is shown beside the copy's largest placed title, when it has one (rule 11), and a
-    // file whose name gives only episodes TMDB does not list is not shown ([`served`]).
+    // file the tree leaves out is not shown ([`served`]).
     let (mut before, mut after, mut set_aside) = (Vec::new(), Vec::new(), true);
+    let none_kept = HashMap::new();
     for copy in &plan.copies {
         if let (Files::Read(was), Files::Read(is)) = (&copy.before.files, &copy.after.files) {
-            let listing = listings.get(&copy.hash.to_ascii_lowercase());
+            let hash = copy.hash.to_ascii_lowercase();
+            let listing = listings.get(&hash);
+            let kept = keeps.map(|keeps| keeps.get(&hash).unwrap_or(&none_kept));
             let (was_beside, is_beside) = (
                 served_beside(&copy.before, listing),
                 served_beside(&copy.after, listing),
             );
+            let (was_left_out, is_left_out) = (
+                left_out(&copy.before, listing, &copy.corrections_before, kept),
+                left_out(&copy.after, listing, &copy.corrections, kept),
+            );
             for (a, b) in was.iter().zip(is) {
                 if a.placement != b.placement {
-                    before.push(served(a, was_beside));
-                    after.push(served(b, is_beside));
+                    before.push(served(a, was_beside, &was_left_out));
+                    after.push(served(b, is_beside, &is_left_out));
                     set_aside &= b.placement == Placement::Nothing { beside: None }
-                        || b.numbering == FileNumbering::NotInTmdb;
+                        || why_not_shown(b, &is_left_out).is_some();
                 }
             }
         }
@@ -1428,6 +1485,7 @@ fn change_notice(
     form: &Form,
     rows: &[Row<'_>],
     beside: Option<TitleRef>,
+    left_out: &HashSet<String>,
     name: &dyn Fn(TitleRef) -> String,
 ) -> Option<Notice> {
     if let Some(files) = form.get("files") {
@@ -1459,17 +1517,15 @@ fn change_notice(
                 _ => format!("Changed: {} is now {what}.", file_name(&file.path)),
             }))
         }
-        "undone" if row.correction.is_none() && file.numbering == FileNumbering::NotInTmdb => {
-            Some(Notice::worked(format!(
-                "Correction removed: {} goes back to not being shown, since TMDB lists none of \
-                 the episodes its name gives.",
-                file_name(&file.path)
-            )))
+        "undone" if row.correction.is_none() => {
+            let file_name = file_name(&file.path);
+            Some(Notice::worked(match why_not_shown(file, left_out) {
+                Some(why) => format!(
+                    "Correction removed: {file_name} goes back to not being shown, since {why}."
+                ),
+                None => format!("Correction removed: {file_name} is {what} again."),
+            }))
         }
-        "undone" if row.correction.is_none() => Some(Notice::worked(format!(
-            "Correction removed: {} is {what} again.",
-            file_name(&file.path)
-        ))),
         _ => None,
     }
 }
@@ -1640,7 +1696,7 @@ async fn copy_page_with(
         n => format!("{n} files, {}.", size_text(total)),
     };
     let beside = served_beside(&copy.record, copy.listing.as_ref());
-    let notice = change_notice(form, &rows, beside, &name);
+    let notice = change_notice(form, &rows, beside, &copy.left_out, &name);
     // The titles a change of a whole title can name: those a video file is shown as or beside.
     let files: &[FileRecord] = match &copy.record.files {
         Files::Read(files) => files,
@@ -1766,7 +1822,7 @@ async fn copy_page_with(
                                         span.size { (size_text(row.bytes)) }
                                     }
                                     @if let Some((index, file)) = row.file {
-                                        (shown_line(file, beside, &name))
+                                        (shown_line(copy, file, beside, &name))
                                         @let lines = languages.as_ref().map(|l| l.lines(&copy.hash, file, listed && marks.keepable(file)));
                                         @if let Some(lines) = &lines {
                                             @if let Some(read) = &lines.read {
@@ -2222,7 +2278,7 @@ async fn bad_form(ctx: &Ctx, copy: &Held, marked: &Marked, refused: bool) -> Res
                     " "
                     span.size { (size_text(file.bytes)) }
                 }
-                (shown_line(file, beside, &name))
+                (shown_line(copy, file, beside, &name))
             };
             let effect = format!(
                 "DMM never fetches this release again for {}.",
@@ -2642,7 +2698,7 @@ fn keep_steps<'a>(
                     " "
                     span.size { (size_text(file.bytes)) }
                 }
-                (shown_line(file, beside, &name))
+                (shown_line(copy, file, beside, &name))
             },
             vec![("file", index.to_string()), ("path", file.path.clone())],
         ),
@@ -3101,7 +3157,7 @@ fn subject_lines(copy: &Held, asked: Asked, names: &Names) -> Result<(String, Ma
                         " "
                         span.size { (size_text(file.bytes)) }
                     }
-                    (shown_line(file, served_beside(&copy.record, copy.listing.as_ref()), &name))
+                    (shown_line(copy, file, served_beside(&copy.record, copy.listing.as_ref()), &name))
                 },
             ))
         }
@@ -6749,6 +6805,106 @@ mod tests {
         );
     }
 
+    /// The tree leaves out an extra named for an episode the copy holds in another file, whether the
+    /// scan set it beside the show or could place it on nothing. The copy's page, the change's
+    /// screens and the notice of an undo say so. One nobody else has the episode of, one a person
+    /// placed and one an admin keeps are shown as before, as the tree shows them.
+    #[tokio::test]
+    async fn an_extra_the_tree_leaves_out_is_said_not_to_be_shown() {
+        use crate::corrections::fixtures::correction;
+        use crate::torrents::fixtures::{beside, unplaced};
+        const EXTRA: &str = "Breaking.Bad/Extras/Animatics - S01E01.mkv";
+        const ALONE: &str = "Breaking.Bad/Extras/Animatics - S01E05.mkv";
+        const NOT_SHOWN: &str = "Not shown: this copy holds the episode's own file.";
+        const SHOWN: &str = "Shown as: a file beside Breaking Bad (2008)";
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum By {
+            Nobody,
+            Person,
+            Admin,
+        }
+        let set_beside = |path| beside(path, GB, MediaKind::Series, 1396);
+        for (extra, by, is_shown) in [
+            (set_beside(EXTRA), By::Nobody, false),
+            (unplaced(EXTRA, GB), By::Nobody, false),
+            (unplaced(EXTRA, GB), By::Person, true),
+            (unplaced(EXTRA, GB), By::Admin, true),
+            (unplaced(ALONE, GB), By::Nobody, true),
+            (set_beside(ALONE), By::Nobody, true),
+        ] {
+            let r = rig().await;
+            let own = episode_file("Breaking.Bad/S01E01.mkv", 2 * GB, 1396, &[(1, 1)]);
+            let (path, was) = (extra.path.clone(), extra.placement.clone());
+            let case = format!("{path} on {was:?}, by {by:?}");
+            let titles = vec![show(1396, "Breaking Bad", "2008")];
+            let record = added_directly(titles, vec![own, extra]);
+            let listing = TorrentInfo {
+                id: "t1".into(),
+                hash: HASH.into(),
+                ..correcting::listing_of_files(record.read_files())
+            };
+            let shown = crate::vfs::ShownTorrent {
+                fallback: crate::identification::fallback_metadata(&listing),
+                placed: record.placed().unwrap(),
+                info: listing.clone(),
+            };
+            hold(&r.store, HASH, record, Some(listing)).await;
+            match by {
+                By::Nobody => {
+                    let asked = crate::vfs::extras_left_out(&shown.info, &shown.placed, |_| false);
+                    assert_eq!(!asked.contains(&path), is_shown, "{case}");
+                }
+                By::Person => {
+                    let row = vec![correction(&path, GB, was.clone(), was)];
+                    r.store.put_corrections(HASH.into(), row).await.unwrap();
+                }
+                By::Admin => {
+                    let keep = Keep {
+                        by: r.admin.id.clone(),
+                        by_name: r.admin.name.clone(),
+                        at: 1,
+                        bytes: GB,
+                        ended_for: vec![],
+                        slots: vec![],
+                    };
+                    let row = vec![(path.clone(), keep)];
+                    r.store.keep_files(HASH.into(), row).await.unwrap();
+                }
+            }
+            let (said, unsaid) = if is_shown {
+                (SHOWN, "Not shown")
+            } else {
+                (NOT_SHOWN, SHOWN)
+            };
+            for page in ["", "/change?file=1"] {
+                let (status, body) = r.page(&format!("/ui/copy/{ID}{page}")).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let text = readable(&body);
+                assert!(text.contains(said), "{case}{page}: {text}");
+                assert!(!text.contains(unsaid), "{case}{page}: {text}");
+                assert_wording(&body);
+            }
+
+            let to_an_episode = "change?file=1&to=s.1396&season=1&episode=7";
+            let (status, body) = r.page(&format!("/ui/copy/{ID}/{to_an_episode}")).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let was = if is_shown {
+                "beside Breaking Bad (2008)"
+            } else {
+                "as nothing"
+            };
+            let becomes = format!("The file shown {was} becomes S01E07 of Breaking Bad (2008).");
+            let text = readable(&body);
+            assert!(text.contains(&becomes), "{case}: {text}");
+
+            let (_, body) = r.page(&format!("/ui/copy/{ID}?did=undone&file=1")).await;
+            let again = "Correction removed: Animatics - S01E01.mkv goes back to not being shown, \
+                         since this copy holds the episode's own file.";
+            let text = readable(&body);
+            assert_eq!(text.contains(again), !is_shown, "{case}: {text}");
+        }
+    }
+
     /// Rule 12 of the episode numbering design: a change of a whole copy to a show can leave a file
     /// whose name gives only episodes TMDB does not list, which the tree leaves out, so the notice
     /// after the change says that file is not shown, and never that it is beside the show.
@@ -7916,7 +8072,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let said = sentences_for(&plan, &HashMap::new(), &HashMap::new(), &|_| None, None);
+        let (users, listings) = (HashMap::new(), HashMap::new());
+        let said = sentences_for(&plan, &users, &listings, None, &|_| None, None);
         assert!(!said.is_empty());
         for sentence in &said {
             assert!(!sentence.contains("Skyfall.2012"), "{sentence}");
