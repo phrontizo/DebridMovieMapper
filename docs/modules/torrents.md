@@ -70,7 +70,7 @@ Among the pairs of a recorded file and a listed file of one name and size, the c
 So the episodes of two seasons with one file name and size each keep their own placement, whatever order the record and the listing give them in (`files_of_one_name_and_size_are_told_apart_by_their_folders`, `the_closest_paths_are_paired_first`).
 A file still unmatched then is the one listed file of its size whose name differs only in "and" for "&", as TorBox writes it once it has fetched a torrent again (`a_file_listed_with_and_for_an_ampersand_is_found`).
 The pairing is `pair_with_listing`, which `corrections::by_listed_path` also uses to find each correction's file in a listing (`corrections.md`).
-`listed_file`, which the acquisition engine uses to find one recorded file in a listing, looks for that file alone: the file at its path, else, of the files of its name and size, the closest by the same measure (`closeness`).
+`listed_file`, which the acquisition engine uses to find one recorded file in a listing, looks for that file alone: the file at its path, else, of the files of its name and size, the closest by the same measure (`closeness`), else the one listed with "and" for "&".
 It keeps no account of the files other recorded files took, so two recorded files of one name, size and folders can find the same listed file.
 A matched file takes the listed path and keeps its placement and quality (`a_record_takes_the_paths_the_new_listing_gives_its_files`).
 A file the listing does not hold is dropped with its placement, as a file no longer listed is (rule 16), and a title no file left is placed on or beside goes with it; a listing with no video file changes nothing (`a_recorded_file_the_new_listing_does_not_hold_is_dropped`).

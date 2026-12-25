@@ -440,6 +440,32 @@ fn name_rows_as_listed<T: serde::de::DeserializeOwned>(
     txn.commit().map_err(db_err)
 }
 
+/// Write each row of `def` that `change`, given its key and its value, says it changed. A row that
+/// does not decode stays as it is.
+fn rewrite_rows<T: serde::Serialize + serde::de::DeserializeOwned>(
+    txn: &redb::WriteTransaction,
+    def: BytesTable,
+    mut change: impl FnMut(&str, &mut T) -> bool,
+) -> Result<(), AppError> {
+    let mut table = txn.open_table(def).map_err(db_err)?;
+    let mut changed: Vec<(String, Vec<u8>)> = Vec::new();
+    for row in table.iter().map_err(db_err)? {
+        let (key, raw) = row.map_err(db_err)?;
+        let Ok(mut value) = serde_json::from_slice::<T>(raw.value()) else {
+            continue;
+        };
+        if change(key.value(), &mut value) {
+            let row = serde_json::to_vec(&value)
+                .map_err(|_| AppError::Task("a row does not encode".into()))?;
+            changed.push((key.value().to_string(), row));
+        }
+    }
+    for (key, row) in changed {
+        table.insert(key.as_str(), row.as_slice()).map_err(db_err)?;
+    }
+    Ok(())
+}
+
 /// Whether the stored request `stored` is the pick `expected`: the same release, picked at the
 /// same time. A new pick of the scope replaces a waiting or failed request, so a job that read a
 /// request moves it on or removes it only while it is still there.
@@ -8263,12 +8289,64 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Give the files of the torrent `hash` that `names` holds by their path the path it gives them,
+    /// in one transaction: in its record, each file keeping its placement and quality, in the slots
+    /// that name them, and in the slot files of a pick of it that has passed its checks. A row that
+    /// does not decode stays as it is.
+    pub(crate) async fn rename_files(
+        &self,
+        hash: String,
+        names: HashMap<String, String>,
+    ) -> Result<(), AppError> {
+        let hash = hash.to_ascii_lowercase();
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let rename = |path: &mut String| match names.get(path) {
+                Some(name) if name != path => {
+                    *path = name.clone();
+                    true
+                }
+                _ => false,
+            };
+            let txn = db.begin_write().map_err(db_err)?;
+            rewrite_rows(&txn, TORRENTS_TABLE, |key, rec: &mut TorrentRecord| {
+                key == hash && rec.rename_files(rename)
+            })?;
+            rewrite_rows(&txn, SELECTION_TABLE, |_, slot: &mut SelectionEntry| {
+                slot.hash.eq_ignore_ascii_case(&hash) && rename(&mut slot.file_path)
+            })?;
+            rewrite_rows(
+                &txn,
+                PICK_REQUESTS_TABLE,
+                |_, pick: &mut crate::picking::PickRequest| {
+                    let crate::picking::PickState::Passed { slot_files } = &mut pick.state else {
+                        return false;
+                    };
+                    if !pick.hash.eq_ignore_ascii_case(&hash) {
+                        return false;
+                    }
+                    let mut changed = false;
+                    for (_, path) in slot_files {
+                        changed |= rename(path);
+                    }
+                    changed
+                },
+            )?;
+            txn.commit().map_err(db_err)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Drop the readings of the files `paths` of the release `hash`, whose files are read again.
     pub(crate) async fn forget_readings(
         &self,
         hash: String,
         paths: Vec<String>,
     ) -> Result<(), AppError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let txn = db.begin_write().map_err(db_err)?;

@@ -587,6 +587,19 @@ impl TorrentRecord {
         true
     }
 
+    /// Give each read file the path `rename` puts in place of its own; `rename` returns whether it
+    /// changed it. Returns whether any changed.
+    pub(crate) fn rename_files(&mut self, rename: impl Fn(&mut String) -> bool) -> bool {
+        let Files::Read(files) = &mut self.files else {
+            return false;
+        };
+        let mut changed = false;
+        for file in files {
+            changed |= rename(&mut file.path);
+        }
+        changed
+    }
+
     /// Its read files; none while they are unread.
     pub(crate) fn read_files(&self) -> &[FileRecord] {
         match &self.files {
@@ -657,13 +670,9 @@ pub(crate) fn pair_with_listing(info: &TorrentInfo, files: &[(&str, u64)]) -> Ve
         if listed_at[k].is_some() {
             continue;
         }
-        let same = |listed: &str, size: u64| size == *bytes && name_key(listed) == name_key(path);
-        let mut found = (info.files.iter().enumerate()).filter(|(_, l)| same(&l.path, l.bytes));
-        if let (Some((i, _)), None) = (found.next(), found.next()) {
-            if !taken[i] {
-                taken[i] = true;
-                listed_at[k] = Some(i);
-            }
+        if let Some(i) = listed_with_and(info, path, *bytes).filter(|&i| !taken[i]) {
+            taken[i] = true;
+            listed_at[k] = Some(i);
         }
     }
     listed_at
@@ -690,7 +699,8 @@ pub(crate) fn listed_file<'a>(
 
 /// The index of the listed file of `info` that is a record's file at `path`, of `bytes`: the one
 /// listed at that path, else, of the files of that name and size, the closest ([`closeness`]), the
-/// first in the listing's order of those as close. So two episodes of one file name and size in two
+/// first in the listing's order of those as close; else the one listed with "and" for "&"
+/// ([`name_key`]). So two episodes of one file name and size in two
 /// seasons' folders are each found under their own folder, whatever order the listing gives them
 /// in, and a file at the torrent's root is not taken for one of its name in a folder.
 fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
@@ -704,6 +714,17 @@ fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
         .filter_map(|(i, f)| closeness(&f.path, path).map(|key| (key, i)))
         .min()
         .map(|(_, i)| i)
+        .or_else(|| listed_with_and(info, path, bytes))
+}
+
+/// The index of the one listed file of `info`, of `bytes`, whose name is that of `path` with "and"
+/// for "&" ([`name_key`]); `None` when there is none or more than one.
+fn listed_with_and(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
+    let name = name_key(path);
+    let mut found = (info.files.iter().enumerate())
+        .filter(|(_, f)| f.bytes == bytes && name_key(&f.path) == name)
+        .map(|(i, _)| i);
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// How close the listed path `listed` is to the recorded path `recorded` of a file of the same
@@ -1484,6 +1505,10 @@ mod tests {
             pair_with_listing(&listed, &recorded),
             [Some(1), Some(0), None, None, None]
         );
+        // One file asked for alone is found the same way.
+        for ((path, bytes), at) in recorded.iter().zip([Some(1), Some(0), None, None, None]) {
+            assert_eq!(matching_file(&listed, path, *bytes), at, "{path}");
+        }
     }
 
     /// Ruling 25 with two files of one name and size in different folders, as the episodes of two
