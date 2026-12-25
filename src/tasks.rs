@@ -13779,6 +13779,31 @@ mod tests {
         }
     }
 
+    /// Dedup waits for no read for a commentary: a file that may hide one counts by what was read of
+    /// it before. Once the commentary is known, a dub that had passed by it goes for a checked
+    /// copy as any other with the wrong sound does, and stays where none is there.
+    #[test]
+    fn dedup_does_not_wait_for_a_commentary() {
+        let before = |sound: &[&str]| {
+            Some(Reading {
+                commentary_read: false,
+                ..reading(sound, &["eng"])
+            })
+        };
+        let dub = || Some(reading(&["rus", "eng commentary"], &["eng"]));
+        for (big, small, goes) in [
+            (before(&["rus", "eng"]), Some(english()), &["small"][..]),
+            (Some(english()), before(&["eng", "eng"]), &["small"]),
+            (before(&["eng", "eng"]), before(&["eng", "eng"]), &["small"]),
+            (dub(), Some(english()), &["big"]),
+            (dub(), before(&["eng", "eng"]), &["big"]),
+            (dub(), Some(russian()), &[]),
+        ] {
+            let case = format!("{big:?} {small:?}");
+            assert_eq!(dedup_of_two(big, small), goes, "{case}");
+        }
+    }
+
     /// Dedup keeps the copy with more points, whatever its resolution.
     #[test]
     fn dedup_keeps_the_copy_with_more_points() {

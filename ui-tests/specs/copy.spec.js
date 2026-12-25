@@ -56,6 +56,10 @@ test('each file of a copy says its kinds and its points, on a window of 320 pixe
       '1080p, BluRay, H.264, SDR (not stated), sound not stated, channels not stated: 1,140 points. By its name only.',
       '1080p, BluRay, HEVC, HDR10, sound not read yet, channels not read yet: 1,155 points.',
     ]);
+    // A dub with an English commentary is still a dub.
+    const secondEpisode = page.locator('.files li').filter({ hasText: 'Zynd.Valley.S01E02' });
+    await expect(secondEpisode).toContainText('Sound: Russian, English (commentary). Subtitles: English.');
+    await expect(secondEpisode).toContainText('Its sound is not in the language set.');
     expect((await page.evaluate(sidewaysScroll)).overflow).toBeLessThanOrEqual(0);
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
