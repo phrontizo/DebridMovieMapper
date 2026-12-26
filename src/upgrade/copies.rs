@@ -230,7 +230,7 @@ async fn judged_since(app: &UpgradePass<'_>, hash: &str, rec: &TorrentRecord) ->
         };
         let read: Vec<QualitySummary> = readings
             .iter()
-            .filter(|(_, reading)| reading.as_ref().is_some_and(|r| r.is_read_for(points)))
+            .filter(|(path, r)| r.as_ref().is_some_and(|r| r.is_read_for(path, points)))
             .map(|(path, r)| crate::languages::file_quality(quality, path, r.as_ref(), &wanted))
             .collect();
         let weighed = |q: &QualitySummary| match points.sound_matters() {

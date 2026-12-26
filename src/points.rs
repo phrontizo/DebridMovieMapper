@@ -632,6 +632,13 @@ impl Points {
         self.sound_rows_that_matter().contains(&true)
     }
 
+    /// Whether it can make a difference between two copies that the DD+ of one is Atmos: the two kinds
+    /// have different points, or one alone is on "Never". While it cannot, nothing waits for a file to
+    /// be read for it.
+    pub fn atmos_matters(&self) -> bool {
+        self.of(AKind::Sound(Sound::DdPlus)) != self.of(AKind::Sound(Sound::DdPlusAtmos))
+    }
+
     /// Whether each of the rows "Sound" and "Channels" can make a difference.
     fn sound_rows_that_matter(&self) -> [bool; 2] {
         let sound = Sound::ALL.map(|kind| self.of(AKind::Sound(kind)));

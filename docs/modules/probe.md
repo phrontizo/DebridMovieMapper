@@ -57,14 +57,15 @@ A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_siz
 
 Each sound `Track` has the `format` and the `channels` its container gives, read from the same bytes (rule 37 of the points design, `an_mkv_says_the_format_and_the_channels_of_its_sound`, `an_mp4_says_the_format_and_the_channels_of_its_sound`).
 Either is `None` where the container does not say it, and for every other track.
-As with the video, the headers of the stream itself are not read, so an MKV never says Atmos or DTS:X, and seldom DTS-HD MA.
+As with the video, the headers of the stream itself are not read, so an MKV never says that TrueHD is Atmos or that DTS is DTS:X, and seldom that it is DTS-HD MA.
+The DD+ of an MKV is the exception ("Atmos in the DD+ of an MKV" below).
 
 In an MKV the format is the `CodecID`:
 
 | `CodecID` | Format |
 |---|---|
 | `A_TRUEHD` | `TrueHd` |
-| `A_EAC3` | `DdPlus` |
+| `A_EAC3` | `DdPlus`, or `DdPlusAtmos` when its sound says so |
 | `A_AC3` and its variants | `Dd` |
 | `A_DTS/LOSSLESS` | `DtsHdMa` |
 | `A_DTS` and its other variants | `Dts` |
@@ -101,6 +102,23 @@ An entry of QuickTime's second layout is read without its boxes, and one of the 
 
 Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).
 Both are stored with the track, so the rule about renamed fields and variants holds for `points::Sound` too (`a_stored_track_may_lack_its_sound`).
+
+### Atmos in the DD+ of an MKV
+
+DD+ carries Atmos as extra data in its frames, and a flag at the end of a frame's header says that it is there (ETSI TS 103 420).
+An MP4 repeats the flag in `dec3`, and an MKV repeats it nowhere, so `probe/dd_plus.rs` reads it from the frames.
+
+`dd_plus::is_atmos` goes through the clusters of the bytes that were fetched for the tracks, with no request more, and looks at the first whole block of each `A_EAC3` track (`an_mkv_says_whether_its_dd_plus_is_atmos`).
+In 27 files of the owner's library that block started within the first 0.7 MB, and the answer was that of ffprobe for every track.
+It looks at every frame of the block, because a disc's DD+ can start with a frame of plain DD for old receivers and have the flag in the frame after it.
+The fields before the flag are there or not by the ones before them, so the whole header is gone through (`the_flag_is_found_behind_every_optional_field`).
+A block can hold several frames, whose sizes stand before them in one of three ways (lacing).
+A file that leaves out the bytes all frames start with has them put back (`a_start_that_is_left_out_is_put_back`).
+
+With the flag the format of the track is `DdPlusAtmos`.
+Without it the format stays `DdPlus` and `Track::plain_dd_plus` is set, so no name makes the track Atmos (`languages.md`).
+Neither is set, and a name counts as before, when the fetched bytes end before the first block, as behind fonts of several megabytes, when the track is compressed or encrypted, or when its frames cannot be read (`a_file_cut_before_its_sound_says_nothing_of_atmos`).
+None of these costs a track or its language.
 
 ### A commentary
 

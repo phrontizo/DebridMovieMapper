@@ -3,6 +3,8 @@ use crate::points::{Codec, Picture, Resolution, Sound};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+mod dd_plus;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
@@ -22,8 +24,9 @@ pub struct Track {
     #[serde(default)]
     pub assumed: bool,
     /// The format of a sound track, as far as the container says it, which is seldom that it is
-    /// Atmos, DTS:X or DTS-HD MA (rule 37 of the points design). `None` where it says nothing, for
-    /// any other track, and in a reading made before DMM read it (`languages::Reading::sound_read`).
+    /// DTS:X, DTS-HD MA or TrueHD with Atmos (rule 37 of the points design). Of the DD+ in an MKV
+    /// the sound itself says whether it is Atmos. `None` where nothing is said, for any other track,
+    /// and in a reading made before DMM read it (`languages::Reading::sound_read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Sound>,
     /// How many channels a sound track has, the one for low sounds counted, and `None` as `format`.
@@ -33,6 +36,10 @@ pub struct Track {
     /// Express, so a name that says one of the two does not speak of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_dts: bool,
+    /// The sound of a DD+ track itself says that it is not Atmos, so a name that says Atmos does not
+    /// speak of it. `false` where that was not read (`languages::Reading::atmos_read`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_dd_plus: bool,
     /// A sound track that an MKV says is a commentary, by its flag or its name. It is no sound of
     /// the film ([`Self::is_sound`]). Never set on every sound track of a file, nor on a subtitle
     /// track. A reading from before DMM read it leaves it out (`languages::Reading::commentary_read`).
@@ -669,7 +676,8 @@ fn ebml_end(base: usize, size: u64) -> Option<usize> {
 
 /// Parse an MKV's tracks and its video. `Corrupt` on a structurally-broken header, `TracksNotFound`
 /// if no `Tracks` element is present in the buffer. Whatever is wrong inside the description of the
-/// video costs only the video, and inside that of a sound only its format and its channels.
+/// video costs only the video, and inside that of a sound only its format and its channels. Whether
+/// a DD+ track is Atmos is read from the first of its sound, when `buf` goes that far.
 pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     if detect_container(buf) != Some(ContainerKind::Mkv) {
         return Err(ProbeError::Corrupt);
@@ -696,6 +704,8 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     }
     let mut tracks = Vec::new();
     let mut videos = Vec::new();
+    // The place in `tracks` of each DD+ track, and what finds its sound.
+    let (mut dd_plus, mut wanted) = (Vec::new(), Vec::new());
     let mut pos = t_start;
     while pos < t_end {
         let id = read_ebml_id(buf, &mut pos)?;
@@ -713,9 +723,23 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
             if track.kind == TrackKind::Video {
                 videos.push(mkv_video(&buf[pos..end]));
             }
+            if track.format == Some(Sound::DdPlus) {
+                if let Some(track) = dd_plus_to_look_for(&buf[pos..end]) {
+                    dd_plus.push(tracks.len());
+                    wanted.push(track);
+                }
+            }
             tracks.push(track);
         }
         pos = end;
+    }
+    let answers = dd_plus::is_atmos(buf, seg_start, &wanted);
+    for (at, is_atmos) in dd_plus.into_iter().zip(answers) {
+        match is_atmos {
+            Some(true) => tracks[at].format = Some(Sound::DdPlusAtmos),
+            Some(false) => tracks[at].plain_dd_plus = true,
+            None => {}
+        }
     }
     // A film is watched by one of its sound tracks, so they are not all commentaries.
     if !tracks.iter().any(Track::is_sound) {
@@ -824,6 +848,48 @@ fn mkv_sound(entry: &[u8]) -> Result<TrackSound, ProbeError> {
         }
     }
     Ok(sound)
+}
+
+/// What finds the sound of the DD+ track with the TrackEntry payload `entry` in the blocks of the
+/// file. `None` when the entry is broken, has no number, or says that the frames are compressed or
+/// encrypted, but for the start they all share being left out.
+fn dd_plus_to_look_for(entry: &[u8]) -> Option<dd_plus::Wanted<'_>> {
+    let mut number = None;
+    let mut encodings: &[u8] = &[];
+    for element in ebml_children(entry) {
+        match element.ok()? {
+            (0xD7, value) => number = Some(ebml_uint(value).ok()?),
+            (0x6D80, value) => encodings = value,
+            _ => {}
+        }
+    }
+    let mut left_out: &[u8] = &[];
+    for (nth, encoding) in ebml_children(encodings).enumerate() {
+        let (0x6240, encoding) = encoding.ok()? else {
+            return None;
+        };
+        let (mut algorithm, mut start): (u64, &[u8]) = (0, &[]);
+        for element in ebml_children(encoding) {
+            if let (0x5034, compression) = element.ok()? {
+                for element in ebml_children(compression) {
+                    match element.ok()? {
+                        (0x4254, value) => algorithm = ebml_uint(value).ok()?,
+                        (0x4255, value) => start = value,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 3 is header stripping. An encrypted track has no compression, and so reads as 0.
+        if nth > 0 || algorithm != 3 {
+            return None;
+        }
+        left_out = start;
+    }
+    Some(dd_plus::Wanted {
+        number: number?,
+        left_out,
+    })
 }
 
 /// The format the `CodecID` `id` of a sound track stands for. Two of them say that another field
@@ -1074,6 +1140,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        plain_dd_plus: false,
         commentary: kind == TrackKind::Audio && (flagged || named),
     })
 }
@@ -1533,6 +1600,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        plain_dd_plus: false,
         commentary: false,
     })
 }
@@ -1868,7 +1936,7 @@ mod tests {
         let first = b.iter().position(|&x| x != 0).unwrap_or(3);
         b[first..].to_vec()
     }
-    fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = id_bytes(id);
         out.extend(vint(payload.len() as u64));
         out.extend_from_slice(payload);
@@ -1883,7 +1951,7 @@ mod tests {
         out.extend_from_slice(payload);
         out
     }
-    fn ebml_elem_unknown_size(id: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn ebml_elem_unknown_size(id: u32, payload: &[u8]) -> Vec<u8> {
         // Like `ebml_elem` but stamps the EBML "unknown size" data-size vint — the all-ones pattern,
         // which as a length-1 vint is the single byte 0xFF (`read_ebml_size` decodes it to u64::MAX).
         // Models a live/streaming Segment that declares no length; the parser treats its payload as

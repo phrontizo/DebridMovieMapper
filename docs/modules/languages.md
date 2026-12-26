@@ -19,6 +19,9 @@ Such a second read that finds the same tracks leaves `at` as it was, since the l
 `commentary_read` says whether the tracks were read for which of them is a commentary (`probe.md`).
 It is false in a reading written before DMM read that, and `Reading::may_hide_a_commentary` says whether the file is therefore read once more: an MKV with two sound tracks or more is.
 A read for this that marks a track finds other tracks than before, so `at` becomes the time of that read, and an admin has the day from then to keep a dub that had passed by its commentary (`a_reading_for_a_commentary_starts_the_day_again_only_when_it_finds_one`).
+`atmos_read` says whether the sound of the DD+ tracks was read for whether it is Atmos (`probe.md`).
+It is false in a reading written before DMM read that, and `Reading::may_hide_atmos` says whether the file is therefore read once more: an MKV with a DD+ track is, whatever its name says.
+Until then a comparison waits for the file only while DD+ and DD+ Atmos have different points or one of them alone is on "Never" (`a_file_whose_dd_plus_may_be_atmos_is_read_again_and_waits_only_while_that_matters`).
 The day an admin has to keep a dub goes by `at` (`Judged::settled_at`).
 Whether the reading job is still going through a torrent, and which of two readings of one file is the newer, go by the last read.
 A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
@@ -39,7 +42,7 @@ They are the same files and the single copies DMM fetched, each with no reading 
 A file due for its sound alone holds a comparison back only while the sound can make a difference (`kinds_due`, below).
 A file is never `Due` for its picture or its sound alone, so a fetched single counts as its fetch left it until the job reads it.
 Then its languages are stored too, and it is judged by them like any other file.
-It also gives the files that may hide a commentary.
+It also gives the files whose DD+ may be Atmos and those that may hide a commentary.
 Those hold back nothing, whatever the points are: until the read such a file counts by the reading it has, with every sound track as a sound of the film (`a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back`).
 A release the upgrade pass has only staged is not in the library, and such a reading does not pass it (`Reading::judges_a_staged_file`, `upgrade.md`).
 
@@ -118,11 +121,12 @@ What a format and a channel count are worth comes from `Points::of_a_track` (`po
 A commentary is never looked at, so an AAC one keeps no DTS file from being ruled out (`a_commentary_has_no_points`).
 
 A track counts as what the file says, with what the names add (rule 37, `a_name_adds_to_a_track_only_what_the_file_leaves_out`).
-A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.
+A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so and the track does not deny it, and a track whose format or channels the file does not say has those of the names.
 A name never turns one basic format into another.
 Where a track of the file has the basic format the names give, they speak of that track, and add nothing to one of another format: with `TrueHD Atmos` in the name, a DD+ track beside the TrueHD one is DD+.
 DTS is the exception, since names often give it beside TrueHD: `NamedSound::dts` keeps which kind of DTS they give, and every DTS track of the file is of that kind (`a_dts_track_is_of_the_kind_the_name_gives_beside_another_format`).
 A track whose container says that it is DTS Express or DTS-HD HRA (`Track::plain_dts`) stays DTS.
+A DD+ track whose sound says that it is no Atmos (`Track::plain_dd_plus`) stays DD+ in the same way (`the_sound_and_not_a_name_says_whether_dd_plus_is_atmos`).
 The answer holds the track as it was read too, which says what came from a name.
 A quality that has the sound of a track keeps what the names said beside it (`QualitySummary::named_sound`), so that judging it a second time picks the same track (`a_quality_judged_twice_counts_as_one_judged_once`).
 
@@ -191,7 +195,8 @@ It also puts the kinds of `points.md` on each file's quality, a kept file's too 
   `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
 - `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see` whose reading has no `video`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
   While the points make a difference between two kinds of sound (`Points::sound_matters`), it is true as well for a file that was not read for its sound (rule 40, `a_file_waits_for_its_sound_only_while_that_can_make_a_difference`).
-  `Reading::is_read_for` asks both of a reading.
+  While DD+ and DD+ Atmos differ (`Points::atmos_matters`), it is true for a file whose DD+ may be Atmos.
+  `Reading::is_read_for` asks all of these of a reading.
   A file in a container DMM cannot read, and one it read and found nothing in, are not due.
   A file with no recorded quality keeps none while it is due, which counts as not read too (`points::Rank::due`), and gets one of unknown kinds once it is not, so it waits for nothing.
 
@@ -209,7 +214,7 @@ Its answer, a `KindsFrom`, says where those kinds come from, and `kinds_from` sa
 It has a `SaidBy` for the codec, the picture, the format of the sound and the channels:
 
 - `TheFile`: DMM read it from the file.
-- `TheFileInPart`: the file says it, and a name adds what the probe cannot tell: the plus of HDR10+ (rule 14 of the points design), or that TrueHD or DD+ is Atmos and DTS is DTS:X or DTS-HD MA (rule 37).
+- `TheFileInPart`: the file says it, and a name adds what the probe cannot tell: the plus of HDR10+ (rule 14 of the points design), or that TrueHD is Atmos and DTS is DTS:X or DTS-HD MA (rule 37). That DD+ is Atmos a name adds only where the file was not read for it.
 - `TheName`: the file was not read for it, or left it out. An MKV can state its codec and nothing of its picture, and "Dolby Vision only" is then what its name says.
 - `Nobody`: neither the file nor a name says it.
 

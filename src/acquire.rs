@@ -1288,7 +1288,8 @@ impl AcquisitionEngine {
             return None;
         }
         let (readings, _) = self.store.try_languages_of(hash).await.ok()?;
-        let reading = (readings.get(path)?.as_ref()).filter(|r| r.is_read_for(&prefs.points))?;
+        let reading =
+            (readings.get(path)?.as_ref()).filter(|r| r.is_read_for(path, &prefs.points))?;
         let release = rec.quality_of(req.kind, req.tmdb_id)?;
         let wanted = crate::languages::Wanted::of(prefs, req);
         let file = crate::languages::file_quality(release, path, Some(reading), &wanted);

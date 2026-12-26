@@ -70,6 +70,7 @@ A stated kind rules a copy out even when its resolution or source is not known.
 
 `Points::sound_matters` says whether the two rows can make a difference between two copies: two kinds of one row have different points, or one of either row is on "Never" (rule 40, `the_sound_matters_once_two_kinds_of_a_row_differ_or_one_is_never`).
 While it is false no file waits to be read for its sound, and with every kind at 0 no sound changes a comparison (`a_sound_at_0_changes_no_comparison`, and at the planners `a_sound_at_0_moves_no_slot` and `a_sound_at_0_changes_nothing_dedup_deletes`).
+`Points::atmos_matters` says the same of DD+ and DD+ Atmos alone, for the files read before DMM read which of the two they are (`languages.md`).
 `Points::of_a_track` gives what one sound track is worth, by which the track that counts is picked.
 
 `Points::names_no_sound` says of stored points that a build without the two rows wrote them, and `Points::take_the_sound_of` gives the two rows what they have in other points.

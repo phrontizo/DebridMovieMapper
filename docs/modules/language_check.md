@@ -27,9 +27,10 @@ The files due for their picture alone follow, the torrent that came last first (
 They are the files read before DMM read the picture, and the single copies DMM fetched that have no reading (`a_mirrored_mkv_is_due_and_a_fetched_single_comes_after_it`).
 A torrent an account move wrote again keeps the time it first came (`TorrentRecord::in_library_since`).
 Then come the files that were read for their picture and not for their sound, by a build that did not read it (rule 39 of the points design, `files_due_for_their_sound_alone_come_after_those_due_for_their_picture`).
+After those come the files whose DD+ was read before DMM read whether it is Atmos (`languages.md`, `a_file_whose_dd_plus_may_be_atmos_is_read_once_more`).
 Last come the files that may hide a commentary (`languages.md`, `files_that_may_hide_a_commentary_come_after_every_other`).
 One read settles all four, so a file due for its picture is never read again for its sound (`one_read_settles_the_picture_and_the_sound`).
-Comparisons wait for the files due for their sound alone only while the points of the sound can make a difference (rule 40 of the points design), never for those that may hide a commentary, and for the others whatever the points are, so the order stays the same for any points.
+Comparisons wait for the files due for their sound alone only while the points of the sound can make a difference (rule 40 of the points design), for the ones whose DD+ may be Atmos only while DD+ and DD+ Atmos differ, never for those that may hide a commentary, and for the others whatever the points are, so the order stays the same for any points.
 `Group` names the four, in this order.
 
 Within each group a file with fewer busy answers and tries with no answer comes first (below).
@@ -60,7 +61,7 @@ A run that read something logs one line at info, such as `languages: read 30 fil
 The first two counts after the total come from `languages::judge` under the configuration the run started with.
 A file that states no picture is judged by its name for it, and is not read again (`a_file_that_states_no_picture_is_read_once`).
 Files left unchecked for another reason are in the total only.
-The files that may hide a commentary are counted apart from those due, while there are any, as in `322 still due and 40 to read again for a commentary` (`a_file_that_may_hide_a_commentary_is_read_once_more`).
+The files whose DD+ may be Atmos and those that may hide a commentary are counted apart from those due, while there are any, as in `322 still due and 40 to read again for Atmos or a commentary` (`a_file_that_may_hide_a_commentary_is_read_once_more`).
 When files have given no answer for a week, the line ends with their number, as in `322 still due; 3 gave no answer for a week` (ruling 72 of the points plan, `the_run_says_how_many_files_gave_no_answer_for_a_week`).
 A run that read nothing says it in a line of its own when it tried such a file again, which is once a day for each.
 
