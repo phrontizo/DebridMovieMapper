@@ -46,6 +46,7 @@ An HEVC stream states it for itself in its sequence parameter set, which both co
 It stands near the end of the set, after parts that are there or not, so the whole set is gone through (`the_transfer_is_found_behind_every_optional_part`).
 A container that states a picture is believed before the stream (`a_file_has_the_picture_of_its_stream_where_the_container_states_none`).
 Where neither states a transfer the picture is `Sdr`, as a player shows it, and `Video::unstated` is set, since an old file can hold Dolby Vision that its container leaves out and its name gives (`languages.md`).
+So it is where the stream states 14 or 15, the transfers of BT.2020 without HDR, which one in HLG gives for old players while it says HLG beside its pictures, where DMM does not read.
 The picture stays unknown for another codec, and for a file whose description holds no parameter set or one that cannot be read.
 HDR10+ is not in the part the probe reads, so such a file reads as `Hdr10`.
 
@@ -57,7 +58,10 @@ Whatever is wrong inside the description of a video track leaves an empty `Video
 A second video track that can be read does not stand in for a broken one, which may be the larger.
 Every element and box is read within its parent, and each step moves on by at least its head, so no value makes the parse read outside the fetched bytes or loop (`no_changed_byte_and_no_cut_stops_the_parse`).
 
-`Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 2,000 high is 2160p, 2,300 or 1,400 is 1440p, 1,700 or 1,000 is 1080p, 1,100 or 700 is 720p, 900 or 560 is 576p, and less is 480p.
+`Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 1,944 high is 2160p, 2,300 or 1,296 is 1440p, 1,700 or 972 is 1080p, 1,100 or 648 is 720p, 900 or 520 is 576p, and less is 480p.
+The heights are a tenth below the full ones, since a film can have bars taken off all four sides, as one of 1424 by 992.
+An image at least three times as wide as it is high, or higher than it is wide, is a film in 3D with a picture for each eye, and has the resolution of one of them: 3840 by 1080 is 1080p.
+A size below 64 both ways is a broken one and says nothing.
 A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_size_gives_the_resolution`).
 `Video` is stored with a reading, so the rule about renamed fields and variants holds for it too, and for `points::Codec` and `points::Picture`.
 
@@ -65,7 +69,7 @@ A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_siz
 
 Each sound `Track` has the `format` and the `channels` its container gives, read from the same bytes (rule 37 of the points design, `an_mkv_says_the_format_and_the_channels_of_its_sound`, `an_mp4_says_the_format_and_the_channels_of_its_sound`).
 Either is `None` where the container does not say it, and for every other track.
-As with the video, the headers of the stream itself are not read, so an MKV never says that TrueHD is Atmos or that DTS is DTS:X, and seldom that it is DTS-HD MA.
+The headers of the sound itself are not read, so an MKV never says that TrueHD is Atmos or that DTS is DTS:X, and seldom that it is DTS-HD MA.
 The DD+ of an MKV is the exception ("Atmos in the DD+ of an MKV" below).
 
 In an MKV the format is the `CodecID`:

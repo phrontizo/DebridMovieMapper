@@ -308,6 +308,24 @@ fn both(hevc: bool, config: &[u8], transfer: Option<u8>, vision: Option<u8>) -> 
 fn a_file_has_the_picture_of_its_stream_where_the_container_states_none() {
     let config = |nth: usize| record(&[(33, &bytes(REAL[nth].0))]);
     let [pq, bt709, unstated] = [config(0), config(4), config(7)];
+    // The transfer of BT.2020 without HDR, which a stream in HLG gives for old players.
+    let head = Fields::default().put(0, 7).put(1, 1).put(u64::MAX, 64);
+    let head = head
+        .put(u64::MAX, 32)
+        .numbers(&[0, 1, 1920, 1080])
+        .put(0, 1);
+    let head = head
+        .numbers(&[2, 2, 4])
+        .put(1, 1)
+        .numbers(&[4, 2, 5, 0, 3, 0, 3, 1, 1]);
+    let head = head
+        .put(0b0110, 4)
+        .numbers(&[0])
+        .put(0b0111, 4)
+        .put(0b0011_0101, 8);
+    let head = head.put(9, 8).put(14, 8).put(9, 8);
+    let bt2020 = record(&[(33, &[&[0x42, 1], &head.bytes()[..]].concat())]);
+    assert_eq!(transfer(&bt2020), Some(Transfer::Of(14)));
     let empty = record(&[]);
     let hdr10 = Some(Picture::Hdr10);
     let sdr = Some(Picture::Sdr);
@@ -315,6 +333,7 @@ fn a_file_has_the_picture_of_its_stream_where_the_container_states_none() {
         ("the stream's", true, &pq, None, None, hdr10, false),
         ("the stream's", true, &bt709, None, None, sdr, false),
         ("nobody's", true, &unstated, None, None, sdr, true),
+        ("perhaps HLG", true, &bt2020, None, None, sdr, true),
         ("the container's", true, &pq, Some(1), None, sdr, false),
         (
             "the container's",

@@ -1155,8 +1155,8 @@ pub(crate) enum HardFilter {
 }
 
 /// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
-/// or says nothing of a kind, is not dropped for it: many good releases leave it out. A resolution
-/// known only from the size of the image of a file read before drops it too.
+/// or says nothing of a kind, is not dropped for it: many good releases leave it out. The
+/// resolution the size of the image gives, of a file read before, counts before that of the name.
 pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
     if r.source == Source::Cam {
         Some(HardFilter::Cam)
@@ -1630,10 +1630,13 @@ impl QualitySummary {
         QualitySummary {
             cached: r.cached,
             unverified: false,
-            // The resolution of its image stands for the one a name gives.
-            resolution: (read.image_resolution).map_or(read.resolution, Resolution::height),
+            // The resolution of its image stands for one that no name gives, and else counts before
+            // it, whatever a cap by the names does to that.
+            resolution: match (read.resolution, read.image_resolution) {
+                (0, Some(of_the_image)) => of_the_image.height(),
+                (named, _) => named,
+            },
             kinds_due: false,
-            image_resolution: None,
             ..read.clone()
         }
     }

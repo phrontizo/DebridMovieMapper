@@ -573,8 +573,8 @@ fn put_kinds<'t>(
     quality.picture = match video.picture {
         // The probe does not reach the part of a file that tells the two apart.
         Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
-        // The file states no picture, and a name can know of a Dolby Vision that it does not state.
-        Some(Picture::Sdr) if video.unstated && named.picture.is_some_and(is_dolby_vision) => {
+        // The file states no picture, and a name can know of one that it does not state.
+        Some(Picture::Sdr) if video.unstated && named.picture.is_some_and(can_be_unsaid) => {
             named.picture
         }
         read => read.or(named.picture),
@@ -594,11 +594,12 @@ fn put_kinds<'t>(
     counted
 }
 
-/// Whether `picture` is one of the two with Dolby Vision.
-fn is_dolby_vision(picture: Picture) -> bool {
+/// Whether a file can have `picture` and not say so where DMM reads ([`Video::unstated`]): Dolby
+/// Vision that its container leaves out, and HLG that stands beside the pictures themselves.
+fn can_be_unsaid(picture: Picture) -> bool {
     matches!(
         picture,
-        Picture::DolbyVisionOnly | Picture::DolbyVisionWithHdr10
+        Picture::DolbyVisionOnly | Picture::DolbyVisionWithHdr10 | Picture::Hlg
     )
 }
 
@@ -722,7 +723,7 @@ pub(crate) fn as_read(
     let picture = all_alike(pictures, |(kinds, _)| *kinds);
     let sound = all_alike(sounds, |sound| *sound);
     let image = all_alike(images, |image| *image).and_then(|(image, _)| image);
-    if picture.is_none() && sound.is_none() {
+    if picture.is_none() && sound.is_none() && image.is_none() {
         return KindsFrom::default();
     }
     let (mut quality, by_the_picture) = match picture {
@@ -810,7 +811,7 @@ impl KindsFrom {
                 _ => SaidBy::TheFileInPart,
             }
         }
-        let is_the_names = video.unstated && quality.picture.is_some_and(is_dolby_vision);
+        let is_the_names = video.unstated && quality.picture.is_some_and(can_be_unsaid);
         let picture = video.picture.filter(|_| !is_the_names);
         let track = counted.map(|counted| counted.track);
         let channels = track.and_then(|track| track.channels);
@@ -867,7 +868,8 @@ impl JudgedFile {
             Some(AKind::Picture(picture)) => quality.picture = Some(picture),
             Some(AKind::Sound(sound)) => quality.sound = Some(sound),
             Some(AKind::Channels(channels)) => quality.channels = Some(channels),
-            Some(AKind::Resolution(_) | AKind::Source(_)) | None => {}
+            Some(AKind::Resolution(resolution)) => quality.image_resolution = Some(resolution),
+            Some(AKind::Source(_)) | None => {}
         }
         quality.kinds_due = self.kinds_due(points);
         counted
@@ -2929,10 +2931,10 @@ mod tests {
     }
 
     /// What the stream states comes before a name. Where it states nothing the file is SDR whatever
-    /// a name says of HDR10, but for Dolby Vision, which the names then say alone.
+    /// a name says of HDR10, but for Dolby Vision and HLG, which the names then say alone.
     #[test]
-    fn a_stream_that_states_no_picture_is_sdr_but_for_dolby_vision() {
-        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Sdr};
+    fn a_stream_that_states_no_picture_is_sdr_but_for_what_it_can_leave_out() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hlg, Sdr};
         let video = |picture, unstated| Video {
             picture,
             unstated,
@@ -2952,6 +2954,13 @@ mod tests {
                 video(Some(Sdr), true),
                 DolbyVisionOnly,
                 SaidBy::TheName,
+            ),
+            ("Film.HLG.mkv", video(Some(Sdr), true), Hlg, SaidBy::TheName),
+            (
+                "Film.HLG.mkv",
+                video(Some(Sdr), false),
+                Sdr,
+                SaidBy::TheFile,
             ),
             (
                 "Film.DV.HDR.mkv",
@@ -3072,7 +3081,26 @@ mod tests {
             assert_eq!(found.kinds().codec, Some(Codec::H264));
             let candidate = QualitySummary::of_candidate(&found);
             assert_eq!(candidate.kinds().resolution, resolution);
+            // The name of its file caps the resolution of the release's, and not that of the image.
+            let named = crate::selection::served_quality(Some(&candidate), "Film.1080p.mkv");
+            assert_eq!(named.unwrap().kinds().resolution, resolution);
         }
+        // Images alike count also where the files are alike in nothing else.
+        let mut other = of(3840, 2160);
+        other.video.as_mut().unwrap().codec = Some(Codec::Hevc);
+        other.tracks[0].format = Some(Sound::Dd);
+        let rows = vec![("abc", "a.mkv", of(3840, 2160)), ("abc", "b.mkv", other)];
+        let mut found = crate::release::parse(&crate::release::RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+            info_hash: "ABC".into(),
+            file_idx: None,
+            file_name: None,
+        });
+        let prefs = prefs();
+        super::as_read(&mut found, &readings(rows), &Wanted::resolved(&prefs));
+        let kinds = found.kinds();
+        assert_eq!((kinds.resolution, kinds.codec), (p2160, Some(Codec::Hevc)));
     }
 
     /// Rule 16: part 4 goes on by what was read before.

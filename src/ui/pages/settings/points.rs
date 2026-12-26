@@ -583,7 +583,7 @@ fn affected(
     let [tables, tables_then] = [old, new].map(|prefs| under(&library.tables, prefs));
     let once_read_then = under(&library.once_read, new);
     let never_sound = old.points.rules_out_another_sound(&new.points);
-    let never_picture = old.points.rules_out_another_codec_or_picture(&new.points);
+    let never_video = old.points.rules_out_another_kind_of_video(&new.points);
     let never_dd_plus = old.points.rules_out_another_dd_plus(&new.points);
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
@@ -616,12 +616,12 @@ fn affected(
             counts.for_the_sound += usize::from(for_the_sound);
             let for_atmos = tables_then.judged.waits_for_atmos_alone(hash, &file.path);
             counts.for_atmos += usize::from(for_atmos);
-            // A file says its codec and its picture with the rest, so one that waits for its sound
-            // alone has said those. One that waits for whether its DD+ is Atmos has said all else.
+            // A file says its size, its codec and its picture with the rest, so one that waits for
+            // its sound alone has said those. One that waits for whether its DD+ is Atmos has said all else.
             let never = if for_atmos {
                 never_dd_plus
             } else {
-                never_sound.or(never_picture.filter(|_| !for_the_sound))
+                never_sound.or(never_video.filter(|_| !for_the_sound))
             };
             let quality = of_the_file(file);
             let by_name = (quality.as_ref(), &new.points);
@@ -2566,8 +2566,9 @@ mod tests {
         );
     }
 
-    /// "Never" on a codec or a picture is asked about as one on a sound is, while files are not read
-    /// for it, since a name can leave either out. A file read for all but its sound has said both.
+    /// "Never" on a resolution, a codec or a picture is asked about as one on a sound is, while files
+    /// are not read for it, since a name can be wrong or leave it out. A file read for all but its
+    /// sound has said all three.
     #[tokio::test]
     async fn a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read() {
         const ONE: &str = "1 file has not been read yet, so it is counted by its name. Until DMM \
@@ -2581,7 +2582,7 @@ mod tests {
                 true => ", and replaces it when it finds a release you allow.",
                 false => ".",
             };
-            for never in ["never_av1", "never_dolby_vision_only"] {
+            for never in ["never_av1", "never_dolby_vision_only", "never_p720"] {
                 let f = fixture_with(&stored).await;
                 put_film(&f, 1, unread).await;
                 let said = asked(&f, &[(never, "on")]).await;

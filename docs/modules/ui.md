@@ -585,7 +585,7 @@ The planners are therefore asked a second time with each such file taken as read
 That is a number at most, since a file can turn out to be something else.
 Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
 Where the new points put a kind of the sound, the channels, the codec or the picture on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
-For a codec or a picture those are the files not read at all, since one that waits for its sound alone has said both.
+For a resolution, a codec or a picture those are the files not read at all, since one that waits for its sound alone has said all three.
 A file that waits for no more than whether its DD+ is Atmos has said all else, so it is among them only when DD+ or DD+ Atmos is put on "Never", and the sentence tells it apart too (`Preview::for_atmos`, `a_file_not_read_for_atmos_can_turn_out_to_be_that_and_nothing_else`).
 Of an episode a torrent holds in several files each is asked about by what is unread of that file (`each_file_of_an_episode_is_asked_about_by_what_is_unread_of_it`).
 A file whose name gives a kind on "Never" is not counted there, since the first line has it already, and beside such files the sentence says "more copies" (`a_file_its_name_rules_out_is_said_once`).

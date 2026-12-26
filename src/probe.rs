@@ -73,8 +73,9 @@ impl Track {
 pub struct Video {
     pub codec: Option<Codec>,
     pub picture: Option<Picture>,
-    /// `picture` is SDR because neither the container nor the stream says anything of it, as a player
-    /// takes it. A name that says Dolby Vision still counts, which an old file may hold unsaid.
+    /// `picture` is SDR because neither the container nor the stream says that it is another, as a
+    /// player takes it. A name that says Dolby Vision or HLG still counts, which a file may hold
+    /// without saying it where DMM reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstated: bool,
     /// The size of the image in pixels, 0 by 0 when it is not known.
@@ -88,13 +89,14 @@ impl Video {
     fn or_by_its_stream(self, config: Option<&[u8]>) -> Video {
         let config = config.filter(|_| self.codec == Some(Codec::Hevc) && self.picture.is_none());
         match config.and_then(hevc::transfer) {
-            Some(hevc::Transfer::Of(transfer)) => Video {
-                picture: picture_of(Some(transfer), None),
-                ..self
-            },
-            Some(hevc::Transfer::NotStated) => Video {
+            // The two of BT.2020 without HDR are also what a stream in HLG gives to old players.
+            Some(hevc::Transfer::Of(14 | 15) | hevc::Transfer::NotStated) => Video {
                 picture: Some(Picture::Sdr),
                 unstated: true,
+                ..self
+            },
+            Some(hevc::Transfer::Of(transfer)) => Video {
+                picture: picture_of(Some(transfer), None),
                 ..self
             },
             None => self,
@@ -102,12 +104,20 @@ impl Video {
     }
 
     /// The resolution the size of the image stands for: the higher of what its width and its height
-    /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p).
+    /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p). A little
+    /// less than the full height is enough, as some have bars on all four sides taken off.
+    ///
+    /// An image wider or higher than any film is one in 3D, with a picture for each eye side by side
+    /// or one over the other, and has the resolution of one of them. One too small to watch is a
+    /// broken size, which says nothing.
     pub fn resolution(&self) -> Option<Resolution> {
-        if (self.width, self.height) == (0, 0) {
-            return None;
-        }
-        let by_width = match self.width {
+        let (width, height) = match (self.width, self.height) {
+            (width, height) if width.max(height) < 64 => return None,
+            (width, height) if height > 0 && width / height >= 3 => (width / 2, height),
+            (width, height) if width > 0 && height > width => (width, height / 2),
+            size => size,
+        };
+        let by_width = match width {
             3_000.. => Resolution::P2160,
             2_300.. => Resolution::P1440,
             1_700.. => Resolution::P1080,
@@ -115,12 +125,12 @@ impl Video {
             900.. => Resolution::P576,
             _ => Resolution::P480,
         };
-        let by_height = match self.height {
-            2_000.. => Resolution::P2160,
-            1_400.. => Resolution::P1440,
-            1_000.. => Resolution::P1080,
-            700.. => Resolution::P720,
-            560.. => Resolution::P576,
+        let by_height = match height {
+            1_944.. => Resolution::P2160,
+            1_296.. => Resolution::P1440,
+            972.. => Resolution::P1080,
+            648.. => Resolution::P720,
+            520.. => Resolution::P576,
             _ => Resolution::P480,
         };
         // The higher resolution sorts first.
@@ -4229,20 +4239,38 @@ mod tests {
             (1920, 0, Some(P1080)),
             // The bounds themselves.
             (3000, 0, Some(P2160)),
-            (2999, 1999, Some(P1440)),
-            (0, 2000, Some(P2160)),
+            (2999, 1943, Some(P1440)),
+            (0, 1944, Some(P2160)),
             (2300, 0, Some(P1440)),
-            (2299, 1399, Some(P1080)),
-            (0, 1400, Some(P1440)),
+            (2299, 1295, Some(P1080)),
+            (0, 1296, Some(P1440)),
             (1700, 0, Some(P1080)),
-            (1699, 999, Some(P720)),
-            (0, 1000, Some(P1080)),
+            (1699, 971, Some(P720)),
+            (0, 972, Some(P1080)),
             (1100, 0, Some(P720)),
-            (1099, 699, Some(P576)),
-            (0, 700, Some(P720)),
+            (1099, 647, Some(P576)),
+            (0, 648, Some(P720)),
             (900, 0, Some(P576)),
-            (899, 559, Some(P480)),
-            (0, 560, Some(P576)),
+            (899, 519, Some(P480)),
+            (0, 520, Some(P576)),
+            // With the bars taken off all four sides.
+            (2832, 1984, Some(P2160)),
+            (1424, 992, Some(P1080)),
+            (936, 694, Some(P720)),
+            (720, 554, Some(P576)),
+            // A picture for each eye, whole or without its bars.
+            (3840, 1080, Some(P1080)),
+            (3840, 802, Some(P1080)),
+            (1920, 2160, Some(P1080)),
+            (2560, 720, Some(P720)),
+            (7680, 2160, Some(P2160)),
+            // The widest films are no such pair.
+            (1920, 696, Some(P1080)),
+            (3840, 1392, Some(P2160)),
+            // Too small to be anything.
+            (2, 2, None),
+            (0, 1, None),
+            (156, 120, Some(P480)),
         ] {
             let video = Video {
                 width,

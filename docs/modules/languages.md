@@ -188,7 +188,7 @@ For that `Judged::with_slots` holds which of them each slot names, and `is_a_dub
 It also puts the kinds of `points.md` on each file's quality, a kept file's too (rules 14 and 15 of the points design):
 
 - `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
-  Where neither its container nor its stream states a picture the file is SDR whatever its names say of HDR10, but for one whose names say Dolby Vision (`Video::unstated`, `a_stream_that_states_no_picture_is_sdr_but_for_dolby_vision`).
+  Where neither its container nor its stream states a picture the file is SDR whatever its names say of HDR10, but for one whose names say Dolby Vision or HLG (`Video::unstated`, `a_stream_that_states_no_picture_is_sdr_but_for_what_it_can_leave_out`).
   A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
 - `sound` and `channels` are those of the track that counts (see "Which sound track counts").
   For a file that has no sound track or was not read they are what those names say, the nearest first (`a_quality_holds_the_sound_of_the_nearest_name`).

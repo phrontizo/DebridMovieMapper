@@ -2201,7 +2201,8 @@ impl<'a> FileIndex<'a> {
 /// untagged is taken from the nearest directory that tags it: a repackaged pack often tags only its
 /// season folders (`Pack.1080p.BluRay/Season 5 [480p DVDRip]/Show - S05E01.avi`). When no directory
 /// tags it either, the record's stands, so an engine release with untagged episode files keeps its
-/// scraped quality.
+/// scraped quality. The resolution the size of the file's image gives is not capped, and counts before
+/// both ([`QualitySummary::image_resolution`]).
 ///
 /// A standard-definition source tag ([`sd_hints`]: DVD, a DVD remux included, PDTV, SDTV, DSR,
 /// TVRip and VHSRip, plus HDTV and the XviD/DivX codecs, which scene naming leaves untagged only on

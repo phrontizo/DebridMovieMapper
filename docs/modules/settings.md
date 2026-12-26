@@ -96,6 +96,8 @@ An environment the seed refuses is the seed's `AppError::Config`, which `main` p
 The stall timeout's default became 86 400 seconds, 24 hours, with the build of 12 December 2026, and the timeout came to time every copy with a record, one that was ready to watch and one added directly among them, where it had timed only DMM's own fetches.
 A record stored before then holds a value chosen under the old meaning: the old default, 1800, or one an admin set.
 `load_or_seed` raises a value below 86 400 once (rule 4 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), and the `ui_settings` row `STALL_TIMEOUT_RAISED_KEY` (`"stall_timeout_raised"`) records that it has.
+The row `IMAGE_COUNTS_KEY` (`"image_counts_before_the_name"`) records in the same way that the database has had a start of a build that counts the size of the image before the resolution of a name.
+The first such start counts as a change of the points, so nothing is replaced or deleted for a day, since every copy with a wrong name counts as another at once (`hold_for_the_image_once`, `the_first_start_that_counts_the_image_begins_a_day_of_hold_once`).
 A stored record with no such row has a `stall_timeout_secs` below 86 400 raised to 86 400 and saved; a value of 86 400 or more stays, and the row is written after the record (`a_stored_value_below_24_hours_is_raised_once`, `a_stored_value_of_24_hours_or_more_stays`).
 With the row there, the record is returned as it is stored, so a value an admin sets afterwards is kept, whatever it is (`a_value_chosen_after_the_raise_stays`).
 A seed writes the row before the record, so a value the environment seeded is never raised (`a_value_the_environment_seeds_stays`), and a start that stops between the two writes seeds again.
