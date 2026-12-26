@@ -39,7 +39,7 @@ An older build that saved nothing leaves no mark, so coming forward again notes 
 Every save of this build therefore writes the points a third time, in the row `SOUND_POINTS_KEPT_KEY` (`"points_kept_with_the_sound"`), which 99f926c leaves alone.
 A start that finds points which name no kind of the two rows takes the two from there (rule 43, `take_the_kept_sound`, `going_back_to_99f926c_and_forward_keeps_the_points_of_the_sound`).
 Where that changes a number or a "Never", it is saved and noted as a change of the points.
-Where it changes nothing, as at the first start of this build, nothing is saved and no day of hold starts (rule 41, `the_first_start_with_the_sound_changes_nothing`).
+Where it changes nothing, nothing is saved and no day of hold starts for it (rule 41, `the_first_start_with_the_sound_changes_nothing`).
 
 A record can also hold points and a highest resolution that is not the one they stand for: a build that knew the points and still had the limit wrote it.
 The start brings the points into line with the stored limit then, writes both rows, and notes the change like any other of the points (`points_that_do_not_stand_for_the_stored_limit_follow_it`).
@@ -98,6 +98,7 @@ A record stored before then holds a value chosen under the old meaning: the old 
 `load_or_seed` raises a value below 86 400 once (rule 4 of `docs/superpowers/specs/2026-12-12-watchlist-fetch-states-design.md`), and the `ui_settings` row `STALL_TIMEOUT_RAISED_KEY` (`"stall_timeout_raised"`) records that it has.
 The row `IMAGE_COUNTS_KEY` (`"image_counts_before_the_name"`) records in the same way that the database has had a start of a build that counts the size of the image before the resolution of a name.
 The first such start counts as a change of the points, so nothing is replaced or deleted for a day, since every copy with a wrong name counts as another at once (`hold_for_the_image_once`, `the_first_start_that_counts_the_image_begins_a_day_of_hold_once`).
+A database that goes back to an older build and forward again gets no second day.
 A stored record with no such row has a `stall_timeout_secs` below 86 400 raised to 86 400 and saved; a value of 86 400 or more stays, and the row is written after the record (`a_stored_value_below_24_hours_is_raised_once`, `a_stored_value_of_24_hours_or_more_stays`).
 With the row there, the record is returned as it is stored, so a value an admin sets afterwards is kept, whatever it is (`a_value_chosen_after_the_raise_stays`).
 A seed writes the row before the record, so a value the environment seeded is never raised (`a_value_the_environment_seeds_stays`), and a start that stops between the two writes seeds again.

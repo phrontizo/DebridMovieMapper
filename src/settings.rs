@@ -876,8 +876,7 @@ pub async fn load_or_seed(
 /// The points of a record that holds them beside a highest resolution they do not stand for follow
 /// that too, and are saved as the same change. So are those a build without the sound and the
 /// channels stored, once they have back what this build had kept of the two (rule 43). Where that
-/// changes nothing, as at the first start of this build, nothing is saved and no day of hold starts
-/// (rule 41).
+/// changes nothing, nothing is saved and no day of hold starts for it (rule 41).
 ///
 /// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
 /// the start as a record that cannot be read does, since an admin may have set what it holds, and

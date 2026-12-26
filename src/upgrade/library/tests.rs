@@ -278,6 +278,50 @@ async fn a_staying_copy_that_did_not_pass_holds_nothing_against_a_new_one() {
     }
 }
 
+/// A release DMM read before is foreseen with the resolution of its image, whatever its name and that
+/// of the file the search result names say. So a 2160p one named 1080p lasts beside a 1080p copy that
+/// stays, and a 1080p one named 2160p does not.
+#[tokio::test]
+async fn a_release_read_before_is_foreseen_by_the_size_of_its_image() {
+    use crate::points::Resolution::{P1080, P2160};
+    use crate::torrents::fixtures::{added_directly, film, unplaced};
+    let (store, app) = film_just_swapped(Some(english()), english()).await;
+    let title = in_english(film(27205, "Inception", "2010"));
+    let files = vec![film_file_at("old.mkv", 1080), unplaced("Other.mkv", 1)];
+    store
+        .put_torrent("hold".into(), added_directly(vec![title], files))
+        .await
+        .unwrap();
+    let listed = listed_files("thold", "hold", &["old.mkv", "Other.mkv"]);
+    let infos = vec![("thold".to_string(), listed)];
+    store.put_infos(infos).await.unwrap();
+    let mut config = (*app.config.get()).clone();
+    let limit = crate::config::MaxResolution::P2160;
+    config.acquisition.prefs.points.turn_limit(limit);
+    app.config.set(config);
+    let pass = UpgradePass::new(&app);
+    pass.listing.set(listing_of(&["hold"])).unwrap();
+    let foreseen = foresee(&pass, &FILM, Replacing::Film, Taking::Every).await;
+    for (named, image, lasts) in [
+        (1080, None, false),
+        (1080, Some(P2160), true),
+        (2160, None, true),
+        (2160, Some(P1080), false),
+    ] {
+        for file_name in [None, Some(format!("Inception.2010.{named}p.WEB-DL.mkv"))] {
+            let mut cand = release::parse(&web_1080_candidate());
+            cand.resolution = Some(named);
+            cand.file_name = file_name;
+            cand.read = image.map(|image| QualitySummary {
+                image_resolution: Some(image),
+                ..QualitySummary::of(&cand)
+            });
+            let answer = foreseen.lasts(&cand, &["hold".to_string()]).await;
+            assert_eq!(answer, lasts, "{named} {image:?} {:?}", cand.file_name);
+        }
+    }
+}
+
 /// Ruling V for a staged film that lists an extra beside it. The library the swap is judged in
 /// knows both files, so it still tells that dedup would delete the new copy for one that stays.
 #[tokio::test]

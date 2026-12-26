@@ -680,12 +680,18 @@ pub(super) struct Foreseen<'a> {
 }
 
 /// The quality the file of `cand` that serves would have in the library: its release's, or its
-/// file's where DMM read it before, capped by the file the search result names.
+/// file's where DMM read it before, capped by the file the search result names. The resolution of the
+/// image is no name's and is not capped. It stands as the release's own, since the files the release
+/// is foreseen with are judged as of no known size.
 pub(super) fn quality_promised(cand: &release::ReleaseInfo) -> QualitySummary {
     let quality = QualitySummary::of_candidate(cand);
     let named = cand.file_name.as_ref();
     let capped = named.and_then(|name| served_quality(Some(&quality), name));
-    capped.unwrap_or(quality)
+    let mut promised = capped.unwrap_or(quality);
+    if let Some(of_the_image) = promised.image_resolution.take() {
+        promised.resolution = of_the_image.height();
+    }
+    promised
 }
 
 impl Foreseen<'_> {

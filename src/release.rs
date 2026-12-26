@@ -5036,8 +5036,7 @@ mod tests {
     }
 
     /// Rules 15 and 26 of the points design: "Never" on a resolution drops a release that names a
-    /// height of that kind, and one whose name gives none and whose file, read before, shows it by
-    /// the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
+    /// height of that kind, and one whose file, read before, shows it by the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
     #[test]
     fn a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image() {
         let filter = |r: &ReleaseInfo| hard_filter(r, &prefs());
