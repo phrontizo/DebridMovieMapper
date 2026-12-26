@@ -16,6 +16,9 @@ Its tracks stay valid, so the file counts as before until it is read once more (
 It is false in a reading written before DMM read those, whose tracks and video stay valid the same way until the file is read once more (rule 39 of the points design).
 Such a second read that finds the same tracks leaves `at` as it was, since the languages were known from then on, and stores its own time in `last_read_at`.
 `Reading::last_read` answers that time, or `at` where there is none, as in every row of 99f926c.
+`commentary_read` says whether the tracks were read for which of them is a commentary (`probe.md`).
+It is false in a reading written before DMM read that, and `Reading::may_hide_a_commentary` says whether the file is therefore read once more: an MKV with two sound tracks or more is.
+A read for this that marks a track finds other tracks than before, so `at` becomes the time of that read, and an admin has the day from then to keep a dub that had passed by its commentary (`a_reading_for_a_commentary_starts_the_day_again_only_when_it_finds_one`).
 The day an admin has to keep a dub goes by `at` (`Judged::settled_at`).
 Whether the reading job is still going through a torrent, and which of two readings of one file is the newer, go by the last read.
 A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
@@ -36,6 +39,9 @@ They are the same files and the single copies DMM fetched, each with no reading 
 A file due for its sound alone holds a comparison back only while the sound can make a difference (`kinds_due`, below).
 A file is never `Due` for its picture or its sound alone, so a fetched single counts as its fetch left it until the job reads it.
 Then its languages are stored too, and it is judged by them like any other file.
+It also gives the files that may hide a commentary.
+Those hold back nothing, whatever the points are: until the read such a file counts by the reading it has, with every sound track as a sound of the film (`a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back`).
+A release the upgrade pass has only staged is not in the library, and such a reading does not pass it (`Reading::judges_a_staged_file`, `upgrade.md`).
 
 ## A decision to keep a file
 
@@ -53,7 +59,7 @@ A mark as bad is written under the same lock, so under it `keep` reads the turne
 It writes a row for each file, with the admin's name, the time, the file's size and the slots it is placed on, and then gives each file the slots of its film or episodes (rule 34).
 The rows come first, so a failure between the two is put right by the next selection repoint, which gives a kept file its slots too.
 `slots_to_take` says which slots a keep takes, and the confirming screen draws from it too.
-It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).
+It takes none of a copy the library cannot serve from, by the selection repoint's own test: the record must be `Verified` with its files read (`selection::gives_servable_copies`), and the cached listing must hold the torrent, not hidden by repair, not lost at the debrid service and with a corrections row that decodes (`selection::servable_torrents`); a corrections table that cannot be read fails the call (`a_keep_takes_no_slot_it_cannot_serve_from`).
 Nor does it take a slot of a title the record holds no copy of.
 Nor does it take a slot the copy is turned away for, or one that names the copy already; for a film, a slot naming any file of the copy counts as the copy's.
 `keep` writes an empty slot with `create_selection_if_absent` and moves a taken one with `repoint_selection_if`, so a slot that changed since it was read is left alone.
@@ -88,6 +94,9 @@ Any other tag may stand for the wanted language: `fil` on a film TMDB lists as `
 One such track is enough to leave a failing file unchecked, so a Russian dub with a music track tagged `zxx` is unchecked too, and so is a dub in a rare language outside the probe's tables, such as `haw`.
 A fetch is stricter: `verify` still rejects a release for these tags.
 
+A sound track in this table is one the film can be watched by (`Track::is_sound`).
+A commentary is not, so its language neither makes a dub pass nor makes a file fail, and one that names no language leaves no dub in doubt (`a_commentary_says_nothing_of_the_language_of_the_film`).
+
 `stated` is about the sound only: a subtitle track with no language passes, as it does for a fetch, and changes nothing else.
 
 A silent title (TMDB's `xx`) asks for no sound language, so none of its copies has the wrong sound, whatever its tracks say.
@@ -106,6 +115,7 @@ It looks at the tracks that state a wanted language, by the test `judge` uses fo
 Where none does, it looks at those that state no language, an assumed one and a tag the probe does not know among them, and where there are none of those either, at all of them.
 Of these the one with the most points for its format and its channels together counts, one with neither on "Never" before any other, and the first of equal ones.
 What a format and a channel count are worth comes from `Points::of_a_track` (`points.md`).
+A commentary is never looked at, so an AAC one keeps no DTS file from being ruled out (`a_commentary_has_no_points`).
 
 A track counts as what the file says, with what the names add (rule 37, `a_name_adds_to_a_track_only_what_the_file_leaves_out`).
 A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.
@@ -220,6 +230,7 @@ Its slot still moves at once, and a copy DMM fetched is not held back.
 `once_read` takes every file that waits to be read for one that was, of the kinds its names give and with languages that pass.
 The Settings page uses it to say what can still happen to the library once the reading job is through it (ruling 64 of the points plan, `ui.md`), and the upgrade engine to ask whether a release would last before it is staged (`upgrade.md`); nothing is moved or removed by it.
 For the same question `with_a_passed_release` adds the release to the standings, and `keep_only` leaves out the torrents that have no say in it.
+`take_as` takes one file to be of a given codec, picture, sound or channel count, whatever was read of it, so the screen of the points can ask the scan's planner what plays once an unread file turns out to be of a kind on "Never".
 `may_state_the_language` says whether a release may state a wanted language: it may, until DMM has read the file wanted and found that it passes without stating one.
 
 ## Waits

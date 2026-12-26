@@ -84,6 +84,8 @@ Step 3 needs a file that translating would move.
 A pack of another cut that only has more episodes than TMDB's puts no file in a wrong slot when it is read as named, and the owner chose to accept such packs (`a_pack_of_a_longer_cut_stays_as_named`).
 Nor does a pack of a season numbered alike lose the episode it was fetched for because Cinemeta has a stale id for it (`a_stale_id_does_not_take_an_episode_from_its_pack`).
 
+Of the files of one episode `episode_files()` chooses one outside the directories of extras (`vfs::in_extras_dir`), however large the extra is and wherever it is listed (`a_file_outside_the_extras_folder_is_chosen_for_an_episode`).
+The shows of the files are not known here, so it leaves no episode out, and a file named as its directory of extras is, such as `Extras/Extras.S01E01.mkv`, is no extra to it.
 With no translation, `episode_files()` gives what `vfs::show_episode_files` gives (`with_no_numbering_a_release_reads_as_before`), except for a clip about an episode that is listed before it.
 A file `selection::is_a_clip` takes for one does not have the episode (rulings 119 and 125 of the points plan, `a_clip_listed_first_does_not_have_the_episode`, `a_file_is_measured_by_what_it_holds_of_an_episode`), so no fetch or upgrade checks a release by a clip or puts a slot on one.
 The slots ask the same function, but they also know which files an admin keeps or placed by a correction, and this module does not.

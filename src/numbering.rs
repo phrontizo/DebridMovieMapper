@@ -521,8 +521,11 @@ impl Reading {
 
     /// Every episode the files hold, as `(season, episode, file_path)` in their order, each once,
     /// from the first file that has it and is no clip about it ([`crate::selection::is_a_clip`]).
-    /// Without a translation, and with files of about one size, this is what
-    /// [`vfs::show_episode_files`] gives.
+    /// A file in a directory of extras ([`vfs::in_extras_dir`]) gives an episode only when no file
+    /// outside one does, unless it is named as that directory is
+    /// ([`vfs::is_named_as_its_extras_dir`]). The files' shows are not known here, so this chooses
+    /// a file and leaves no episode out. Without a translation, and with files of about one size
+    /// and none in a directory of extras, this is what [`vfs::show_episode_files`] gives.
     ///
     /// The files are those of a listing. Whether an admin keeps one or placed it by a correction is
     /// not known here. That costs little: the caller sets a corrected file's own episodes beside
@@ -540,13 +543,22 @@ impl Reading {
             listed: true,
             spared: false,
         };
-        let mut of_each: HashMap<Ep, Vec<OnAnEpisode>> = HashMap::new();
+        let is_an_extra = |f: &FileReading| {
+            vfs::in_extras_dir(&f.path) && !vfs::is_named_as_its_extras_dir(&f.path)
+        };
+        let mut of_each: HashMap<Ep, Vec<&FileReading>> = HashMap::new();
         for (ep, f) in each() {
-            of_each.entry(ep).or_default().push(on_it(f));
+            of_each.entry(ep).or_default().push(f);
+        }
+        for files in of_each.values_mut().filter(|files| files.len() > 1) {
+            if !files.iter().all(|f| is_an_extra(f)) {
+                files.retain(|f| !is_an_extra(f));
+            }
         }
         let mut seen = HashSet::new();
         each()
-            .filter(|(ep, f)| !is_a_clip(on_it(f), of_each[ep].iter().copied()))
+            .filter(|(ep, f)| of_each[ep].iter().any(|of_it| std::ptr::eq(*of_it, *f)))
+            .filter(|(ep, f)| !is_a_clip(on_it(f), of_each[ep].iter().map(|f| on_it(f))))
             .filter(|(ep, _)| seen.insert(*ep))
             .map(|((season, episode), f)| (season, episode, f.path.clone()))
             .collect()
@@ -757,6 +769,31 @@ mod tests {
     /// What [`read_codes`] gives for files that each have the one episode of `episodes`.
     fn each(episodes: &[Ep], numbering: FileNumbering) -> Vec<(Vec<Ep>, FileNumbering)> {
         episodes.iter().map(|&ep| (vec![ep], numbering)).collect()
+    }
+
+    /// Of the files of an episode one outside the extras folder is chosen, however large the extra
+    /// is and wherever it is listed. Each file keeps the episodes its name gives, so none is left
+    /// out, and a series named "Extras" is no extra in a folder of its own name.
+    #[test]
+    fn a_file_outside_the_extras_folder_is_chosen_for_an_episode() {
+        let chosen = |files: &[(&str, u64)]| -> Vec<(u32, String)> {
+            let paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+            let mut info = release(&paths);
+            for (file, (_, bytes)) in info.files.iter_mut().zip(files) {
+                file.bytes = *bytes;
+            }
+            let reading = read_all(&info, None, None);
+            let episodes = reading.episode_files().into_iter();
+            episodes.map(|(_, episode, path)| (episode, path)).collect()
+        };
+        let (extra, own) = ("S/Extras/Clip - S01E01E02.mkv", "S/Show.S01E01.mkv");
+        assert_eq!(
+            chosen(&[(extra, 4_000), (own, 250)]),
+            [(2, extra.to_string()), (1, own.to_string())]
+        );
+        let (series, some) = ("P/Extras/Extras.S01E01.mkv", "P/Show/Show.S01E01.mkv");
+        assert_eq!(chosen(&[(series, 9), (some, 9)]), [(1, series.to_string())]);
+        assert_eq!(chosen(&[(some, 9), (series, 9)]), [(1, some.to_string())]);
     }
 
     /// The order of the two lists is no part of the translation, so a list that comes in another

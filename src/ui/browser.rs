@@ -1872,8 +1872,9 @@ const MARKED_SHOW: (MediaType, u64) = (MediaType::Show, 212);
 ///   read a file of each kind of the pack: S01E01 has English sound and subtitles, S01E02 Russian
 ///   sound, S01E03 no subtitles, and S01E04 is not read yet. S01E05 has French sound, and Alex
 ///   keeps it whatever its languages since three days ago; the format of its sound is not read yet.
-///   S01E03 has a Russian sound track beside its English one. The picture of S01E01 is Dolby Vision
-///   only, which the household rules out, and each of the others that were read has one of its own.
+///   S01E02 has an English commentary, and S01E03 a Russian sound track beside its English one. The
+///   picture of S01E01 is Dolby Vision only, which the household rules out, and each of the others
+///   that were read has one of its own.
 ///
 /// The titles, each with its page's address and its name, and the pages of the two copies.
 async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, now: u64) -> Value {
@@ -2056,7 +2057,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
         ),
         (
             2,
-            vec!["rus"],
+            vec!["rus", "eng commentary"],
             vec!["eng"],
             Some((Sound::DdPlus, 6)),
             Codec::H264,
@@ -4092,7 +4093,7 @@ mod tests {
         let page = page_of(&s, "admin", pack).await;
         for line in [
             "Sound: English. Subtitles: English.",
-            "Sound: Russian. Subtitles: English.",
+            "Sound: Russian, English (commentary). Subtitles: English.",
             "Its sound is not in the language set. DMM replaces it when it finds a better release.",
             "Sound: English, Russian. No subtitles.",
             "It has no subtitles in the language set. DMM replaces it when it finds one that has \

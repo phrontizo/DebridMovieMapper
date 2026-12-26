@@ -61,6 +61,10 @@ A file beside a film gives the film no quality.
 While the files are unread it gives the `Unread` quality, again only for the record's one title.
 `holds_unplaced_file` is the test of rule 31: a file placed on nothing that names no title or names a show.
 A smaller file of a film, shown beside the film's copy, does not count, nor does a file at one of the paths it is given as placed by a person (`keeping::placed_by_a_person`), and nor does anything while the files are unread.
+Nor does an extra beside a show whose episode the torrent holds in another file (`vfs::extras_beside_their_show`), so setting an extra beside its show does not begin to keep a torrent added directly from dedup.
+`without_extras` sets a file in a directory of extras beside its show when listed files outside one are placed on every episode of the same show it is placed on, and says which file has each (`tasks.md`).
+The torrent supplies the same episodes of the same shows afterwards.
+`episode_files_but_extras` gives the episodes with their files as `episode_files` does, less an extra's where a file outside the directories of extras has the episode.
 `primary` is the title `fetched_for` names when the torrent holds it, and otherwise its first title.
 `placed` gives the titles and files of a record whose files are read, as a `Placed`.
 

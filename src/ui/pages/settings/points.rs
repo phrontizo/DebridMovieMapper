@@ -15,18 +15,20 @@ use crate::config::{Config, QualityPrefs};
 use crate::corrections::AllCorrections;
 use crate::error::AppError;
 use crate::keeping::TitleKey;
-use crate::languages::Judged;
+use crate::languages::{slots_of, Judged};
 use crate::points::{
     kind_words, revalued, AKind, Channels, Codec, Picture, Points, Rank, Resolution, Sound, Source,
     KIND_FIELDS,
 };
 use crate::rd_client::{Torrent, TorrentInfo};
 use crate::scraper::MediaKind;
-use crate::selection::{episode_files, plan_slots, served_quality, DecidedTables, EpisodeFile};
+use crate::selection::{
+    episode_files, files_a_slot_can_name, plan_slots, served_quality, DecidedTables, EpisodeFile,
+};
 use crate::settings::{points_from_form, QualitySettings, Settings, UpgradeSettings};
 use crate::store::{episode_of_slot, movie_slot, OwnedStatus, SelectionEntry};
 use crate::tasks::{needed_torrents, plan_dedup, serving_torrents};
-use crate::torrents::{FileRecord, TorrentRecord};
+use crate::torrents::{FileRecord, Files, Placement, TorrentRecord};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, redirect, Form};
 use crate::ui::Ctx;
@@ -259,9 +261,17 @@ struct Preview {
     by_name_only: usize,
     /// How many of those wait for their sound alone.
     for_the_sound: usize,
-    /// One of the kinds of sound or channels the new points put on "Never" can turn up as those
-    /// files are read, which no count above tells.
-    can_find_ruled_out: bool,
+    /// How many of the files not read yet can turn out to be of a kind the new points put on "Never",
+    /// though their names do not say so. A file whose names do is ruled out already.
+    can_be_ruled_out: usize,
+    /// How many of those give all their films and episodes to other copies the library has then, so
+    /// that nothing is fetched in their place, and how many films and episodes that is.
+    give_way: usize,
+    titles_given: usize,
+    /// How many of the rest the upgrade engine may replace then; 0 while it is off.
+    can_be_replaced: usize,
+    /// One of the others can go as a duplicate, so they are not all left as they are.
+    one_can_go: bool,
     /// How many more titles can be played from another copy once those files are read, if each is
     /// what its names say (ruling 64).
     more_titles: usize,
@@ -340,7 +350,10 @@ impl Library {
         let records = store.try_all_torrents().await?;
         let lists = store.list_snapshot().await?;
         let corrections = store.try_all_corrections().await?;
-        let hidden = app.repair_manager.hidden_torrent_ids().await;
+        // Nor does the scan move a slot onto a copy whose files the debrid service has lost, or count
+        // one as serving anything.
+        let mut hidden = app.repair_manager.hidden_torrent_ids().await;
+        hidden.extend(app.engine.unfinished().lost_ids());
         let infos: Vec<TorrentInfo> = store.try_all_infos().await?.into_values().collect();
         let infos = crate::selection::servable_torrents(&infos, &hidden, &corrections.unreadable)
             .into_iter()
@@ -527,8 +540,9 @@ impl Affected {
     /// Whether it does something `other` does not, both judged on one library and `other` under
     /// settings with the upgrade engine as `engine_was_on` says.
     fn reaches_more_than(&self, other: &Affected, engine_on: bool, engine_was_on: bool) -> bool {
-        let by_the_engine =
-            self.counts.changes_a_copy() || self.counts.more_win || self.counts.can_find_ruled_out;
+        let by_the_engine = self.counts.changes_a_copy()
+            || self.counts.more_win
+            || self.counts.can_be_ruled_out > 0;
         !self.titles.is_subset(&other.titles)
             || !self.duplicates.is_subset(&other.duplicates)
             || !self.replaceable.is_subset(&other.replaceable)
@@ -541,9 +555,10 @@ impl Affected {
 ///
 /// The admin is asked when a copy changes, when the new points move or delete something the old
 /// ones do not, when releases can now beat the library (ruling 65), and in a day of hold whenever
-/// the new points move or delete anything (ruling 63). While a file is not read for its sound, the
-/// admin is also asked when the new points put a kind of the sound or the channels on "Never", or
-/// first tell the kinds of one of these rows apart: names seldom say them, so no count can.
+/// the new points move or delete anything (ruling 63). Names do not say every kind, so the admin is
+/// also asked when a file a slot can name can turn out to be of a kind the new points put on
+/// "Never", once it is read for that kind; and, while a file is not read for its sound, when the new
+/// points first tell the kinds of the sound or of the channels apart.
 fn affected(
     records: &[(String, TorrentRecord)],
     library: &Library,
@@ -553,6 +568,8 @@ fn affected(
     let mut counts = Preview::default();
     let mut copies = 0;
     let mut ruled_out: Vec<(&str, &TorrentRecord, FileRecord)> = Vec::new();
+    // Those the names do not tell, each with a kind it can turn out to be of.
+    let mut not_told: Vec<(&str, &TorrentRecord, FileRecord, AKind)> = Vec::new();
     // The points say which sound track of a file counts, and whether a file waits to be read for
     // its sound, so the library is judged under each of the two.
     let under = |tables: &DecidedTables, prefs: &QualityPrefs| {
@@ -562,16 +579,13 @@ fn affected(
     };
     let [tables, tables_then] = [old, new].map(|prefs| under(&library.tables, prefs));
     let once_read_then = under(&library.once_read, new);
-    // A file waits to be read before something of what the new points do can happen.
-    let mut one_waits = false;
+    let never_sound = old.points.rules_out_another_sound(&new.points);
+    let never_picture = old.points.rules_out_another_codec_or_picture(&new.points);
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
         let [was, is] = [&tables, &tables_then].map(|tables| tables.judged.as_judged(hash, rec));
         let of_the_file = |file: &FileRecord| served_quality(file.quality.as_ref(), &file.path);
-        let plays_then = copies_in(&tables_then.judged, hash, &is, new);
-        one_waits |= (plays_then.iter())
-            .any(|played| played.is_unread() || Rank::due(of_the_file(played.file).as_ref()));
         for played in copies_in(&tables.judged, hash, &was, old) {
             copies += 1;
             let file = played.file;
@@ -582,29 +596,36 @@ fn affected(
                 (quality.as_ref(), &old.points),
                 (quality_then.as_ref(), &new.points),
             );
-            counts.lose += usize::from(change.points == Ordering::Less);
-            counts.gain += usize::from(change.points == Ordering::Greater);
-            let waits_then =
-                |other: &EpisodeFile<'_>| other.file.path == file.path && other.is_unread();
-            let unread = played.is_unread()
-                || Rank::due(quality_then.as_ref())
-                || plays_then.iter().any(waits_then);
-            counts.by_name_only += usize::from(unread);
+            // A copy counts once, by what matters most to a person.
+            if change.ruled_out {
+                ruled_out.push((hash, rec, file.clone()));
+            } else {
+                counts.lose += usize::from(change.points == Ordering::Less);
+                counts.gain += usize::from(change.points == Ordering::Greater);
+            }
+        }
+        for file in unread_files(&tables_then.judged, hash, &is, new) {
+            counts.by_name_only += 1;
             let for_the_sound = tables_then
                 .judged
                 .waits_for_its_sound_alone(hash, &file.path);
-            counts.for_the_sound += usize::from(unread && for_the_sound);
-            if change.ruled_out {
-                ruled_out.push((hash, rec, file.clone()));
+            counts.for_the_sound += usize::from(for_the_sound);
+            // A file says its codec and its picture with the rest, so one that waits for its sound
+            // alone has said those.
+            let never = never_sound.or(never_picture.filter(|_| !for_the_sound));
+            let quality = of_the_file(file);
+            let by_name = (quality.as_ref(), &new.points);
+            if let Some(never) = never.filter(|_| !revalued(by_name, by_name).on_never) {
+                not_told.push((hash, rec, file.clone(), never));
             }
         }
     }
     counts.ruled_out = ruled_out.len();
     counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
+    counts.can_be_ruled_out = not_told.len();
     // A file that waits to be read for anything has not been read for its sound.
-    let waits = counts.by_name_only > 0;
-    counts.can_find_ruled_out = waits && old.points.rules_out_another_sound(&new.points);
-    let sound_is_open = waits && old.points.asks_more_of_the_sound(&new.points);
+    let sound_is_open =
+        counts.by_name_only > 0 && old.points.starts_to_weigh_the_sound(&new.points);
 
     let plan = |tables: &DecidedTables, tables_then: &DecidedTables| {
         let old = library.plan(records, tables, old);
@@ -613,7 +634,7 @@ fn affected(
     };
     let (more_now, now) = plan(&tables, &tables_then);
     // With every file read there is no later to tell apart.
-    let (more_then, once_read) = if counts.by_name_only == 0 && !one_waits {
+    let (more_then, once_read) = if counts.by_name_only == 0 {
         (more_now, now.clone())
     } else {
         plan(&under(&library.once_read, old), &once_read_then)
@@ -622,10 +643,10 @@ fn affected(
     // A duplicate goes, or stays beside the copy that serves, and nothing is fetched in its place.
     let redundant: HashSet<&String> = now.redundant.union(&once_read.redundant).collect();
     let is_redundant = |hash: &str| redundant.contains(&hash.to_ascii_lowercase());
-    counts.one_goes =
-        library.remove_duplicates && ruled_out.iter().any(|(hash, ..)| is_redundant(hash));
+    let goes = |hash: &str| library.remove_duplicates && is_redundant(hash);
+    counts.one_goes = ruled_out.iter().any(|(hash, ..)| goes(hash));
     let mut replaceable = BTreeSet::new();
-    if library.engine_on && !ruled_out.is_empty() {
+    if !(ruled_out.is_empty() && not_told.is_empty()) {
         let engine = RuledOutCopies::of(
             records,
             (&library.on_a_list, &library.leaving),
@@ -633,11 +654,29 @@ fn affected(
             &once_read_then,
             (library.slots_after(&once_read), library.present()),
         );
+        let may_replace = |hash: &str, rec: &TorrentRecord, file: &FileRecord| {
+            library.engine_on && !is_redundant(hash) && engine.may_replace(hash, rec, file)
+        };
         for (hash, rec, file) in &ruled_out {
-            if !is_redundant(hash) && engine.may_replace(hash, rec, file) {
+            if may_replace(hash, rec, file) {
                 replaceable.insert((hash.to_string(), file.path.clone()));
             }
         }
+        let mut others = OtherCopies::of(records, library, once_read_then.clone());
+        let mut given: BTreeSet<String> = BTreeSet::new();
+        for (hash, rec, file, never) in &not_told {
+            let slots = slots_of(&file.placement);
+            let to_others = others.play_then(hash, file, &slots, *never, new);
+            if to_others.len() == slots.len() {
+                counts.give_way += 1;
+                given.extend(to_others);
+            } else if may_replace(hash, rec, file) {
+                counts.can_be_replaced += 1;
+            } else {
+                counts.one_can_go |= goes(hash);
+            }
+        }
+        counts.titles_given = given.len();
     }
     counts.replaceable = replaceable.len();
 
@@ -652,6 +691,7 @@ fn affected(
     let asks = counts.changes_a_copy()
         || counts.more_win
         || sound_is_open
+        || counts.can_be_ruled_out > 0
         || more_now
         || more_then
         || (library.holding && counts.does_something());
@@ -661,6 +701,148 @@ fn affected(
         titles,
         duplicates,
         replaceable,
+    }
+}
+
+/// The files of the torrent `hash`, whose record `rec` is as `judged` weighs it, that a slot of a film
+/// or an episode can name and that are still to be read, each once.
+fn unread_files<'a>(
+    judged: &Judged,
+    hash: &str,
+    rec: &'a TorrentRecord,
+    prefs: &QualityPrefs,
+) -> Vec<&'a FileRecord> {
+    let mut files: BTreeMap<&str, &FileRecord> = BTreeMap::new();
+    for title in &rec.titles {
+        let of_it: Vec<(&FileRecord, bool)> = match title.kind {
+            MediaKind::Movie => (rec.film_copy(title.tmdb_id).into_iter())
+                .map(|file| {
+                    let quality = served_quality(file.quality.as_ref(), &file.path);
+                    (file, Rank::due(quality.as_ref()))
+                })
+                .collect(),
+            MediaKind::Series => files_a_slot_can_name(judged, hash, rec, title.tmdb_id, prefs),
+        };
+        let unread = of_it.into_iter().filter(|(_, due)| *due);
+        files.extend(unread.map(|(file, _)| (file.path.as_str(), file)));
+    }
+    files.into_values().collect()
+}
+
+/// Which other copies the library plays once a file turns out to be of a kind on "Never".
+struct OtherCopies<'a> {
+    /// The records, each without its files.
+    bare: Vec<(String, TorrentRecord)>,
+    /// The files placed on a film or an episode, by its slot, each with the place of its record.
+    holders: HashMap<String, Vec<(usize, &'a FileRecord)>>,
+    /// The hash and the file each slot names.
+    selection: HashMap<&'a str, &'a SelectionEntry>,
+    /// The torrents the library is served from, by lowercased hash.
+    present: HashMap<String, &'a TorrentInfo>,
+    /// What the files count as once each is read.
+    tables: DecidedTables,
+}
+
+impl<'a> OtherCopies<'a> {
+    fn of(
+        records: &'a [(String, TorrentRecord)],
+        library: &'a Library,
+        tables: DecidedTables,
+    ) -> OtherCopies<'a> {
+        let mut holders: HashMap<String, Vec<(usize, &FileRecord)>> = HashMap::new();
+        let mut bare = Vec::new();
+        for (at, (hash, rec)) in records.iter().enumerate() {
+            let mut without_files = rec.clone();
+            if rec.files_read() {
+                without_files.files = Files::Read(Vec::new());
+            }
+            bare.push((hash.to_ascii_lowercase(), without_files));
+            for file in rec.read_files() {
+                for slot in slots_of(&file.placement) {
+                    holders.entry(slot).or_default().push((at, file));
+                }
+            }
+        }
+        let selection = library.selection.iter();
+        let present = library.infos.iter();
+        OtherCopies {
+            bare,
+            holders,
+            selection: selection.map(|(slot, to)| (slot.as_str(), to)).collect(),
+            present: (present.map(|info| (info.hash.to_ascii_lowercase(), info))).collect(),
+            tables,
+        }
+    }
+
+    /// The slots among `slots`, those of `file` in the torrent `hash`, that the scan has another
+    /// file play once this one turns out to be of the kind `never`. It is the scan's own planner
+    /// that says so, so a copy it would not play for its languages, or for what an admin decided, is
+    /// none. It is asked of the files placed on these slots alone, or a pack of a long show would be
+    /// gone through once for each of its files.
+    fn play_then(
+        &mut self,
+        hash: &str,
+        file: &FileRecord,
+        slots: &[String],
+        never: AKind,
+        prefs: &QualityPrefs,
+    ) -> Vec<String> {
+        let hash = &hash.to_ascii_lowercase();
+        // By the record's place, and then by path, so a file of several of the slots is there once.
+        let mut held: BTreeMap<usize, BTreeMap<&str, &FileRecord>> = BTreeMap::new();
+        for (at, of_it) in slots
+            .iter()
+            .filter_map(|slot| self.holders.get(slot))
+            .flatten()
+        {
+            if self.present.contains_key(&self.bare[*at].0) {
+                held.entry(*at).or_default().insert(&of_it.path, of_it);
+            }
+        }
+        let copies: Vec<(String, TorrentRecord)> = (held.into_iter())
+            .map(|(at, files)| {
+                let (hash, mut rec) = self.bare[at].clone();
+                rec.files = Files::Read(files.into_values().cloned().collect());
+                (hash, rec)
+            })
+            .collect();
+        let present: Vec<&TorrentInfo> = (copies.iter())
+            .filter_map(|(hash, _)| self.present.get(hash).copied())
+            .collect();
+        // A slot that names a copy the library cannot be served from is as good as none.
+        let named: Vec<(String, SelectionEntry)> = (slots.iter())
+            .filter_map(|slot| Some((slot.clone(), (*self.selection.get(slot.as_str())?).clone())))
+            .filter(|(_, to)| self.present.contains_key(&to.hash.to_ascii_lowercase()))
+            .collect();
+        self.tables.judged.take_as(hash, &file.path, Some(never));
+        let (made, moved) = plan_slots(&copies, &named, &present, prefs, &self.tables);
+        self.tables.judged.take_as(hash, &file.path, None);
+
+        let mut plays: HashMap<String, SelectionEntry> = named.into_iter().collect();
+        plays.extend(made.into_iter().map(|made| (made.slot, made.to)));
+        plays.extend(moved.into_iter().map(|moved| (moved.slot, moved.to)));
+        let film = match file.placement {
+            Placement::Film { tmdb_id } => Some(tmdb_id),
+            _ => None,
+        };
+        let without_a_slot: HashSet<u64> = film.into_iter().collect();
+        let serves = self.present.contains_key(hash);
+        let shown =
+            crate::selection::films_shown_without_a_slot(&copies, &present, &without_a_slot);
+        let another = |slot: &&String| match (plays.get(slot.as_str()), film) {
+            (Some(to), Some(_)) => !to.hash.eq_ignore_ascii_case(hash),
+            (Some(to), None) => !to.hash.eq_ignore_ascii_case(hash) || to.file_path != file.path,
+            (None, Some(film)) => {
+                (shown.get(&film)).is_some_and(|by| !by.eq_ignore_ascii_case(hash))
+            }
+            // The planner gives a slot to an episode several copies can serve. With none, the one
+            // copy plays it, which is this one unless its files are lost.
+            (None, None) => copies.iter().any(|(_, rec)| {
+                let mut files = rec.read_files().iter();
+                !serves && files.any(|f| slots_of(&f.placement).contains(slot))
+            }),
+        };
+        slots.iter().filter(another).cloned().collect()
     }
 }
 
@@ -841,18 +1023,7 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
             " Until DMM reads {them}, nothing in the library is replaced or deleted for {whose} \
              points."
         );
-        if p.can_find_ruled_out {
-            line += of(
-                n,
-                " DMM can then find that it is of a kind you rule out",
-                " DMM can then find copies of a kind you rule out among them",
-            );
-            if engine_on {
-                let those = of(n, "it", "those");
-                line += &format!(", and replaces {those} when it finds a release you allow");
-            }
-            line += ".";
-        }
+        line += &can_be_found(p, engine_on);
         let (titles, duplicates) = (p.more_titles, p.more_duplicates);
         let played = format!(
             "up to {titles} more {} can be played from another copy",
@@ -874,6 +1045,62 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
         said.push(line);
     }
     said
+}
+
+/// What the sentence on the files still to be read goes on to say of those that can turn out to be of
+/// a kind the new points rule out, though their names do not say so, and of what DMM does then.
+/// Empty when there are none.
+fn can_be_found(p: &Preview, engine_on: bool) -> String {
+    let n = p.can_be_ruled_out;
+    if n == 0 {
+        return String::new();
+    }
+    // The first line of the screen counts those the names tell.
+    let found = match (p.by_name_only, n, p.ruled_out) {
+        (1, ..) => "that it is of a kind you rule out",
+        (_, 1, 0) => "a copy of a kind you rule out among them",
+        (_, 1, _) => "one more copy of a kind you rule out among them",
+        (_, _, 0) => "copies of a kind you rule out among them",
+        _ => "more copies of a kind you rule out among them",
+    };
+    let those = if n == 1 { "it" } else { "those" };
+    let mut does = Vec::new();
+    if engine_on && p.can_be_replaced > 0 {
+        let which = if p.can_be_replaced == n {
+            those.to_string()
+        } else {
+            format!("up to {} of those", p.can_be_replaced)
+        };
+        does.push(format!(
+            "replaces {which} when it finds a release you allow"
+        ));
+    }
+    if p.give_way > 0 {
+        let their = if n == 1 { "its" } else { "their" };
+        let titles = if p.give_way < n {
+            format!("up to {} of their titles", p.titles_given)
+        } else if p.titles_given == 1 {
+            format!("{their} title")
+        } else {
+            format!("{their} titles")
+        };
+        let from = if p.titles_given == 1 {
+            "another copy"
+        } else {
+            "other copies"
+        };
+        does.push(format!("plays {titles} from {from} the library has"));
+    }
+    if engine_on && does.is_empty() && !p.one_can_go {
+        let are = if n == 1 { "it is" } else { "they are" };
+        does.push(format!("leaves {those} as {are}"));
+    }
+    let does = match &does[..] {
+        [] => String::new(),
+        [one] => format!(", and {one}"),
+        [one, other, ..] => format!(", {one}, and {other}"),
+    };
+    format!(" DMM can then find {found}{does}.")
 }
 
 // ---- The save ----
@@ -1901,7 +2128,6 @@ mod tests {
             Preview {
                 ruled_out: 1,
                 replaceable: 1,
-                lose: 1,
                 gain: 3,
                 more_win: true,
                 served_from_another: 2,
@@ -2179,6 +2405,371 @@ mod tests {
         }
     }
 
+    /// A film's copy that 99f926c read, so not for its sound.
+    async fn put_film_unheard(f: &Fixture, id: u64, held: Held<'_>) {
+        put_film(f, id, held).await;
+        let key = format!("{}|/{}/{}", held.hash, held.hash, held.name);
+        f.store
+            .put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
+    }
+
+    /// A file counted as a ruled-out copy by its name is not said again among those DMM can find to
+    /// be one once it reads them. Beside such a file, the others are "more" copies.
+    #[tokio::test]
+    async fn a_file_its_name_rules_out_is_said_once() {
+        let named = Held {
+            name: "Film.1080p.BluRay.DTS.5.1.x264.mkv",
+            ..COPY
+        };
+        let f = fixture().await;
+        put_film_unheard(&f, 1, named).await;
+        let never_dts = [("never_dts", "on")];
+        let ruled_out =
+            "1 copy is of a kind you rule out. DMM replaces it when it finds a release you allow.";
+        assert_eq!(
+            asked(&f, &never_dts).await.expect("a question"),
+            [
+                ruled_out,
+                "1 file has not been read for its sound yet, so its sound is counted by its name. \
+                 Until DMM reads it, nothing in the library is replaced or deleted for its points.",
+            ]
+        );
+        put_film_unheard(&f, 2, Held { hash: "a2", ..COPY }).await;
+        assert_eq!(
+            asked(&f, &never_dts).await.expect("a question"),
+            [
+                ruled_out,
+                "2 files have not been read for their sound yet, so their sound is counted by \
+                 their names. Until DMM reads them, nothing in the library is replaced or deleted \
+                 for their points. DMM can then find one more copy of a kind you rule out among \
+                 them, and replaces it when it finds a release you allow.",
+            ]
+        );
+        put_film_unheard(&f, 3, Held { hash: "a3", ..COPY }).await;
+        let said = can_find(&f, &never_dts).await;
+        assert_eq!(
+            said,
+            "DMM can then find more copies of a kind you rule out among them, and replaces those \
+             when it finds a release you allow."
+        );
+    }
+
+    /// The copies DMM can find to be of a ruled-out kind as it reads them are promised only what the
+    /// upgrade engine may do, as those the names tell are: a title that is leaving is left.
+    #[tokio::test]
+    async fn a_copy_that_can_turn_out_ruled_out_is_promised_only_what_the_engine_may_do() {
+        let f = fixture().await;
+        put_film_unheard(&f, 1, COPY).await;
+        let leaving = vec![(crate::vfs::MediaType::Movie, 1)];
+        let now = crate::now_unix_secs();
+        f.store.set_leaving_if_unlisted(leaving, now).await.unwrap();
+        let never_mono = [("never_mono", "on")];
+        assert_eq!(
+            asked(&f, &never_mono).await.expect("a question"),
+            [
+                "1 file has not been read for its sound yet, so its sound is counted by its name. \
+                 Until DMM reads it, nothing in the library is replaced or deleted for its points. \
+                 DMM can then find that it is of a kind you rule out, and leaves it as it is.",
+            ]
+        );
+        for (id, hash) in [(2, "a2"), (3, "a3")] {
+            put_film_unheard(&f, id, Held { hash, ..COPY }).await;
+        }
+        assert_eq!(
+            asked(&f, &never_mono).await.expect("a question"),
+            [
+                "3 files have not been read for their sound yet, so their sound is counted by \
+                 their names. Until DMM reads them, nothing in the library is replaced or deleted \
+                 for their points. DMM can then find copies of a kind you rule out among them, and \
+                 replaces up to 2 of those when it finds a release you allow.",
+            ]
+        );
+    }
+
+    /// "Never" on a codec or a picture is asked about as one on a sound is, while files are not read
+    /// for it, since a name can leave either out. A file read for all but its sound has said both.
+    #[tokio::test]
+    async fn a_codec_or_a_picture_no_name_gives_is_asked_about_until_the_files_are_read() {
+        const ONE: &str = "1 file has not been read yet, so it is counted by its name. Until DMM \
+             reads it, nothing in the library is replaced or deleted for its points. DMM can then \
+             find that it is of a kind you rule out";
+        let unread = Held { read: None, ..COPY };
+        for engine_on in [true, false] {
+            let mut stored = record();
+            stored.upgrades.upgrade_interval_secs = u64::from(engine_on) * 86_400;
+            let ending = match engine_on {
+                true => ", and replaces it when it finds a release you allow.",
+                false => ".",
+            };
+            for never in ["never_av1", "never_dolby_vision_only"] {
+                let f = fixture_with(&stored).await;
+                put_film(&f, 1, unread).await;
+                let said = asked(&f, &[(never, "on")]).await;
+                assert_eq!(said, Some(vec![format!("{ONE}{ending}")]), "{never}");
+
+                let f = fixture_with(&stored).await;
+                put_film_unheard(&f, 1, COPY).await;
+                assert_eq!(asked(&f, &[(never, "on")]).await, None, "{never}");
+            }
+        }
+
+        // The files that wait for their sound alone are told apart from those not read for this.
+        let mut weighs_the_sound = Points::default();
+        weighs_the_sound.dts.points = 5;
+        let f = fixture_with(&record().with_points(weighs_the_sound)).await;
+        put_film(&f, 1, unread).await;
+        for (id, hash) in [(2, "a2"), (3, "a3")] {
+            put_film_unheard(&f, id, Held { hash, ..COPY }).await;
+        }
+        let counted = preview_of(&f, |p| p.av1.never = true).await;
+        let of_the_files = (counted.by_name_only, counted.for_the_sound);
+        assert_eq!((of_the_files, counted.can_be_ruled_out), ((3, 2), 1));
+        // Of three files only the one can be it, so the sentence speaks of one.
+        assert_eq!(
+            asked(&f, &[("never_av1", "on")]).await.expect("a question"),
+            [
+                "3 files have not been read yet, so they are counted by their names. For 2 of them \
+                 only the sound is still to be read. Until DMM reads them, nothing in the library \
+                 is replaced or deleted for their points. DMM can then find a copy of a kind you \
+                 rule out among them, and replaces it when it finds a release you allow.",
+            ]
+        );
+    }
+
+    /// What the screen says DMM can find of a kind ruled out, and all it says after, when a save of
+    /// `changes` is asked about.
+    async fn can_find(f: &Fixture, changes: &[(&str, &str)]) -> String {
+        let lines = asked(f, changes).await.expect("a question");
+        let last = lines.last().expect("a line");
+        let start = last.find("DMM can then").expect(last);
+        last[start..].to_string()
+    }
+
+    /// The torrents `hashes` are listed as finished with their files lost.
+    fn lose(f: &Fixture, hashes: &[&str]) {
+        let lost: Vec<Torrent> = (hashes.iter())
+            .map(|hash| Torrent {
+                id: format!("id-{hash}"),
+                hash: hash.to_string(),
+                status: "downloaded".into(),
+                lost: true,
+                ..Default::default()
+            })
+            .collect();
+        f.app.engine.unfinished().note_listing(&lost, 1);
+    }
+
+    /// The scan moves no slot onto a copy whose files the debrid service has lost, and such a copy
+    /// makes no other redundant (`tasks::a_lost_copy_takes_no_slot_and_makes_no_other_redundant`).
+    /// So the screen announces neither, whichever of the two copies of a film is the lost one.
+    #[tokio::test]
+    async fn a_lost_copy_moves_no_title_and_makes_no_duplicate() {
+        for (lost, hevc, says) in [
+            (HEVC.hash, "100", vec!["1 copy gains points.", RELEASES]),
+            (COPY.hash, "9", vec!["1 copy loses points."]),
+        ] {
+            let f = two_copies(&record(), HEVC).await;
+            let of_two = asked(&f, &[("points_hevc", hevc)]).await.unwrap();
+            assert!(of_two.contains(&ONE_DUPLICATE.to_string()), "{of_two:?}");
+            lose(&f, &[lost]);
+            let lines = asked(&f, &[("points_hevc", hevc)]).await;
+            assert_eq!(lines.expect("a question"), says, "{lost}");
+        }
+    }
+
+    /// A copy that turns out to be of a kind on "Never" gives its film to another copy the library
+    /// has, when that is an allowed one, and nothing is fetched. The screen says so, for a codec, a
+    /// picture and a sound alike, and with the upgrade engine or the duplicates' removal off, and
+    /// does not say that the copy is left as it is, since it can go as a duplicate then.
+    #[tokio::test]
+    async fn a_copy_that_can_turn_out_ruled_out_gives_way_to_another_the_library_has() {
+        const ANOTHER: &str = "DMM can then find that it is of a kind you rule out, and plays its \
+             title from another copy the library has.";
+        const REPLACED: &str = "DMM can then find that it is of a kind you rule out, and replaces \
+             it when it finds a release you allow.";
+        let unread = Held { read: None, ..COPY };
+        for (engine_on, dedup) in [(true, true), (true, false), (false, true)] {
+            let mut stored = record();
+            stored.upgrades.upgrade_interval_secs = u64::from(engine_on) * 86_400;
+            stored.upgrades.dedup_remove_duplicates = dedup;
+            for never in ["never_av1", "never_dolby_vision_only", "never_mono"] {
+                let f = fixture_with(&stored).await;
+                if never == "never_mono" {
+                    put_film_unheard(&f, 1, COPY).await;
+                } else {
+                    put_film(&f, 1, unread).await;
+                }
+                put_film(&f, 1, HEVC).await;
+                serve(&f, 1, COPY).await;
+                let said = can_find(&f, &[(never, "on")]).await;
+                assert!(
+                    said.starts_with(ANOTHER),
+                    "{never}, {engine_on}, {dedup}: {said}"
+                );
+                assert!(!said.contains("replaces"), "{said}");
+                assert!(!said.contains("leaves"), "{said}");
+            }
+        }
+
+        // The other copy is of a kind on "Never" itself, or lost, so it does not serve in its place.
+        let mut never_hevc = Points::default();
+        never_hevc.hevc.never = true;
+        for (stored, lost) in [(record().with_points(never_hevc), false), (record(), true)] {
+            let f = fixture_with(&stored).await;
+            put_film(&f, 1, unread).await;
+            put_film(&f, 1, HEVC).await;
+            serve(&f, 1, COPY).await;
+            if lost {
+                lose(&f, &[HEVC.hash]);
+            }
+            let said = can_find(&f, &[("never_av1", "on")]).await;
+            assert!(said.starts_with(REPLACED), "lost: {lost}: {said}");
+        }
+
+        // The unread copy is the lost one, so the library plays the other already.
+        let f = fixture().await;
+        put_film(&f, 1, unread).await;
+        put_film(&f, 1, HEVC).await;
+        for held in [
+            Held {
+                hash: "a4",
+                ..unread
+            },
+            Held { hash: "b4", ..HEVC },
+        ] {
+            put(&f, held, show(4, "A Show", "2002"), |path, bytes| {
+                episode_file(path, bytes, 4, &[(1, 1)])
+            })
+            .await;
+        }
+        serve(&f, 1, COPY).await;
+        lose(&f, &[COPY.hash, "a4"]);
+        let said = can_find(&f, &[("never_av1", "on")]).await;
+        let both = "DMM can then find copies of a kind you rule out among them, and plays their \
+                    titles from other copies the library has.";
+        assert!(said.starts_with(both), "{said}");
+
+        // Beside a film with one copy, the one sentence says what happens to each.
+        let f = fixture().await;
+        put_film(&f, 1, unread).await;
+        put_film(&f, 1, HEVC).await;
+        serve(&f, 1, COPY).await;
+        for (id, hash) in [(2, "a2"), (3, "a3")] {
+            put_film(&f, id, Held { hash, ..unread }).await;
+        }
+        let said = can_find(&f, &[("never_av1", "on")]).await;
+        let both = "DMM can then find copies of a kind you rule out among them, replaces up to 2 \
+                    of those when it finds a release you allow, and plays up to 1 of their titles \
+                    from another copy the library has.";
+        assert!(said.starts_with(both), "{said}");
+    }
+
+    /// The show 4 with one episode in a pack that holds it in the two files `held`, the first of
+    /// which its slot names.
+    async fn pack_with_two_files(f: &Fixture, held: [Held<'_>; 2]) {
+        let on_it = |path: &str, bytes: u64| episode_file(path, bytes, 4, &[(1, 1)]);
+        let path = |held: Held<'_>| format!("/{}/{}", held.hash, held.name);
+        let mut files = Vec::new();
+        let mut listed = Vec::new();
+        for held in held {
+            put(f, held, show(4, "A Show", "2002"), on_it).await;
+            let rec = f.store.get_torrent(held.hash.into()).await.unwrap();
+            files.extend(rec.read_files().to_vec());
+            listed.push(TorrentFile {
+                id: listed.len() as u32 + 1,
+                path: path(held),
+                bytes: held.bytes,
+                selected: 1,
+            });
+        }
+        let [first, _] = held;
+        let mut rec = f.store.get_torrent(first.hash.into()).await.unwrap();
+        rec.files = crate::torrents::Files::Read(files);
+        f.store.put_torrent(first.hash.into(), rec).await.unwrap();
+        let id = format!("id-{}", first.hash);
+        let mut info = f.store.get_info(id.clone()).await.unwrap();
+        info.files = listed;
+        f.store.put_infos(vec![(id, info)]).await.unwrap();
+        let entry = SelectionEntry {
+            hash: first.hash.into(),
+            file_path: path(first),
+        };
+        let slot = crate::store::episode_slot(4, 1, 1);
+        f.store.put_selection(slot, entry).await.unwrap();
+    }
+
+    /// Of an episode a pack holds in two files, each file is asked about by what is unread of that
+    /// file: the screen comes up when either was not read for its codec, and not when both were and
+    /// one waits for its sound alone.
+    #[tokio::test]
+    async fn each_file_of_an_episode_is_asked_about_by_what_is_unread_of_it() {
+        let mut weighs_the_sound = Points::default();
+        weighs_the_sound.dts.points = 5;
+        let stored = record().with_points(weighs_the_sound);
+        let other = Held {
+            hash: COPY.hash,
+            ..HEVC
+        };
+        let unheard = |f: &Fixture, held: Held<'_>| {
+            let key = format!("{}|/{}/{}", held.hash, held.hash, held.name);
+            f.store
+                .put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
+        };
+        let never_av1 = [("never_av1", "on")];
+
+        // The file that plays waits for its sound alone, and the other was never read.
+        let f = fixture_with(&stored).await;
+        pack_with_two_files(
+            &f,
+            [
+                COPY,
+                Held {
+                    read: None,
+                    ..other
+                },
+            ],
+        )
+        .await;
+        unheard(&f, COPY);
+        assert_eq!(
+            asked(&f, &never_av1).await.expect("a question"),
+            [
+                "2 files have not been read yet, so they are counted by their names. For 1 of them \
+                 only the sound is still to be read. Until DMM reads them, nothing in the library \
+                 is replaced or deleted for their points. DMM can then find a copy of a kind you \
+                 rule out among them, and plays its title from another copy the library has.",
+            ]
+        );
+
+        // The file that plays is read, and the other waits for its sound alone.
+        let f = fixture_with(&stored).await;
+        pack_with_two_files(&f, [COPY, other]).await;
+        unheard(&f, other);
+        assert_eq!(asked(&f, &never_av1).await, None);
+    }
+
+    /// A copy the new points rule out and give fewer points is said once, as ruled out.
+    #[tokio::test]
+    async fn a_ruled_out_copy_is_not_said_to_lose_points_too() {
+        let f = fixture().await;
+        put_film(&f, 1, COPY).await;
+        let change = [("never_h264", "on"), ("points_h264", "-5")];
+        let ruled_out =
+            "1 copy is of a kind you rule out. DMM replaces it when it finds a release you allow.";
+        assert_eq!(asked(&f, &change).await.expect("a question"), [ruled_out]);
+    }
+
+    /// A file whose name gives a kind that is on "Never" already is nothing new for another kind put
+    /// there, so nothing is asked.
+    #[tokio::test]
+    async fn an_unread_file_ruled_out_before_asks_nothing() {
+        let mut never_hevc = Points::default();
+        never_hevc.hevc.never = true;
+        let f = fixture_with(&record().with_points(never_hevc)).await;
+        put_film(&f, 1, Held { read: None, ..HEVC }).await;
+        assert_eq!(asked(&f, &[("never_av1", "on")]).await, None);
+    }
+
     /// Rule 43: a form 99f926c drew, left open over the update, has no field of the sound and the
     /// fingerprint of points without it. It is refused as drawn before another save, confirmed or
     /// not, so it does not put the sound back to 0.
@@ -2228,7 +2819,11 @@ mod tests {
             duplicates: 1,
             by_name_only: 1,
             for_the_sound: 0,
-            can_find_ruled_out: false,
+            can_be_ruled_out: 0,
+            give_way: 0,
+            titles_given: 0,
+            can_be_replaced: 0,
+            one_can_go: false,
             more_titles: 1,
             more_duplicates: 1,
         };
@@ -2258,7 +2853,11 @@ mod tests {
             duplicates: 4,
             by_name_only: 210,
             for_the_sound: 0,
-            can_find_ruled_out: false,
+            can_be_ruled_out: 0,
+            give_way: 0,
+            titles_given: 0,
+            can_be_replaced: 0,
+            one_can_go: false,
             more_titles: 12,
             more_duplicates: 40,
         };
@@ -2325,7 +2924,8 @@ mod tests {
             let p = Preview {
                 by_name_only,
                 for_the_sound,
-                can_find_ruled_out: true,
+                can_be_ruled_out: 8,
+                can_be_replaced: 8,
                 ..Preview::default()
             };
             assert_eq!(counts_said(&p, true), [says]);
@@ -2334,6 +2934,83 @@ mod tests {
                 "",
             );
             assert_eq!(counts_said(&p, false), [engine_off]);
+        }
+        // What DMM does with those that turn out ruled out, with the upgrade engine on and off.
+        for (found, give_way, titles_given, can_be_replaced, on, off) in [
+            (
+                8,
+                8,
+                9,
+                0,
+                "copies of a kind you rule out among them, and plays their titles from other \
+                 copies the library has.",
+                "copies of a kind you rule out among them, and plays their titles from other \
+                 copies the library has.",
+            ),
+            (
+                8,
+                2,
+                3,
+                5,
+                "copies of a kind you rule out among them, replaces up to 5 of those when it finds \
+                 a release you allow, and plays up to 3 of their titles from other copies the \
+                 library has.",
+                "copies of a kind you rule out among them, and plays up to 3 of their titles from \
+                 other copies the library has.",
+            ),
+            (
+                2,
+                2,
+                1,
+                0,
+                "copies of a kind you rule out among them, and plays their title from another copy \
+                 the library has.",
+                "copies of a kind you rule out among them, and plays their title from another copy \
+                 the library has.",
+            ),
+            (
+                1,
+                1,
+                2,
+                0,
+                "a copy of a kind you rule out among them, and plays its titles from other copies \
+                 the library has.",
+                "a copy of a kind you rule out among them, and plays its titles from other copies \
+                 the library has.",
+            ),
+            (
+                1,
+                0,
+                0,
+                0,
+                "a copy of a kind you rule out among them, and leaves it as it is.",
+                "a copy of a kind you rule out among them.",
+            ),
+            (
+                8,
+                0,
+                0,
+                0,
+                "copies of a kind you rule out among them, and leaves those as they are.",
+                "copies of a kind you rule out among them.",
+            ),
+        ] {
+            let p = Preview {
+                by_name_only: 9,
+                can_be_ruled_out: found,
+                give_way,
+                titles_given,
+                ..Preview::default()
+            };
+            for (engine_on, says) in [(true, on), (false, off)] {
+                let p = Preview {
+                    can_be_replaced: if engine_on { can_be_replaced } else { 0 },
+                    ..p
+                };
+                let said = counts_said(&p, engine_on).remove(0);
+                let says = format!(" DMM can then find {says}");
+                assert!(said.ends_with(&says), "{said}");
+            }
         }
         for (replaceable, one_goes, ending) in [
             (

@@ -43,6 +43,7 @@ It reads the torrent records (`Store::try_all_torrents`) and the lists (`Store::
 A torrent takes part only when its record counts, is **settled** (`Verified`), has its files read, and its torrent is present: at least one listed `downloaded` torrent the instant repair doesn't hide (`RepairManager::hidden_torrent_ids`, `Broken`/`Failed`) that this tick identified with an emittable video file.
 `serving_torrents` gives those torrents with their file lists, and the upgrade pass judges with it too when it decides what a swap prunes (`docs/modules/upgrade.md`).
 A torrent whose files the debrid service has lost (`Torrent::lost`) is not among them, so it makes no other copy look redundant (`a_lost_torrent_serves_nothing`), and the reading job passes it over.
+The tree serves a whole copy of a film or an episode before a lost one, whatever the slot names (`update_vfs`, `selection.md`, `vfs.md`).
 The repoint moves no slot onto such a copy (`a_lost_copy_takes_no_slot_and_makes_no_other_redundant`), and of two torrents of one hash the lost one is the duplicate (`a_lost_duplicate_goes_before_a_whole_one`).
 A `Pending` acquisition, a hidden, not-downloaded or file-less copy, a record whose files are unread (rule 25) and one that is only shown are never removed, and none of them counts as serving a film or an episode, so none can displace a playable copy.
 Nor does a copy of a release whose corrections row does not decode, which the tree does not serve (ruling 10, `corrections.md`): `dedup_owned` reads the corrections and leaves those releases out of what serves (`dedup_leaves_out_a_copy_whose_corrections_row_does_not_decode`).
@@ -202,10 +203,31 @@ For each complete (`downloaded`) torrent of the listing, the tick takes its list
 A record whose files are read is shown as it holds them, and nothing asks TMDB (`a_restart_shows_the_same_tree_and_asks_tmdb_nothing`).
 Before the tick reads the records, `take_up_new_file_lists` compares the files TorBox's listing gives of each complete torrent with the list DMM holds (`new_file_list`).
 TorBox numbers a torrent's files anew when it fetches the torrent again, and can name them otherwise ("&" becomes "and"); a file is asked for by its number, so with the old list one episode plays as another.
+Each video file DMM holds is found in the new list by its name and size (`torrents::pair_with_listing`).
+One still unmatched is the unmatched listed video of exactly its size, when each list has only one such file left (`pair_by_size`, `a_file_listed_under_any_other_name_is_told_by_its_size`).
 A list that differs is stored, and the record's files, the kept files, the readings, and the slots and passed picks that name a file (`Store::rename_files`) take the new names, each file keeping its placement (`a_scan_takes_up_the_new_numbers_of_a_torrents_files`, `a_scan_takes_up_the_new_names_of_a_torrents_files`).
-The reading of a file whose number changed is dropped and the file read again, since the job may have read another file for it; a run of the job that began with the old numbers stores nothing (`AcquisitionEngine::read_tracks`, `a_file_read_under_a_number_it_no_longer_has_is_not_stored`).
+The list is stored in the same transaction, so a write that fails leaves both as they were.
+When a file has another name, each correction takes the exact path the new list gives its file, in that transaction too, so what a person said of the file goes on holding (`corrections_renamed`, `a_correction_goes_with_a_file_told_by_its_size`).
+A correction a person writes between the scan's read of them and that transaction takes its file's new path as well.
+An exact path is paired before a name and a size, so no correction finds another file of the old name and size (`a_correction_renamed_with_its_list_finds_its_own_file`, `a_correction_never_goes_to_another_file_of_its_name_and_size`).
+The reading of a file whose number changed is dropped in that transaction and the file read again, since the job may have read another file for it; a run of the job that began with the old numbers stores nothing (`AcquisitionEngine::read_tracks`, `a_file_read_under_a_number_it_no_longer_has_is_not_stored`).
+A run can have asked for the file list just before the transaction and store its reading just after it, so the readings are dropped once more.
 A listing with no files, with a video file of no size, or without every video file DMM holds of the torrent changes nothing (`a_listing_that_lacks_the_files_changes_nothing`): taken up, an incomplete list would drop a film from the record and let dedup delete its only copy.
+Of these, a list that has files and is refused is logged at warn once for each torrent and process, with the reason, and at debug after that (`a_file_list_that_stays_refused_is_warned_of_once`).
+Until such a list is taken up, a file it numbers anew plays as another one or not at all.
 Real-Debrid's listing gives no files.
+A file is placed by its name whatever folder it is in, so an extra that carries an episode's code can be placed on that episode beside the torrent's own file of it.
+After the account mirror and before dedup, `set_extras_beside` sets such an extra of a `Verified` record beside its show, whether this tick placed it or an earlier build did (`TorrentRecord::without_extras`).
+A slot that named the extra goes to the episode's own file, a pick's mark kept (`a_stored_extra_comes_off_an_episode_the_torrent_holds_in_another_file`).
+By then the show of each file is known, so a series called "Extras" in a folder of that name is not taken for an extra of the show beside it (`dedup_keeps_a_torrent_for_the_series_in_its_extras_folder`).
+A file a person placed or an admin keeps stays as it is, and so does an extra with an episode of its own show no other listed file is placed on, so each torrent supplies the episodes it did (`what_a_torrent_supplies_is_the_same_with_its_extras_set_beside`).
+It waits while the torrent was read within the idle window, and deletes nothing.
+The check that no admin keeps the extra by now, the slot moves and the record are one transaction (`Store::set_extras_beside`).
+The tree leaves the extra out from the next tick on.
+An extra TMDB has no title for (`Extras/Animatics - S01E01 Pilot.mkv`) stays placed on nothing, where it keeps a torrent added directly from dedup.
+`update_vfs` leaves it out of the tree when the torrent holds one show and files outside the extras folders have every episode the extra names (`leave_out_unplaced_extras`, `vfs::unplaced_extras`, `an_extra_placed_on_nothing_is_not_shown_as_an_episode_the_torrent_has`).
+A copy's page says of the same files that they are not shown (`ui.md`).
+It is shown in a torrent of several titles, where it can belong to any of them, and when a person placed it or an admin keeps it.
 A record whose files are unread (a fetch that has just completed, or one the schema step carried over) has them placed with its `fetched_for` as the request, then written through `Store::place_unread`, which keeps its status (`a_fetched_torrent_is_placed_when_first_seen_complete_and_stays_pending`, `an_unread_record_is_placed_when_its_files_are_first_read`).
 Before that write the scan names the files an admin keeps, and the readings, as the listing names them (`Store::name_languages_as_listed`), since the add may have returned no list.
 When the kept files cannot be named, the record's files stay unread and the next tick tries again (`a_records_files_are_not_read_before_its_kept_files_are_named_as_listed`).

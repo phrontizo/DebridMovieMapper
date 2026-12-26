@@ -8,10 +8,10 @@ use crate::acquire::{audio_unchecked, lang_req};
 use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::error::AppError;
-use crate::points::{Channels, Picture, Points, Sound};
+use crate::points::{AKind, Channels, Picture, Points, Sound};
 use crate::probe::{
-    is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, TrackKind,
-    Verify, Video,
+    is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, Verify,
+    Video,
 };
 use crate::release::{Container, NamedKinds, NamedSound, QualitySummary, ReleaseInfo};
 use crate::scraper::MediaKind;
@@ -46,6 +46,10 @@ pub struct Reading {
     /// the points design). A track read for them may still say neither.
     #[serde(default)]
     pub sound_read: bool,
+    /// The tracks were read for which of them is a commentary too ([`Track::commentary`]). `false`
+    /// when the file was read before DMM read that ([`Self::may_hide_a_commentary`]).
+    #[serde(default)]
+    pub commentary_read: bool,
     /// When the file was read last, where a later read left `at` as it was. `None` when `at` says
     /// it, and on a row of a build that did not store it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +67,24 @@ impl Reading {
     /// nothing is replaced, moved or deleted for what the file counts as.
     pub(crate) fn is_read_for(&self, points: &Points) -> bool {
         self.video.is_some() && (self.sound_read || !points.sound_matters())
+    }
+
+    /// Whether this is enough to judge the file at `path` of a release the upgrade pass has staged:
+    /// it was read for all that `points` can judge it by ([`Self::is_read_for`]), and hides no
+    /// commentary, by which a dub could pass. The release is not in the library yet, so no copy
+    /// waits for the read of its file that is made where this is not enough.
+    pub(crate) fn judges_a_staged_file(&self, path: &str, points: &Points) -> bool {
+        self.is_read_for(points) && !self.may_hide_a_commentary(path)
+    }
+
+    /// Whether the file at `path` was read before DMM read which of its sound tracks is a
+    /// commentary, and can hold one: the probe finds one only in an MKV, and one sound track alone
+    /// is none. The job then reads it once more ([`files_to_see`]). No copy in the library waits
+    /// for that read: until then every sound track counts as a sound of the film.
+    fn may_hide_a_commentary(&self, path: &str) -> bool {
+        !self.commentary_read
+            && Container::from_name(path) == Container::Mkv
+            && sound(&self.tracks).nth(1).is_some()
     }
 }
 
@@ -157,13 +179,17 @@ pub fn files_to_read<'a>(
 /// container the probe can parse, in a `Verified` record that counts, that `stored`, the readings of
 /// the torrent, hold no reading of or one with no video or not read for its sound. The one copy of
 /// a torrent DMM fetched is among them. A file that is due for its languages ([`files_to_read`]) is
-/// too, and one read answers all three.
+/// too, and so is one that [may hide a commentary](Reading::may_hide_a_commentary), for which no
+/// comparison waits. One read answers all four.
 pub fn files_to_see<'a>(
     record: &'a TorrentRecord,
     stored: Option<&HashMap<String, Option<Reading>>>,
 ) -> Vec<&'a FileRecord> {
     let reading_of = |f: &FileRecord| stored?.get(&f.path)?.as_ref();
-    let is_read = |f: &FileRecord| reading_of(f).is_some_and(|r| r.video.is_some() && r.sound_read);
+    let is_read = |f: &FileRecord| {
+        reading_of(f)
+            .is_some_and(|r| r.video.is_some() && r.sound_read && !r.may_hide_a_commentary(&f.path))
+    };
     let mut copies = settled_copies(record);
     copies.retain(|f| Container::from_name(&f.path).is_verifiable() && !is_read(f));
     copies
@@ -349,8 +375,9 @@ fn languages_of_no_title(prefs: &QualityPrefs) -> LangReq {
     }
 }
 
+/// The sound tracks of `tracks` that a file is judged by, so none that is a commentary.
 fn sound(tracks: &[Track]) -> impl Iterator<Item = &Track> {
-    tracks.iter().filter(|t| t.kind == TrackKind::Audio)
+    tracks.iter().filter(|t| t.is_sound())
 }
 
 /// Whether a track states one language the probe knows, so that it is evidence of a wrong one. An
@@ -473,6 +500,8 @@ struct JudgedFile {
     sound_due: bool,
     /// A person placed it on its episodes by a correction ([`Judged::with_corrections`]).
     placed_by_a_person: bool,
+    /// The kind it is taken to be of, whatever was read of it ([`Judged::take_as`]).
+    taken_as: Option<AKind>,
 }
 
 /// The tracks of a file and the languages wanted of its sound, from which the points pick the track
@@ -777,6 +806,13 @@ impl JudgedFile {
         let heard = (self.heard.as_deref())
             .map(|heard| (heard.tracks.as_slice(), heard.languages.as_ref()));
         let counted = put_kinds(quality, self.named, self.video, heard, points);
+        match self.taken_as {
+            Some(AKind::Codec(codec)) => quality.codec = Some(codec),
+            Some(AKind::Picture(picture)) => quality.picture = Some(picture),
+            Some(AKind::Sound(sound)) => quality.sound = Some(sound),
+            Some(AKind::Channels(channels)) => quality.channels = Some(channels),
+            Some(AKind::Resolution(_) | AKind::Source(_)) | None => {}
+        }
         quality.kinds_due = self.kinds_due(points);
         counted
     }
@@ -899,6 +935,7 @@ impl Stored<'_> {
             picture_due: is_due_for_its_picture(path, video),
             sound_due: readable && !reading.is_some_and(|r| r.sound_read),
             placed_by_a_person: false,
+            taken_as: None,
         }
     }
 
@@ -1293,6 +1330,7 @@ impl Judged {
             picture_due: false,
             sound_due: false,
             placed_by_a_person: false,
+            taken_as: None,
         };
         let release = JudgedTorrent {
             files: paths.map(|path| (path, passed.clone())).collect(),
@@ -1323,6 +1361,16 @@ impl Judged {
             }
         }
         self
+    }
+
+    /// Take the file `path` of the torrent `hash` to be of `kind`, a codec, a picture, a sound or a
+    /// channel count, or with `None` as what was read of it again. For asking what the planners would
+    /// do once an unread file turns out to be of that kind; nothing is moved or removed by it.
+    pub(crate) fn take_as(&mut self, hash: &str, path: &str, kind: Option<AKind>) {
+        let torrent = self.torrents.get_mut(&hash.to_ascii_lowercase());
+        if let Some(file) = torrent.and_then(|torrent| torrent.files.get_mut(path)) {
+            file.taken_as = kind;
+        }
     }
 
     /// Whether the file `path` of the torrent `hash` has the wrong sound but does not make its copy
@@ -1661,7 +1709,9 @@ pub(crate) async fn slots_to_take(
         return Ok(Vec::new());
     }
     let infos = store.load_all_infos().await;
-    let hidden = app.repair_manager.hidden_torrent_ids().await;
+    let mut hidden = app.repair_manager.hidden_torrent_ids().await;
+    // The repoint moves no slot onto a copy whose files are lost either.
+    hidden.extend(app.engine.unfinished().lost_ids());
     let corrections = store.try_all_corrections().await?;
     let listed = infos
         .values()
@@ -1861,15 +1911,22 @@ pub(crate) async fn keep(
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
+    use crate::probe::TrackKind;
 
     /// The tracks of an MKV with these sound and subtitle languages. `"?"` is a track that states no
-    /// language, and `"eng*"` one with no language element, which the probe assumes is English.
+    /// language, `"eng*"` one with no language element, which the probe assumes is English, and
+    /// `"eng commentary"` a commentary in English.
     pub(crate) fn mkv(sound: &[&str], subtitles: &[&str]) -> Vec<Track> {
-        let track = |kind: TrackKind, code: &str| Track {
-            kind,
-            language: (code != "?").then(|| code.trim_end_matches('*').to_string()),
-            assumed: code.ends_with('*'),
-            ..Default::default()
+        let track = |kind: TrackKind, code: &str| {
+            let of_a_commentary = code.strip_suffix(" commentary");
+            let code = of_a_commentary.unwrap_or(code);
+            Track {
+                kind,
+                language: (code != "?").then(|| code.trim_end_matches('*').to_string()),
+                assumed: code.ends_with('*'),
+                commentary: of_a_commentary.is_some(),
+                ..Default::default()
+            }
         };
         sound
             .iter()
@@ -1892,6 +1949,7 @@ pub(crate) mod fixtures {
             searched_at: None,
             video: Some(Video::default()),
             sound_read: true,
+            commentary_read: true,
             last_read_at: None,
         }
     }
@@ -1971,6 +2029,7 @@ mod tests {
     use super::fixtures::{in_english, keep, kept, mkv, prefs, reading, readings};
     use super::*;
     use crate::points::{Codec, Resolution};
+    use crate::probe::TrackKind;
     use crate::store::Store;
     use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
     use crate::torrents::HeldTitle;
@@ -2007,6 +2066,80 @@ mod tests {
         // The wanted language is stated, whatever another track leaves out.
         assert_eq!(judged(&["eng", "?"], &["eng"]), passed);
         assert_eq!(judged(&["eng*", "eng"], &["eng"]), passed);
+    }
+
+    /// The film is watched by none of its commentaries, so an English one makes a dub no English
+    /// film, and a Russian one costs an English film nothing.
+    #[test]
+    fn a_commentary_says_nothing_of_the_language_of_the_film() {
+        for (sound, counts_as) in [
+            (&["rus", "eng commentary"][..], Standing::WrongSound),
+            (&["eng commentary", "rus"], Standing::WrongSound),
+            (
+                &["eng", "rus commentary"],
+                Standing::Passed { stated: true },
+            ),
+            (
+                &["eng", "eng commentary"],
+                Standing::Passed { stated: true },
+            ),
+            // The film's own track states no language, and the commentary does not state it for it.
+            (&["?", "eng commentary"], Standing::Passed { stated: false }),
+            (
+                &["eng*", "eng commentary"],
+                Standing::Passed { stated: false },
+            ),
+            // Nor does one that names no language leave a dub in doubt.
+            (&["rus", "? commentary"], Standing::WrongSound),
+        ] {
+            assert_eq!(judged(sound, &["eng"]), counts_as, "{sound:?}");
+        }
+    }
+
+    /// A file read before DMM read which of its sound tracks is a commentary is read again when it
+    /// can hold one: an MKV with two sound tracks or more. Until then it counts as it did, whatever
+    /// the points are, so no comparison waits for that read.
+    #[test]
+    fn a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back() {
+        let before = |sound: &[&str]| Reading {
+            commentary_read: false,
+            ..reading(sound, &["eng"])
+        };
+        let settings = [
+            prefs(),
+            with_points(|p| p.dts.points = 1),
+            with_points(|p| p.mono.never = true),
+        ];
+        for (path, read, again) in [
+            (PATH, before(&["eng", "eng"]), true),
+            (PATH, before(&["rus", "eng"]), true),
+            (PATH, before(&["eng"]), false),
+            (PATH, before(&[]), false),
+            // The probe finds no commentary in an MP4.
+            ("Film.mp4", before(&["eng", "eng"]), false),
+            (PATH, reading(&["eng", "eng"], &["eng"]), false),
+            (PATH, reading(&["eng", "eng commentary"], &[]), false),
+        ] {
+            let case = format!("{path}: {:?}", read.tracks);
+            let records = [("a".to_string(), film_added(skyfall(), path))];
+            let rows = readings(vec![("a", path, read.clone())]);
+            let to_see = files_to_see(&records[0].1, rows.get("a"));
+            assert_eq!(to_see.len(), usize::from(again), "{case}");
+            for prefs in &settings {
+                assert!(read.is_read_for(&prefs.points), "{case}");
+                let judged = Judged::of(&records, &rows, &Keeps::new(), prefs);
+                let record = judged.as_judged("a", &records[0].1);
+                let weighed = record.read_files()[0].quality.as_ref().unwrap();
+                assert!(!weighed.kinds_due, "{case}");
+                assert_ne!(judged.standing_unkept("a", path), Standing::Due, "{case}");
+                assert!(!judged.waits_for_its_sound_alone("a", path), "{case}");
+                assert!(!judged.still_being_read_for_its_kinds("a", 2), "{case}");
+                let wanted = Wanted::of_title(prefs, &skyfall());
+                let release = quality(false).unwrap();
+                let file = super::file_quality(&release, path, Some(&read), &wanted);
+                assert!(!file.kinds_due, "{case}");
+            }
+        }
     }
 
     #[test]
@@ -3360,6 +3493,58 @@ mod tests {
         assert_eq!(kinds_of(&dubbed, &russian), (TrueHd, SevenOne));
     }
 
+    /// A commentary has no points and no "Never": an AAC one keeps no DTS file from being ruled out,
+    /// and one in more channels, or of a kind on "Never", changes nothing. The same holds for a
+    /// file of a staged release, for a release a search finds again, and for the track that a page
+    /// says counts.
+    #[test]
+    fn a_commentary_has_no_points() {
+        use Channels::{FiveOne, Stereo};
+        use Sound::{Aac, Dd, Dts};
+        let with_a_commentary = |of_the_film: (Sound, u32), commentary: (Sound, u32)| {
+            let track = |(format, channels)| ("eng", Some(format), channels);
+            let mut read = heard(&[track(of_the_film), track(commentary)]);
+            let last = read.tracks.last_mut().unwrap();
+            last.commentary = true;
+            read
+        };
+        let (dts, aac, dd) = ((Dts, 6), (Aac, 2), (Dd, 2));
+        let never = with_points(|p| (p.dts.never, p.aac.points) = (true, 50));
+        for (read, sound, is_ruled_out) in [
+            (with_a_commentary(dts, aac), (Dts, FiveOne), true),
+            (with_a_commentary(dd, dts), (Dd, Stereo), false),
+            (with_a_commentary(dd, aac), (Dd, Stereo), false),
+        ] {
+            let case = format!("{:?}", read.tracks);
+            let sound = (Some(sound.0), Some(sound.1));
+            let records = [("a".to_string(), film_added(skyfall(), PATH))];
+            let rows = readings(vec![("a", PATH, read.clone())]);
+            let judged = Judged::of(&records, &rows, &Keeps::new(), &never);
+            let record = judged.as_judged("a", &records[0].1);
+            let file = &record.read_files()[0];
+            let in_the_library = file.quality.clone().unwrap();
+            let counted = judged.track_counted("a", file).unwrap();
+            assert!(!counted.commentary, "{case}");
+
+            let wanted = Wanted::of_title(&never, &skyfall());
+            let release = quality(false).unwrap();
+            let staged = super::file_quality(&release, PATH, Some(&read), &wanted);
+            let mut found = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+                info_hash: "A".into(),
+                file_idx: None,
+                file_name: None,
+            });
+            super::as_read(&mut found, &rows, &wanted);
+            for quality in [in_the_library, staged, found.read.unwrap()] {
+                assert_eq!((quality.sound, quality.channels), sound, "{case}");
+                let ruled_out = never.points.ruled_out(&quality.kinds());
+                assert_eq!(ruled_out.is_some(), is_ruled_out, "{case}");
+            }
+        }
+    }
+
     /// Rule 40 of the points design: what is not read for its sound waits only while the two rows
     /// can make a difference, and what no read can settle never waits.
     #[test]
@@ -3726,9 +3911,23 @@ mod tests {
                 searched_at: None,
                 video: None,
                 sound_read: false,
+                commentary_read: false,
                 last_read_at: None,
             }
         );
+
+        // What the build before this one wrote says nothing of a commentary, and reads as it did.
+        let before = r#"{"at":1,"bytes":1,"tracks":[{"kind":"Audio","language":"rus","assumed":false,"format":"Dts","channels":6},{"kind":"Audio","language":"eng","assumed":false}],"searched_at":null,"video":{"codec":null,"picture":null,"width":0,"height":0},"sound_read":true}"#;
+        let read: Reading = serde_json::from_str(before).unwrap();
+        let mut tracks = mkv(&["rus", "eng"], &[]);
+        (tracks[0].format, tracks[0].channels) = (Some(Sound::Dts), Some(6));
+        let expected = Reading {
+            tracks,
+            commentary_read: false,
+            ..reading(&[], &[])
+        };
+        assert_eq!(read, expected);
+        assert!(read.is_read_for(&with_points(|p| p.dts.points = 1).points));
     }
 
     // ── keeping a file anyway ────────────────────────────────────────────────

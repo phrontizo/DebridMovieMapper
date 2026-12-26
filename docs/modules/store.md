@@ -242,14 +242,15 @@ Both are keyed by `<hash>|<path>`, the hash in lower case; a path can hold a `|`
 A row of either outlives the torrent's record.
 `file_languages` holds a JSON `languages::Reading`.
 `put_reading(hash, path, bytes, probed, at)` writes the tracks and the video of a file in place of its earlier reading and keeps that one's `searched_at` (`reading_a_file_again_keeps_when_it_was_searched_for`).
-When the earlier reading has no video, or was not read for its sound, and holds the same tracks, its `at` stays too, so the day an admin has to keep a dub, which is counted from it, does not start again (`a_second_reading_keeps_when_it_was_searched_for`).
+When the earlier reading has no video, or was not read for its sound or for its commentaries, and holds the same tracks, its `at` stays too, so the day an admin has to keep a dub, which is counted from it, does not start again (`a_second_reading_keeps_when_it_was_searched_for`).
 `last_read_at` then holds the time of this read (`languages.md`).
 It is left out of a row whose `at` says it, and 99f926c passes over it.
 Two tracks are the same when their kind and language are (`probe::Track::same_language`), since the read for the sound is what adds the format and the channels (`a_reading_for_the_sound_keeps_when_the_file_was_first_read`).
+A commentary and a sound of the film are two kinds, so a read that finds a track to be a commentary starts the day anew (`a_reading_for_a_commentary_starts_the_day_again_only_when_it_finds_one`).
 `put_unparsed_reading(hash, path, bytes, at)` writes that a file could not be parsed: a reading with no tracks and an empty video, or the earlier reading with an empty video when it has none (`an_unparsed_file_keeps_the_languages_it_had`).
-Either write marks the reading as read for its sound (`sound_read`).
-A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`), and one written before the sound was read is not marked.
-The build before reads the rows this one writes, and drops the mark, the formats and the channels when it writes one itself, so such a file is read for its sound again.
+Either write marks the reading as read for its sound (`sound_read`) and for its commentaries (`commentary_read`).
+A row written before the video was read decodes with none (`a_reading_written_before_the_picture_decodes`), and one written before the sound or the commentaries were read lacks that mark.
+A build that does not know a mark reads the rows this one writes, and drops the mark, with what was read for it, when it writes one itself, so such a file is read for that again.
 `note_searched(hash, path, at)` sets `searched_at` on a reading, and does nothing for a file that has none.
 `apply_correction` clears `searched_at` on each file the correction places on another title or episode, in the transaction that writes the record (`a_correction_that_places_a_file_on_another_title_forgets_its_search`).
 `try_all_readings` reads the table by hash, then path.
@@ -263,6 +264,13 @@ A table that cannot be read fails `try_all_readings`, and nothing may then be re
 A table that cannot be read fails `try_all_keeps`, and nothing may then be replaced or deleted for its languages (rule 36).
 `try_languages_of(hash)` reads one release's rows of both tables in one transaction, by prefix, for a copy's page. It gives `None` for a row that does not decode without logging it, and fails when either table cannot be read (`the_languages_of_one_release_are_read_alone`).
 `try_readings_of(hashes)` reads the readings of several releases alone in one transaction, for the releases a search found (`the_readings_of_the_releases_a_search_found_are_read_alone`).
+`set_extras_beside(copy, taken_off)` writes a record whose extras were set beside their show as `apply_correction` writes a correction, and moves each slot that names such an extra to the episode's own file in the same transaction.
+It writes nothing when an admin keeps one of the extras by then, or the record or the corrections row has changed (`an_extra_is_set_beside_with_its_slot_or_not_at_all`).
+`rename_files((id, info), names, corrected, renumbered)` stores a torrent's new listing and gives each of its files that `names` holds by its path the new path, in one transaction: in the record, the slots, a passed pick's slot files, the decisions to keep a file and the readings.
+`corrected` holds the new path of each correction to rename, by the path it names its file with.
+A correction it does not hold, written after the scan read them, takes the path `names` gives.
+The readings of the files in `renumbered` are dropped in the same transaction (`a_new_file_list_takes_a_late_correction_and_drops_what_was_read_by_the_old_numbers`).
+Of two decisions or two readings that then name one file the newer stays, and a row that does not decode stays as it is.
 `name_languages_as_listed(hash, info)` names a release's files in both tables as a debrid account's listing names them, matching each by its path, else by its name and size (`torrents::pair_with_listing`).
 It needs no record of the release (`a_move_renames_readings_and_kept_files_by_name_and_size`), and moves a decision whole, with its keeper, its `ended_for` and its `slots` (`a_move_keeps_the_slots_a_keep_ended_for`).
 When rows at two paths name one listed file, the one with the newer `at` stays, at the listed path, and the other is deleted (`the_edges_of_a_renaming`).

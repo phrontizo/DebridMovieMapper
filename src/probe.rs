@@ -33,13 +33,27 @@ pub struct Track {
     /// Express, so a name that says one of the two does not speak of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_dts: bool,
+    /// A sound track that an MKV says is a commentary, by its flag or its name. It is no sound of
+    /// the film ([`Self::is_sound`]). Never set on every sound track of a file, nor on a subtitle
+    /// track. A reading from before DMM read it leaves it out (`languages::Reading::commentary_read`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commentary: bool,
 }
 
 impl Track {
+    /// Whether this is a sound track to watch the film by, and so one that its languages, its
+    /// points and "Never" go by. A commentary is not.
+    pub fn is_sound(&self) -> bool {
+        self.kind == TrackKind::Audio && !self.commentary
+    }
+
     /// Whether `other` is a track of the same kind in the same language, whatever the format and
-    /// the channels of either.
+    /// the channels of either. A commentary and a sound of the film are two kinds.
     pub fn same_language(&self, other: &Track) -> bool {
-        self.kind == other.kind && self.language == other.language && self.assumed == other.assumed
+        self.kind == other.kind
+            && self.commentary == other.commentary
+            && self.language == other.language
+            && self.assumed == other.assumed
     }
 }
 
@@ -494,15 +508,15 @@ enum LangCheck {
     Inconclusive,
 }
 
-/// Does the requirement "any of the languages in `wants`" hold for tracks of `kind`?
+/// Does the requirement "any of the languages in `wants`" hold for `tracks`, those of one kind?
 /// - `Pass`: a track is tagged with one of `wants`.
-/// - `Inconclusive`: a track of that kind carries no determinable language (it *could* be wanted);
+/// - `Inconclusive`: a track carries no determinable language (it *could* be wanted);
 ///   we only have positive evidence when a language is actually tagged, so don't reject.
-/// - `Fail`: every track of that kind is tagged with a language outside `wants`, or there are none —
+/// - `Fail`: every track is tagged with a language outside `wants`, or there are none —
 ///   i.e. every wanted language is positively absent.
-fn check_lang(tracks: &[Track], kind: TrackKind, wants: &[String]) -> LangCheck {
+fn check_lang<'a>(tracks: impl Iterator<Item = &'a Track>, wants: &[String]) -> LangCheck {
     let mut has_untagged = false;
-    for t in tracks.iter().filter(|t| t.kind == kind) {
+    for t in tracks {
         match &t.language {
             Some(l) if wants.iter().any(|w| lang_eq(l, w)) => return LangCheck::Pass,
             Some(_) => {}
@@ -538,7 +552,8 @@ pub(crate) fn wanted_sound(req: &LangReq) -> Option<Vec<String>> {
 /// absent). Untagged tracks (no language metadata) are inconclusive — not a failure — so a
 /// correct-but-untagged release isn't wrongly rejected. This deliberately also accepts a
 /// non-matching *tagged* track when an untagged track is present alongside it (the untagged one
-/// could be the wanted language). Note: MKV tracks that OMIT both the Language and LanguageBCP47
+/// could be the wanted language). A commentary is no sound to pass or fail by
+/// ([`Track::is_sound`]). Note: MKV tracks that OMIT both the Language and LanguageBCP47
 /// elements are pre-resolved to `eng` by the parser (Matroska's spec default); an MKV track tagged
 /// `und`/empty (undetermined) or an MP4 untagged track resolves to `language: None` and reaches the
 /// inconclusive branch.
@@ -547,13 +562,14 @@ pub fn verify(tracks: &[Track], req: &LangReq) -> Verify {
         return Verify::Inconclusive;
     }
     if let Some(want_audio) = wanted_sound(req) {
-        if let LangCheck::Fail = check_lang(tracks, TrackKind::Audio, &want_audio) {
+        let sounds = tracks.iter().filter(|t| t.is_sound());
+        if let LangCheck::Fail = check_lang(sounds, &want_audio) {
             return Verify::FailAudio;
         }
     }
     if let SubReq::Lang(want) = &req.subtitle {
-        if let LangCheck::Fail = check_lang(tracks, TrackKind::Subtitle, std::slice::from_ref(want))
-        {
+        let subtitles = tracks.iter().filter(|t| t.kind == TrackKind::Subtitle);
+        if let LangCheck::Fail = check_lang(subtitles, std::slice::from_ref(want)) {
             return Verify::FailSubtitle;
         }
     }
@@ -700,6 +716,10 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
             tracks.push(track);
         }
         pos = end;
+    }
+    // A film is watched by one of its sound tracks, so they are not all commentaries.
+    if !tracks.iter().any(Track::is_sound) {
+        tracks.iter_mut().for_each(|track| track.commentary = false);
     }
     Ok(Probed {
         tracks,
@@ -978,6 +998,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
     // When present, the legacy Language element MUST be ignored (RFC 9559), so a track written with
     // LanguageBCP47 alone (`ru`) is not read as the `eng` default.
     let mut bcp47: Option<Option<String>> = None;
+    let (mut flagged, mut named) = (false, false);
     let mut pos = start;
     while pos < end {
         let id = read_ebml_id(buf, &mut pos)?;
@@ -1028,6 +1049,8 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
                         .filter(|s| !s.is_empty() && s != "und"),
                 );
             }
+            0x55AF => flagged = ebml_uint(&buf[pos..p_end]) == Ok(1),
+            0x536E => named = ebml_string(&buf[pos..p_end]).is_some_and(names_a_commentary),
             _ => {}
         }
         pos = p_end;
@@ -1051,7 +1074,14 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        commentary: kind == TrackKind::Audio && (flagged || named),
     })
+}
+
+/// Whether the name of a sound track holds the word "commentary", in any case.
+fn names_a_commentary(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("commentary"))
 }
 
 // --- MP4 (ISO-BMFF) parser ---
@@ -1503,6 +1533,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        commentary: false,
     })
 }
 
@@ -3940,6 +3971,106 @@ mod tests {
         }
     }
 
+    /// The type of a track, its language, its name and the value of the flag that says it is a
+    /// commentary.
+    type NamedTrack<'a> = (u8, &'a str, Option<&'a [u8]>, Option<&'a [u8]>);
+
+    /// An MKV with these tracks.
+    fn mkv_with_named(tracks: &[NamedTrack<'_>]) -> Vec<u8> {
+        let entries: Vec<u8> = tracks
+            .iter()
+            .flat_map(|(kind, language, name, flag)| {
+                let mut entry = ebml_elem(0x83, &[*kind]);
+                entry.extend(name.map_or(vec![], |name| ebml_elem(0x536E, name)));
+                entry.extend(flag.map_or(vec![], |flag| ebml_elem(0x55AF, flag)));
+                entry.extend(ebml_elem(0x22B59C, language.as_bytes()));
+                ebml_elem(0xAE, &entry)
+            })
+            .collect();
+        let mut file = ebml_elem(0x1A45DFA3, &[]);
+        file.extend(ebml_elem(0x18538067, &ebml_elem(0x1654AE6B, &entries)));
+        file
+    }
+
+    /// Which tracks of an MKV are a commentary, by [`mkv_with_named`]. Each language stays as read.
+    fn commentaries(tracks: &[NamedTrack<'_>]) -> Vec<bool> {
+        let probed = parse_mkv_tracks(&mkv_with_named(tracks)).expect("parse");
+        for (track, (_, language, ..)) in probed.tracks.iter().zip(tracks) {
+            assert_eq!(track.language.as_deref(), Some(*language), "{tracks:?}");
+        }
+        probed.tracks.iter().map(|t| t.commentary).collect()
+    }
+
+    #[test]
+    fn an_mkv_says_which_sound_is_a_commentary() {
+        const SOUND: u8 = 2;
+        const SUBTITLE: u8 = 17;
+        let film = (SOUND, "eng", None, None);
+        for (name, flag, is_one) in [
+            (None, None, false),
+            (None, Some(&[1][..]), true),
+            (None, Some(&[0, 1]), true),
+            (None, Some(&[0]), false),
+            (None, Some(&[]), false),
+            // A flag of nine bytes is broken, and says nothing.
+            (None, Some(&[0, 0, 0, 0, 0, 0, 0, 0, 1]), false),
+            (Some("Commentary"), None, true),
+            (Some("Commentary\0"), None, true),
+            (Some("Director's COMMENTARY (stereo)"), None, true),
+            (Some("Audio_commentary_2"), Some(&[0]), true),
+            (Some("Commentaryless"), None, false),
+            (Some("Commentaries"), None, false),
+            (Some("Surround 5.1"), None, false),
+            (Some("Surround 5.1"), Some(&[1]), true),
+            (Some(""), None, false),
+        ] {
+            let other = (SOUND, "eng", name.map(str::as_bytes), flag);
+            let read = commentaries(&[film, other]);
+            assert_eq!(read, [false, is_one], "{name:?} {flag:?}");
+        }
+        // A name that is no text says nothing.
+        let broken = (SOUND, "eng", Some(&b"Commentary \xE9"[..]), None);
+        assert_eq!(commentaries(&[film, broken]), [false, false]);
+
+        // The subtitles of a commentary are no matter of this, and make no sound track the only one.
+        let named = Some(&b"Commentary"[..]);
+        let subtitles = (SUBTITLE, "eng", named, Some(&[1][..]));
+        assert_eq!(commentaries(&[film, subtitles]), [false, false]);
+        let commentary = (SOUND, "rus", named, None);
+        let read = commentaries(&[commentary, film, subtitles]);
+        assert_eq!(read, [true, false, false]);
+    }
+
+    /// A file has sound to watch it by, so where every sound track says it is a commentary none is
+    /// taken as one.
+    #[test]
+    fn a_file_of_commentaries_alone_has_none() {
+        let named = |language| (2, language, Some(&b"Commentary"[..]), None);
+        let flagged = (2, "rus", None, Some(&[1][..]));
+        let subtitles = (17, "eng", None, None);
+        assert_eq!(commentaries(&[named("eng")]), [false]);
+        assert_eq!(commentaries(&[named("eng"), subtitles]), [false, false]);
+        assert_eq!(commentaries(&[flagged, named("eng")]), [false, false]);
+    }
+
+    /// The check of a fetch goes by the sound of the film: a dub does not pass by its English
+    /// commentary.
+    #[test]
+    fn a_commentary_passes_no_check() {
+        let commentary = (2, "eng", None, Some(&[1][..]));
+        let subtitles = (17, "eng", None, None);
+        for (film, verdict) in [("rus", Verify::FailAudio), ("eng", Verify::Pass)] {
+            let film = (2, film, None, None);
+            let file = mkv_with_named(&[commentary, film, subtitles]);
+            let tracks = parse_mkv_tracks(&file).expect("parse").tracks;
+            let req = LangReq {
+                subtitle: SubReq::Lang("en".into()),
+                ..original("en")
+            };
+            assert_eq!(verify(&tracks, &req), verdict, "{film:?}");
+        }
+    }
+
     /// A reading of the build before holds tracks with neither, which decode, and what this build
     /// writes holds what that build looks for under the same names.
     #[test]
@@ -3960,6 +4091,15 @@ mod tests {
         );
         let read: Track = serde_json::from_str(&json).unwrap();
         assert_eq!(read, with_its_sound);
+
+        let commentary = Track {
+            commentary: true,
+            ..serde_json::from_str(before).unwrap()
+        };
+        let json = serde_json::to_string(&commentary).unwrap();
+        let written = r#"{"kind":"Audio","language":"jpn","assumed":false,"commentary":true}"#;
+        assert_eq!(json, written);
+        assert_eq!(serde_json::from_str::<Track>(&json).unwrap(), commentary);
     }
 
     /// The higher of what the width and the height stand for: a wide film is stored without its

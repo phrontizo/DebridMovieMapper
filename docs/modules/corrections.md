@@ -23,6 +23,7 @@ Real-Debrid lists a torrent's files without the torrent's own folder and TorBox 
 The pairing is `torrents::pair_with_listing`, the one that names a record's files as another service lists them (`torrents.md`): the closest pairs first, and each listed file to one correction at most.
 So two files of one name and size in two seasons' folders each keep their own correction, whatever order the listing gives them in (`two_files_of_one_name_and_size_each_keep_their_own_correction`).
 A file of another name or another size has no correction; a file listed under another name at the same size is not found.
+When TorBox renames a torrent's files, the scan gives a correction the new path of its file, which it can tell by the whole list (`tasks.md`, `Store::rename_files`).
 `placing::place_torrent` places each file `by_listed_path` pairs as its correction says, before it reads any name (rule 6, `placing.md`).
 The scan's tree build takes the files it pairs as the corrected ones, which the tree names by their placement (rule 14, `tasks::corrected_files`, `vfs.md`).
 

@@ -19,6 +19,7 @@ An admin sets them on the Settings page (`ui.md`).
 | `Channels` | `SevenOne` (or more), `FiveOne`, `Stereo`, `Mono` |
 
 `Sound` and `Channels` are those of one sound track of the file, which `languages::counted_track` picks (rule 38, `languages.md`), or what the names say until the file is read.
+A commentary is never that track, so it has no points and no "Never".
 `Channels::of` gives the kind of a count of channels, with the one for low sounds counted: eight or more are `SevenOne`, six and seven `FiveOne`, two to five `Stereo` (rule 35, `a_channel_count_is_of_the_kind_it_reaches`).
 
 The derived order of each enum is this one, so of two resolutions the higher is the `min`.

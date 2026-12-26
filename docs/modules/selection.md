@@ -118,6 +118,10 @@ A slot whose title has no other copy is skipped before any file lookup, unless i
 Every other candidate file is ranked by what its path shows, however low its recorded quality ranks: `served_quality` never gives a higher resolution or source than it is given, but an admin can have given the lower one more points (`a_file_that_shows_less_than_its_pack_takes_a_slot_when_the_points_say_so`).
 A candidate's files are indexed once per plan, on its first lookup (`FileIndex`: a film's copy, or a show's files per first placed episode and its largest per later one, among the files the listing shows), so a pack offered for many slots is not looked through again for each one.
 The ranks are compared by `points::takes_slot` (`points.md`), which holds the exception above.
+No slot moves onto a copy whose files the debrid service has lost, and one that names such a copy stays where it is, so a pick keeps its mark and the slot's own choice serves again when the files come back.
+Meanwhile `stand_in_for_lost` gives the tree's build another copy for the slot, and writes nothing: the one `plan_missing_film_slots` or `plan_missing_episode_slots` would give the film or episode a slot on among the whole torrents (`the_best_whole_copy_stands_in_for_a_lost_one_and_its_slot_stays`).
+It waits neither for an idle library nor for the day after a changed setting, since only what the tree shows changes.
+Where the planners give none, as with one whole copy, or with none that may take a slot, the tree itself shows a whole copy before the lost one (`vfs.md`).
 `CopyOrder` puts the copies of a title in order for the pages, and moves nothing: the card names the first one's quality and the title's page lists them all (`ui.md`).
 A film's first copy is the one the library plays: the one its slot names, or, with no slot or a slot on a torrent no longer there or that does not hold the film any more, the largest one, as the VFS chooses it.
 It is told from the torrents the tree serves (`servable_torrents`), so a copy the instant repair hides, or whose corrections row does not decode, is never named as the one that plays (`a_card_names_no_copy_the_repair_hides`).
@@ -141,6 +145,7 @@ Of two copies equal in all of that the first is the one of the earlier episode, 
 
 `episode_file` says which file a torrent serves an episode from, and every planner asks it (ruling 114 of the points plan): the slots, dedup, the upgrade pass and the screen that confirms a change of the points.
 So none judges a torrent by another file than the one its slot names or would name.
+`files_a_slot_can_name` gives every file it chooses from, each with whether it is still to be read, for that screen's count of unread files.
 
 - It is the file the slot names, when the slot names this torrent and a file placed on the episode.
 - Otherwise it is the file a slot would be given among those that carry the episode first, or among all when none does: a kept file, else one that is no dub by its path, then by the class of its languages, its `points::rank` and its size (`one_function_says_which_file_a_torrent_serves_an_episode_from`).

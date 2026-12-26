@@ -1701,8 +1701,8 @@ table.points .under p {
   font-size: var(--size-body);
 }
 
-/* The sentence that says a copy lost its episodes sits close under the copy's line, which it
-   explains. */
+/* The sentence that says a copy lost its episodes, or that the debrid service lost its files, sits
+   close under the copy's line, which it explains. */
 .holds li > .lost {
   flex-basis: 100%;
   margin: 0 0 var(--space-1);

@@ -23,13 +23,14 @@ use crate::turned_away::{Reason, Scope, TurnedAwayRow};
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, Notice, ADDING};
 use crate::ui::http::{media_code, page, read_form, redirect, safe_back, Form, MAX_FORM_BYTES};
 use crate::ui::model::{
-    a_set_of, copy_standing, is_on_its_way, is_poster_file, load_library, next_episode_text,
-    possessives, progress_text, reason_text, season_coming, short_date, Card, CardStatus,
-    CopyStanding, SeasonComing, Stage, UNKNOWN_TITLE,
+    a_set_of, copy_standing, episodes_fetched_again, is_poster_file, load_library,
+    next_episode_text, possessives, progress_text, reason_text, season_coming, short_date, Card,
+    CardStatus, CopyStanding, SeasonComing, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::pages::steps::{Steps, Words};
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
+use crate::unfinished::Shown;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use crate::watchlist::LeftReason;
@@ -59,6 +60,13 @@ const CHECKING: &str = "Checking what can be fetched…";
 /// What the availability line says beside its link when the check `app.js` makes fails (the small
 /// fault the follow-up files under finding 7). The script holds no sentence of its own.
 const CHECK_FAILED: &str = "DMM could not check. Try again.";
+
+/// The sentence under the line of a copy whose files the debrid service has lost, alone and where
+/// `observe` would have another copy fetched ([`lost_words`]). `observe` waits a day by default for
+/// the files to come back.
+const FILES_LOST: &str = "The debrid service no longer has its files.";
+const FILES_LOST_FETCHED_AGAIN: &str = "The debrid service no longer has its files. DMM fetches \
+     another copy if they do not come back.";
 
 /// What could be fetched for a title the library does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,9 +180,9 @@ impl AvailabilityChecks {
     }
 }
 
-/// Whether the library holds a copy of `title`, as its card counts one: a counting torrent holds
-/// it, and the copy is available or on its way ([`held_copies`]). A title whose only copies have
-/// left the account is checked as one with no copy.
+/// Whether the library holds a copy of `title`: a counting torrent holds it, and the torrent is
+/// still in the account ([`held_copies`]). A title whose only copies have left the account is
+/// checked as one with no copy.
 async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
     let present: HashSet<String> = app
         .store
@@ -187,21 +195,21 @@ async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
     !held_copies(
         &app.store.all_torrents().await,
         title,
-        |hash| unfinished.is_unfinished(hash),
+        |hash| unfinished.shown(hash),
         |hash| present.contains(hash),
     )
     .is_empty()
 }
 
-/// The copies of `title` the counting torrents of `records` hold that are available or on their
-/// way, by lowercased hash, as the title's card counts them ([`copy_standing`]): `unfinished` says
-/// by a copy's hash whether the last listing showed its torrent not complete, and `in_details`
-/// whether its torrent is among the stored details. A copy whose torrent has left the account
-/// ([`CopyStanding::Gone`]) is not among them.
+/// The copies of `title` the counting torrents of `records` hold that are in the account, by
+/// lowercased hash, judged by the standing the title's card counts them by ([`copy_standing`]):
+/// `shown` says by a copy's hash how the last listing showed its torrent, and `in_details` whether
+/// its torrent is among the stored details. A copy whose torrent has left the account
+/// ([`CopyStanding::Gone`]) is not among them; one whose files are lost is.
 fn held_copies(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
-    unfinished: impl Fn(&str) -> bool,
+    shown: impl Fn(&str) -> Shown,
     in_details: impl Fn(&str) -> bool,
 ) -> Vec<(String, TitleCopy)> {
     let kind = MediaKind::from(&title.0);
@@ -212,7 +220,7 @@ fn held_copies(
             rec.copy_of(kind, title.1).map(|copy| (hash, copy))
         })
         .filter(|(hash, copy)| {
-            copy_standing(copy.status, in_details(hash), unfinished(hash)) != CopyStanding::Gone
+            copy_standing(copy.status, in_details(hash), shown(hash)) != CopyStanding::Gone
         })
         .collect()
 }
@@ -1107,18 +1115,18 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
 /// of the torrent that holds it: what it holds and its quality; then "part of a set of 24 films"
 /// when the torrent holds more than one title (ruling 10 of the plan); then, once it is in
 /// (`Verified`), how the torrent came to hold it (rule 58), or, while it is on its way, that it is
-/// being fetched. A copy is on its way while its record is `Pending`, or when `unfinished`, the
-/// last listing the scan noted having shown its torrent not complete (rule 8 of the
-/// watchlist-fetch-states design). `progress` is the percentage the fetch engine's last scan saw
-/// it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in brackets
-/// while it is below 100: "being fetched (42%)". `name_of` names a title as its card does. How the
-/// copy came, or that it is being fetched, is the last part, so that an admin's page can say in
-/// its place how far a pick of the copy has got ([`HeldLine::text`]); the parts are joined by " · ".
+/// being fetched. `standing` is the copy's, as its title's card counts it; one whose files are lost
+/// is not on its way, and says how it came. `progress` is the percentage the fetch engine's last
+/// scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded down in
+/// brackets while it is below 100: "being fetched (42%)". `name_of` names a title as its card does.
+/// How the copy came, or that it is being fetched, is the last part, so that an admin's page can
+/// say in its place how far a pick of the copy has got ([`HeldLine::text`]); the parts are joined
+/// by " · ".
 fn copy_parts(
     title: &TitleKey,
     episodes: &[(u32, u32)],
     torrent: &TorrentRecord,
-    unfinished: bool,
+    standing: CopyStanding,
     progress: Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Vec<String> {
@@ -1141,7 +1149,7 @@ fn copy_parts(
     }
     // While the copy is coming in, "being fetched" says it, and "fetched for a list" would say
     // "fetched" again in another tense (fix round 1, P-M7).
-    let on_its_way = is_on_its_way(torrent.status, unfinished);
+    let on_its_way = standing == CopyStanding::OnItsWay;
     parts.push(match progress {
         Some(percent) if on_its_way && percent < 100.0 => {
             format!("being fetched ({}%)", percent.floor() as u32)
@@ -1184,10 +1192,10 @@ fn arrival(
 /// One line per copy of `title` the library holds, in `order`, the copy the library plays or the
 /// best one first, or `None` when it holds none. Each copy is a counting torrent of `records` that
 /// holds the title (`TorrentRecord::copy_of`), and a show copy holds the episodes its record
-/// supplies, as the episode monitor counts them (`tasks::group_owned`). `unfinished` says by a
-/// copy's hash whether the last listing showed its torrent not complete, and `in_details` whether
-/// its torrent is among the stored details: a copy whose torrent has left the account
-/// ([`CopyStanding::Gone`]) is not one the library holds, as its card counts it. `progress` gives a
+/// supplies, as the episode monitor counts them (`tasks::group_owned`). `shown` says by a copy's
+/// hash how the last listing showed its torrent, and `in_details` whether its torrent is among the
+/// stored details: a copy whose torrent has left the account has no line ([`held_copies`]), and one
+/// whose files are lost keeps its line, which [`lost_words`] adds to. `progress` gives a
 /// copy's download progress by its hash, and `name_of` names a title as its card does. Each line
 /// comes with its copy's hash, which only an admin's page turns into the address of the copy's
 /// page, and the episodes it supplies, and is given in its parts ([`copy_parts`]).
@@ -1195,13 +1203,13 @@ fn holds_lines(
     records: &[(String, TorrentRecord)],
     title: &TitleKey,
     order: &crate::selection::CopyOrder,
-    unfinished: impl Fn(&str) -> bool,
+    shown: impl Fn(&str) -> Shown,
     in_details: impl Fn(&str) -> bool,
     progress: impl Fn(&str) -> Option<f64>,
     name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Option<Vec<HeldLine>> {
     let kind = MediaKind::from(&title.0);
-    let owned = held_copies(records, title, &unfinished, in_details);
+    let owned = held_copies(records, title, &shown, &in_details);
     let groups = group_owned(&owned);
     let group = groups.get(title)?;
     let by_hash: HashMap<String, &TorrentRecord> = records
@@ -1221,13 +1229,13 @@ fn holds_lines(
             .into_iter()
             .map(|(c, rec)| {
                 let progress = progress(&c.hash);
-                let unfinished = unfinished(&c.hash);
+                let standing = copy_standing(rec.status, in_details(&c.hash), shown(&c.hash));
                 HeldLine {
-                    parts: copy_parts(title, &c.episodes, rec, unfinished, progress, &name_of),
+                    parts: copy_parts(title, &c.episodes, rec, standing, progress, &name_of),
                     hash: c.hash.clone(),
                     episodes: c.episodes.clone(),
                     progress,
-                    settled: !is_on_its_way(rec.status, unfinished),
+                    standing,
                     lost: kind == MediaKind::Series && rec.lost_its_episodes(title.1),
                 }
             })
@@ -1245,8 +1253,8 @@ struct HeldLine {
     parts: Vec<String>,
     /// Its download progress.
     progress: Option<f64>,
-    /// Whether the copy is in the library and no longer on its way.
-    settled: bool,
+    /// Where the copy stands, as the title's card counts it.
+    standing: CopyStanding,
     /// Whether the show's copy lost its episodes (`TorrentRecord::lost_its_episodes`): an admin's
     /// page says so in [`copy::LOST_ITS_EPISODES`] under its line, and a member's draws neither.
     lost: bool,
@@ -1260,7 +1268,8 @@ impl HeldLine {
     fn text(&self, picks: Option<&releases::Picks>, turned: &[&TurnedAwayRow]) -> String {
         let mut parts = self.parts.clone();
         if let Some(picks) = picks {
-            if let Some(words) = picks.on_its_way(&self.hash, self.progress, self.settled) {
+            let settled = self.standing != CopyStanding::OnItsWay;
+            if let Some(words) = picks.on_its_way(&self.hash, self.progress, settled) {
                 parts.pop();
                 parts.push(words);
             } else if picks.is_live(&self.hash) {
@@ -1270,6 +1279,53 @@ impl HeldLine {
         }
         parts.join(" · ")
     }
+}
+
+/// The sentence under the line of each copy among `lines`, those of `title`, whose files the debrid
+/// service has lost, by the copy's hash. It says that DMM fetches another only where that would
+/// happen once `observe` gives the copy up: `searched_for`, the title is on a list and has an IMDb
+/// id; the engine would give the copy up (`AcquisitionEngine::replaces_when_lost`); and no other
+/// copy plays or comes in, for a show with one of the lost episodes at least that the episode
+/// monitor would fetch.
+async fn lost_words(
+    ctx: &Ctx,
+    lists: &ListSnapshot,
+    records: &[(String, TorrentRecord)],
+    title: &TitleKey,
+    lines: &[HeldLine],
+    searched_for: bool,
+) -> HashMap<String, &'static str> {
+    let mut words = HashMap::new();
+    let supplied = || lines.iter().filter(|line| line.standing.counts());
+    for line in lines.iter().filter(|l| l.standing == CopyStanding::Lost) {
+        let given_up = records.iter().any(|(hash, rec)| {
+            hash.eq_ignore_ascii_case(&line.hash) && ctx.app.engine.replaces_when_lost(rec)
+        });
+        let another = match title.0 {
+            _ if !searched_for || !given_up => false,
+            MediaType::Movie => supplied().next().is_none(),
+            MediaType::Show => {
+                let held: HashSet<&(u32, u32)> = supplied().flat_map(|l| &l.episodes).collect();
+                let missing = line.episodes.iter().filter(|e| !held.contains(e));
+                let missing: Vec<(u32, u32)> = missing.copied().collect();
+                let store = &ctx.app.store;
+                match episodes_fetched_again(store, &lists.entries, title.1, &missing).await {
+                    Ok(fetched) => !fetched.is_empty(),
+                    Err(e) => {
+                        warn!("A title's page could not read who watched its lost episodes: {e}");
+                        false
+                    }
+                }
+            }
+        };
+        let said = if another {
+            FILES_LOST_FETCHED_AGAIN
+        } else {
+            FILES_LOST
+        };
+        words.insert(line.hash.clone(), said);
+    }
+    words
 }
 
 /// What of the copy `hash` its rows in `turned` mark as bad: "marked as bad" for the whole copy,
@@ -1385,7 +1441,7 @@ async fn show(
         &records,
         &title,
         library.copy_order(),
-        |hash| ctx.app.engine.unfinished().is_unfinished(hash),
+        |hash| ctx.app.engine.unfinished().shown(hash),
         |hash| library.in_details(hash),
         |hash| ctx.app.engine.download_progress(hash),
         |key| library.name_of(key).map(str::to_string),
@@ -1535,6 +1591,13 @@ async fn show(
         && shown
             .as_ref()
             .is_some_and(|(status, _)| *status == CardStatus::Waiting);
+    let on_a_list =
+        |e: &crate::watchlist::ListEntry| (&e.media_type, e.tmdb_id) == (&title.0, title.1);
+    // A title an earlier run marked as one it cannot fetch says so above, so its copy promises none.
+    let searched_for =
+        has_imdb_id && !cannot_fetch && library.lists().entries.iter().any(on_a_list);
+    let lines = holds.as_deref().unwrap_or_default();
+    let files_lost = lost_words(ctx, library.lists(), &records, &title, lines, searched_for).await;
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
     let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
@@ -1716,11 +1779,17 @@ async fn show(
                                         } @else {
                                             (line)
                                         }
+                                        @if let Some(words) = files_lost.get(hash) {
+                                            p.lost { (words) }
+                                        }
                                     }
                                 }
                                 @for (i, (hash, line)) in lost_copies.iter().enumerate() {
                                     li {
                                         a href=(super::copy::copy_path(hash)) { (line) }
+                                        @if let Some(words) = files_lost.get(hash) {
+                                            p.lost { (words) }
+                                        }
                                         @if i + 1 == lost_copies.len() {
                                             p.lost {
                                                 @if lost_copies.len() == 1 {
@@ -4006,7 +4075,8 @@ mod tests {
                 plan.lists.retain(
                     |c| matches!(c, ListChange::Add(e) if ids.contains(&e.user_id.as_str())),
                 );
-                copy::sentences_for(&plan, &users, &HashMap::new(), &|_| None, Some(&sam.id))
+                let listings = HashMap::new();
+                copy::sentences_for(&plan, &users, &listings, None, &|_| None, Some(&sam.id))
             };
             let said = added_for(&[&sam.id]);
             assert!(
@@ -4047,8 +4117,9 @@ mod tests {
             second.from.2 = (1, 1);
             second.to.2 = (1, 6);
             episodes.plays.push(second);
-            let said =
-                copy::sentences_for(&episodes, &users, &HashMap::new(), &|_| None, Some(&sam.id));
+            let listings = HashMap::new();
+            let viewer = Some(sam.id.as_str());
+            let said = copy::sentences_for(&episodes, &users, &listings, None, &|_| None, viewer);
             assert!(
                 said.contains(
                     &"Your plays of 2 episodes of Breaking Bad (2008) move to other episodes of it."
@@ -4430,7 +4501,7 @@ mod tests {
                 &(MediaType::Movie, 1),
                 &[],
                 &torrent,
-                false,
+                copy_standing(status, true, Shown::Whole),
                 progress,
                 |_| None,
             )
@@ -4466,7 +4537,7 @@ mod tests {
                 &(MediaType::Movie, 1),
                 &[],
                 &torrent,
-                true,
+                copy_standing(OwnedStatus::Verified, true, Shown::Unfinished),
                 progress,
                 |_| None,
             )
@@ -4499,13 +4570,21 @@ mod tests {
 
     /// The line of a copy of the film `id` in `torrent`, with the names the set's films have.
     fn line_of(id: u64, torrent: &TorrentRecord) -> String {
-        let line = copy_parts(&(MediaType::Movie, id), &[], torrent, false, None, |key| {
-            torrent
-                .titles
-                .iter()
-                .find(|t| t.tmdb_id == key.1)
-                .map(|t| t.title.clone())
-        })
+        let standing = copy_standing(torrent.status, true, Shown::Whole);
+        let line = copy_parts(
+            &(MediaType::Movie, id),
+            &[],
+            torrent,
+            standing,
+            None,
+            |key| {
+                torrent
+                    .titles
+                    .iter()
+                    .find(|t| t.tmdb_id == key.1)
+                    .map(|t| t.title.clone())
+            },
+        )
         .join(" · ");
         crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
         line
@@ -4616,7 +4695,7 @@ mod tests {
                 &(MediaType::Show, 3),
                 &[(1, 1)],
                 &torrent,
-                false,
+                CopyStanding::Available,
                 None,
                 |_| None
             )
@@ -4718,6 +4797,287 @@ mod tests {
             vec!["Film · 1080p WEB · being fetched (42%)"]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// What a copy's line says under it once the debrid service has lost its files.
+    const FILES_LOST: &str = "The debrid service no longer has its files.";
+    /// What it goes on to say while DMM would fetch another copy.
+    const FETCHED_AGAIN: &str = "DMM fetches another copy if they do not come back.";
+
+    /// `hash` as the debrid service lists a finished torrent whose files it has lost.
+    fn lost_torrent(hash: &str) -> crate::rd_client::Torrent {
+        crate::rd_client::Torrent {
+            lost: true,
+            ..whole_torrent(hash)
+        }
+    }
+
+    /// `hash` as the debrid service lists a finished torrent.
+    fn whole_torrent(hash: &str) -> crate::rd_client::Torrent {
+        crate::rd_client::Torrent {
+            id: format!("tid-{hash}"),
+            hash: hash.into(),
+            status: "downloaded".into(),
+            progress: 100.0,
+            ..Default::default()
+        }
+    }
+
+    /// The status line of the page `body`.
+    fn status_of_page(body: &str) -> &str {
+        body.split(r#"<p class="status">"#)
+            .nth(1)
+            .and_then(|s| s.split("</p>").next())
+            .unwrap_or_else(|| panic!("no status line in {body}"))
+    }
+
+    /// What differs between the films of [`a_lost_film_says_so_and_whether_dmm_fetches_another`].
+    #[derive(Clone, Copy)]
+    struct LostFilm {
+        listed: bool,
+        imdb_id: &'static str,
+        fetching: bool,
+        /// How many other torrents of the account are lost with it.
+        others_lost: usize,
+        /// Whether the library holds a second copy, which plays.
+        a_second_copy: bool,
+        /// Whether a run marked the film as one with no IMDb id.
+        marked: bool,
+        status: OwnedStatus,
+    }
+
+    /// The page of a film whose copy the debrid service has lost.
+    async fn page_of_a_lost_film(film: LostFilm) -> String {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let record = TitleRecord {
+            title: "Alpha".into(),
+            imdb_id: Some(film.imdb_id.to_string()).filter(|id| !id.is_empty()),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        r.store
+            .put_title(MediaType::Movie, 1, record)
+            .await
+            .unwrap();
+        let mut rec = copy(
+            (MediaType::Movie, 1),
+            film.status,
+            Origin::Fetched,
+            Some((1080, 3_000)),
+            vec![],
+        );
+        rec.request.imdb_id = film.imdb_id.into();
+        r.store.put_owned(hash(11), rec.clone()).await.unwrap();
+        let mut listing = vec![lost_torrent(&hash(11))];
+        listing.extend((0..film.others_lost).map(|n| lost_torrent(&format!("other-{n}"))));
+        if film.a_second_copy {
+            rec.quality = None;
+            r.store.put_owned(hash(12), rec).await.unwrap();
+            let held = crate::ui::model::test_support::info(&hash(12), "Alpha.mkv");
+            r.store
+                .put_infos(vec![(format!("tid-{}", hash(12)), held)])
+                .await
+                .unwrap();
+            listing.push(whole_torrent(&hash(12)));
+        }
+        if film.listed {
+            let title = (MediaType::Movie, 1);
+            listed(&r.store, &r.sam, title, EntryOrigin::Ui, 100).await;
+        }
+        r.app.engine.set_fetching_enabled(film.fetching);
+        let now = crate::now_unix_secs();
+        r.app.engine.unfinished().note_listing(&listing, now);
+        if film.marked {
+            let slot = crate::store::movie_slot(1);
+            r.store.record_no_imdb_id(slot, now).await.unwrap();
+        }
+        // `observe` is what counts the lost; it would also check a copy still being checked.
+        if film.others_lost > 0 {
+            r.app.engine.observe(&listing).await;
+        }
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        reads_as_a_page_should(&body);
+        assert!(!body.contains("being fetched"), "{body}");
+        body
+    }
+
+    /// A copy whose files the debrid service has lost is not coming in: its line says how it came
+    /// to the library, and a sentence under it that its files are gone. The page says another copy
+    /// is fetched only where `observe` would have one fetched: for a listed film with an IMDb id,
+    /// with fetches on, few enough copies lost at once and no other copy to play. The film's state is
+    /// that of a film with no copy, or, beside a copy that plays, a plain listed one.
+    #[tokio::test]
+    async fn a_lost_film_says_so_and_whether_dmm_fetches_another() {
+        const FILM: LostFilm = LostFilm {
+            listed: true,
+            imdb_id: "tt0000001",
+            fetching: true,
+            others_lost: 0,
+            a_second_copy: false,
+            marked: false,
+            status: OwnedStatus::Verified,
+        };
+        let waiting = "On your list, waiting to be fetched";
+        for (case, film, state, again) in [
+            ("listed", FILM, waiting, true),
+            (
+                "marked as one with no IMDb id by an earlier run",
+                LostFilm {
+                    marked: true,
+                    ..FILM
+                },
+                "On your list, cannot be fetched: its details are incomplete",
+                false,
+            ),
+            (
+                "still being checked",
+                LostFilm {
+                    status: OwnedStatus::Pending,
+                    ..FILM
+                },
+                waiting,
+                true,
+            ),
+            (
+                "on no list",
+                LostFilm {
+                    listed: false,
+                    ..FILM
+                },
+                "Not in the library",
+                false,
+            ),
+            (
+                "with no IMDb id",
+                LostFilm {
+                    imdb_id: "",
+                    ..FILM
+                },
+                "On your list, cannot be fetched: its details are incomplete",
+                false,
+            ),
+            (
+                "with fetches off",
+                LostFilm {
+                    fetching: false,
+                    ..FILM
+                },
+                waiting,
+                false,
+            ),
+            (
+                "lost with many others",
+                LostFilm {
+                    others_lost: 9,
+                    ..FILM
+                },
+                waiting,
+                false,
+            ),
+            (
+                "beside a copy that plays",
+                LostFilm {
+                    a_second_copy: true,
+                    ..FILM
+                },
+                "On your list",
+                false,
+            ),
+        ] {
+            let body = page_of_a_lost_film(film).await;
+            assert_eq!(status_of_page(&body), state, "{case}");
+            let says = if again {
+                format!("{FILES_LOST} {FETCHED_AGAIN}")
+            } else {
+                FILES_LOST.to_string()
+            };
+            let line =
+                format!(r#"Film · 1080p WEB · fetched for a list<p class="lost">{says}</p>"#);
+            let lines = items(&body, "holds");
+            assert!(lines.contains(&line.as_str()), "{case}: {lines:?}");
+            assert_eq!(body.matches(FILES_LOST).count(), 1, "{case}: {body}");
+        }
+    }
+
+    /// A lost pack says so as a lost film does. Another copy is promised only for an episode the
+    /// episode monitor would fetch: none for a pack every lister has watched, and none for one whose
+    /// episodes another copy holds. An admin's line still leads to the copy's page.
+    #[tokio::test]
+    async fn a_lost_pack_is_fetched_again_only_for_episodes_that_are_wanted() {
+        for (case, watched, held_elsewhere, again) in [
+            ("nothing watched", vec![], vec![], true),
+            ("one of two watched", vec![(1, 1)], vec![], true),
+            ("all watched", vec![(1, 1), (1, 2)], vec![], false),
+            ("all held elsewhere", vec![], vec![(1, 1), (1, 2)], false),
+            ("the rest watched", vec![(1, 1)], vec![(1, 2)], false),
+        ] {
+            let r = rig(Arc::new(MockScraper::default())).await;
+            known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+            let show = (MediaType::Show, 2);
+            let pack = |episodes: Vec<(u32, u32)>, quality| {
+                let mut rec = copy(
+                    show.clone(),
+                    OwnedStatus::Verified,
+                    Origin::AddedDirectly,
+                    quality,
+                    episodes,
+                );
+                rec.request.imdb_id = "tt0000002".into();
+                rec
+            };
+            let lost = pack(vec![(1, 1), (1, 2)], Some((1080, 3_000)));
+            r.store.put_owned(hash(11), lost).await.unwrap();
+            let mut listing = vec![lost_torrent(&hash(11))];
+            if !held_elsewhere.is_empty() {
+                let other = pack(held_elsewhere, None);
+                r.store.put_owned(hash(12), other).await.unwrap();
+                let held = crate::ui::model::test_support::info(&hash(12), "Bravo.mkv");
+                r.store
+                    .put_infos(vec![(format!("tid-{}", hash(12)), held)])
+                    .await
+                    .unwrap();
+                listing.push(whole_torrent(&hash(12)));
+            }
+            listed(&r.store, &r.sam, show.clone(), EntryOrigin::Ui, 100).await;
+            let played = watched
+                .into_iter()
+                .map(|(season, episode)| WatchUpdate {
+                    media_type: MediaType::Show,
+                    tmdb_id: 2,
+                    item: ItemWatch {
+                        season,
+                        episode,
+                        played: true,
+                        position_secs: 0,
+                        last_played_at: Some(1_000),
+                    },
+                })
+                .collect();
+            r.store.merge_watch(r.sam.id.clone(), played).await.unwrap();
+            let now = crate::now_unix_secs();
+            r.app.engine.unfinished().note_listing(&listing, now);
+
+            let ada = person(&r.store, "Ada", Role::Admin).await;
+            let admin = session(&r.store, &ada).await;
+            let says = if again {
+                format!("{FILES_LOST} {FETCHED_AGAIN}")
+            } else {
+                FILES_LOST.to_string()
+            };
+            let words = "2 episodes, season 1 · 1080p WEB · added directly";
+            let path = crate::ui::pages::copy::copy_path(&hash(11));
+            let (_, body) = r.page("/ui/title/s/2").await;
+            let line = format!(r#"{words}<p class="lost">{says}</p>"#);
+            let lines = items(&body, "holds");
+            assert!(lines.contains(&line.as_str()), "{case}: {lines:?}");
+            let resp = r.get_as(&admin, "/ui/title/s/2").await;
+            let body = body_text(resp).await;
+            let line = format!(r#"<a href="{path}">{words}</a><p class="lost">{says}</p>"#);
+            let lines = items(&body, "holds");
+            assert!(lines.contains(&line.as_str()), "{case}: {lines:?}");
+        }
     }
 
     /// The page of the title `title`, held in a set the debrid service lists under `hash`, whose

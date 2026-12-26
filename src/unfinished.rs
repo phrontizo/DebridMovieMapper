@@ -52,6 +52,21 @@ struct Seen {
     since: Option<u64>,
     /// The id the debrid service listed it under; empty for a restored time stored without one.
     torrent_id: String,
+    /// Whether it is finished and its files are lost ([`Torrent::lost`]). Not stored, so a restored
+    /// time says it is not.
+    lost: bool,
+}
+
+/// How the last listing noted showed a torrent, for the pages ([`Unfinished::shown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Complete, or not listed at all.
+    Whole,
+    /// Not complete, stuck or moving. A restored time counts as such a listing until the first
+    /// listing is noted.
+    Unfinished,
+    /// Finished, with its files lost at the debrid service.
+    Lost,
 }
 
 /// The unfinished torrents of the last listing noted, by lowercased hash, with since when each has
@@ -59,6 +74,8 @@ struct Seen {
 #[derive(Debug, Default)]
 pub struct Unfinished {
     seen: std::sync::Mutex<HashMap<String, Seen>>,
+    /// The ids of the torrents that listing showed lost ([`Torrent::lost`]).
+    lost: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Changes whose write to the `stuck_since` table failed, to be written again.
     unwritten: std::sync::Mutex<Vec<StuckChange>>,
 }
@@ -86,6 +103,7 @@ impl Unfinished {
                     progress: s.progress,
                     since: Some(s.since),
                     torrent_id: s.torrent_id,
+                    lost: false,
                 },
             );
         }
@@ -107,15 +125,20 @@ impl Unfinished {
     /// progress, not stuck when either is moving or paused, and the same torrent as before when
     /// either has the id it had.
     pub(crate) fn note_listing(&self, torrents: &[Torrent], now: u64) -> Vec<StuckChange> {
+        *self.lost() = (torrents.iter().filter(|t| t.lost))
+            .map(|t| t.id.clone())
+            .collect();
         let mut listed: Vec<(String, Listed)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for t in torrents.iter().filter(|t| !t.hash.is_empty()) {
             let hash = t.hash.to_ascii_lowercase();
             let not_stuck = figures_moving(t) || paused(&t.status);
+            let lost = t.status == COMPLETE && t.lost;
             let complete = t.status == COMPLETE && !t.lost;
             match index.get(&hash) {
                 Some(&i) => {
                     let l = &mut listed[i].1;
+                    l.lost &= lost;
                     l.progress = l.progress.max(t.progress);
                     l.not_stuck |= not_stuck;
                     l.complete |= complete;
@@ -129,6 +152,7 @@ impl Unfinished {
                             progress: t.progress,
                             not_stuck,
                             complete,
+                            lost,
                             ids: vec![t.id.clone()],
                         },
                     ));
@@ -171,6 +195,7 @@ impl Unfinished {
                         progress: l.progress,
                         since: None,
                         torrent_id,
+                        lost: l.lost,
                     },
                 );
                 continue;
@@ -188,6 +213,7 @@ impl Unfinished {
                     progress: l.progress,
                     since: Some(since),
                     torrent_id: torrent_id.clone(),
+                    lost: l.lost,
                 },
             );
             // A run that goes on is stored already, unless it was stored with no id.
@@ -213,10 +239,32 @@ impl Unfinished {
             .and_then(|s| s.since)
     }
 
-    /// Whether the last listing noted showed the torrent `hash` not complete, stuck or moving. A
-    /// restored time counts as such a listing until the first listing is noted.
+    /// How the last listing noted showed the torrent `hash`.
+    pub(crate) fn shown(&self, hash: &str) -> Shown {
+        match self.seen().get(hash.to_ascii_lowercase().as_str()) {
+            None => Shown::Whole,
+            Some(seen) if seen.lost => Shown::Lost,
+            Some(_) => Shown::Unfinished,
+        }
+    }
+
+    /// Test only: whether the last listing noted showed the torrent `hash` not complete, a lost one
+    /// included.
+    #[cfg(test)]
     pub(crate) fn is_unfinished(&self, hash: &str) -> bool {
-        self.seen().contains_key(hash.to_ascii_lowercase().as_str())
+        self.shown(hash) != Shown::Whole
+    }
+
+    /// The ids of the torrents whose files the debrid service has lost, by the last listing noted;
+    /// none until one is.
+    pub(crate) fn lost_ids(&self) -> std::collections::HashSet<String> {
+        self.lost().clone()
+    }
+
+    fn lost(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Keep `changes`, whose write failed, behind any changes already kept, to be written again
@@ -252,6 +300,7 @@ impl Unfinished {
     /// account.
     pub(crate) fn clear(&self) {
         self.seen().clear();
+        self.lost().clear();
         self.unwritten().clear();
     }
 }
@@ -262,6 +311,8 @@ struct Listed {
     /// Whether a torrent of the hash is moving by its figures, or paused.
     not_stuck: bool,
     complete: bool,
+    /// Whether every torrent of the hash is finished and lost.
+    lost: bool,
     /// The ids the listing shows the hash under, in the listing's order.
     ids: Vec<String>,
 }
@@ -411,6 +462,23 @@ mod tests {
         assert_eq!(u.stuck_since("a"), Some(1000));
     }
 
+    #[test]
+    fn the_lost_torrents_are_those_of_the_last_listing() {
+        let unfinished = Unfinished::new();
+        let mut torrent = t("a", "downloaded", 100.0, None, None);
+        assert!(unfinished.lost_ids().is_empty());
+        torrent.lost = true;
+        unfinished.note_listing(std::slice::from_ref(&torrent), 1);
+        assert_eq!(unfinished.lost_ids(), ["id-a".to_string()].into());
+        torrent.lost = false;
+        unfinished.note_listing(std::slice::from_ref(&torrent), 2);
+        assert!(unfinished.lost_ids().is_empty());
+        torrent.lost = true;
+        unfinished.note_listing(&[torrent], 3);
+        unfinished.clear();
+        assert!(unfinished.lost_ids().is_empty());
+    }
+
     /// A finished torrent whose files the debrid service has lost is stuck from the first listing
     /// that says so, and no longer once they are back.
     #[test]
@@ -430,6 +498,31 @@ mod tests {
         assert_eq!(u.stuck_since("a"), Some(2000));
         assert_eq!(u.note_listing(&[whole], 90_060), vec![Remove("a".into())]);
         assert_eq!(u.stuck_since("a"), None);
+    }
+
+    /// A lost torrent is told apart from one still arriving, unless another torrent of its hash is
+    /// arriving or whole. A restored time does not say which it was.
+    #[test]
+    fn a_lost_torrent_is_told_apart_from_an_unfinished_one() {
+        let u = Unfinished::new();
+        let whole = t("A", "downloaded", 100.0, Some(0), Some(0));
+        let lost = Torrent {
+            lost: true,
+            ..whole.clone()
+        };
+        let arriving = t("a", "downloading", 40.0, Some(2), Some(900));
+        for (listing, shown) in [
+            (vec![lost.clone()], Shown::Lost),
+            (vec![lost.clone(), lost.clone()], Shown::Lost),
+            (vec![lost.clone(), arriving.clone()], Shown::Unfinished),
+            (vec![arriving, lost.clone()], Shown::Unfinished),
+            (vec![lost, whole], Shown::Whole),
+            (vec![], Shown::Whole),
+        ] {
+            u.note_listing(&listing, 1000);
+            assert_eq!(u.shown("a"), shown, "{listing:?}");
+        }
+        assert_eq!(restored_at_1000().shown("a"), Shown::Unfinished);
     }
 
     #[test]

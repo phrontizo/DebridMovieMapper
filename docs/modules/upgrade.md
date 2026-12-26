@@ -1,6 +1,30 @@
-# `upgrade.rs`
+# `upgrade`
 
 Daily quality-upgrade + full-season consolidation engine (SP3).
+Its code is in the files of `src/upgrade/`:
+
+| File | Holds |
+|------|-------|
+| `mod.rs` | `UpgradeSkip`, and the names other modules use |
+| `pass.rs` | The pass: `run_upgrade_once`, `UpgradePass`, the order of the queue, the limits of a pass, and what is asked before each add (`may_stage`) |
+| `language_backfill.rs` | `LanguageBackfill`, the one-time fetch of a title's TMDB languages |
+| `copies.rs` | The copies of a title as the pass weighs them, their standing against the language settings, and which of them serves |
+| `checks.rs` | The checks of a staged release (`check_staged`, `check_staged_pack`) and `worth_the_swap` |
+| `library.rs` | `prunable_after_swap`, `LibraryNow` and `foresee`: what a swap may prune, and whether dedup would undo it |
+| `swap.rs` | `apply_upgrade`, the prunes behind a swap, and the roll-back of a staged copy |
+| `picks.rs` | `stage_pick`, `swap_in_pick`, and when a pick gives way (`give_to_a_better_copy`) |
+| `candidates.rs` | `rank_changes`, `rank_cached_pack_candidates`, and how a pack is told from a single |
+| `staging.rs` | Adding a release to be checked (`stage_and_await_cached`), and `sweep_staging_intents` |
+| `memory.rs` | What is remembered of releases between passes, for as long as the process runs |
+| `films.rs` | `try_upgrade_movie` |
+| `episodes.rs` | `try_upgrade_show`, and the upgrade of single episodes |
+| `packs.rs` | Splitting a pack into singles, and replacing one whole (`replace_pack`) |
+| `consolidation.rs` | Gathering a season's single episodes into a pack |
+
+The documentation and the comments of other modules write `upgrade::X` for an item of any of these files.
+Each file's tests are in `tests.rs` in the directory named after it, and what the tests of several files share is in `test_support.rs`.
+A log line's target names the file (`debridmoviemapper::upgrade::films`), and `RUST_LOG=debridmoviemapper::upgrade=debug` covers them all.
+
 A pass reads the configuration once, when it starts, and carries that snapshot to every step in an `UpgradePass`, which reads as the `AppState` it wraps except that its `config` is the snapshot.
 So the languages, the points, `UPGRADE_BUDGET_PER_TICK` and `UPGRADE_IDLE_SECS` stay as they were when the pass started, and the engine's `probe_file` and `audio_unchecked` are given the pass's prefs; a change made during the pass applies from the next one (`an_upgrade_pass_keeps_one_configuration_from_start_to_end`).
 A pass whose snapshot has the engine off (`UPGRADE_INTERVAL_SECS=0`) does nothing; the scheduler runs none while the engine is off (`scheduler.md`).
@@ -164,6 +188,7 @@ The title counts as visited, and the next pass looks at it again.
 A copy the same visit adopted is judged by what its check read (`judged_since`).
 While the points of the sound make a difference, a file read by a build that did not read the sound waits in the same way until it is read again, and with them at 0 nothing waits (rule 40, `a_copy_not_read_for_its_sound_waits_only_while_that_counts`).
 `Reading::is_read_for` decides it, here and for each file of a staged release: a pack whose files were read before is read again for its sound only while that counts (`a_pack_read_before_is_read_again_only_for_a_sound_that_counts`).
+Of a staged release `Reading::judges_a_staged_file` also asks that the reading hides no commentary (`languages.md`), whatever the points are, since the release is in no slot yet and no copy waits for the read.
 
 **A staged release is judged once more by its file** (rule 17 of the points design), at every staging site.
 Its check stores what it reads, and when the file then no longer improves on the copy it would replace, the release is deleted and not blacklisted (`worth_the_swap`, `a_staged_release_whose_file_scores_less_than_its_name_is_dropped`).
@@ -415,6 +440,7 @@ A file in no slot that fails has its reading stored and costs the pack nothing (
 When the scan gives such a file the slot of an episode it alone holds, the next visit searches for that file by itself, and nothing else changes.
 The first file in a slot has the title check as well.
 The visit of a show reads the stored readings once (`UpgradePass::readings_of`), and a file with a stored reading is judged by it and not read again, so a visit after one that was put off reads only the files left (`a_read_with_no_answer_defers_the_pack_and_the_next_visit_reads_only_what_is_missing`).
+A stored reading that may hide a commentary is not enough: its file is read once more, so a dub that had passed by its English commentary is deleted and blacklisted, and one that can no longer be read is remembered like any other pack (`a_staged_pack_does_not_pass_by_a_commentary_it_may_hide`).
 A reading is stored under the path the provider lists, which is the path the check looks up, on Real-Debrid and on TorBox alike (`a_pack_read_on_one_pass_is_not_read_again_on_the_next`).
 A file in a slot with the wrong sound or without the wanted subtitles deletes and blacklists the pack, and the old copies keep their slots (`a_pack_with_one_russian_file_is_not_taken`).
 A file in a slot whose tracks cannot be parsed, or that holds no track, deletes the pack without blacklisting it (`a_pack_with_one_file_that_cannot_be_parsed_is_deleted_and_not_blacklisted`, `a_pack_with_one_file_with_no_tracks_is_deleted_and_not_blacklisted`).
