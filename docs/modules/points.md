@@ -86,7 +86,7 @@ It says whether the new points alone rule its kind out, and whether its total fa
 ## Comparing two copies
 
 Dedup, the selection repoint, `observe`'s pack gate, the upgrade engine and the pages ask the functions of this module which of two copies is better.
-All of them read the six kinds through `QualitySummary::kinds`, so the size of the image counts wherever no name gives a resolution, for a "Never" on a resolution too (`the_size_of_the_image_counts_in_every_comparison`).
+All of them read the six kinds through `QualitySummary::kinds`, so the size of the image counts before the resolution a name gives, for a "Never" on a resolution too (`the_size_of_the_image_counts_in_every_comparison`).
 A test in `mapper.rs` (`only_points_compares_two_copies`) fails when a `source_tier` or a `resolution` is compared or used as the key of an order anywhere else, or the points of a copy are taken there.
 Only `release.rs`, which ranks search results, takes a total too, and `releases.rs` the points of each kind, which the release list shows.
 A copy's page shows those of a file and the kind of it that is ruled out, and takes them from `shown_parts`, which nothing else may call.

@@ -26,19 +26,27 @@ The suffix/tail fetch and the targeted trailing-`moov` read still require `206` 
 
 `probe_tracks`, `parse_mkv_tracks` and `parse_mp4_tracks` answer a `Probed`: the tracks and a `Video`, read from the same bytes with no request more (rule 14 of the points design).
 A `Video` has the codec, the picture and the size of the image, and leaves out what the container does not say.
-Only the container's own fields are read, and not the headers of the video stream, so a file that leaves them out is judged by its name.
+Only the container's own fields are read, but for the picture of HEVC, so a file that leaves them out is judged by its name.
 
 | | MKV | MP4 |
 |---|---|---|
 | Codec | `CodecID`: `V_MPEGH/ISO/HEVC`, `V_AV1`, `V_MPEG4/ISO/AVC`, and any other is `Another` | The first sample entry of `stsd`: `hvc1`, `hev1`, `dvh1` and `dvhe` are HEVC, `av01` and `dav1` AV1, `avc1` and `avc3` H.264, and any other is `Another` |
 | Size | `PixelWidth` and `PixelHeight` in `Video` | The width and height of the sample entry |
 | Transfer | `TransferCharacteristics` in `Video`'s `Colour` | A `colr` box of the type `nclx` |
+| Transfer of the stream | The parameter set in `CodecPrivate`, for HEVC whose container states no picture | The one in `hvcC`, likewise |
 | Dolby Vision | A `BlockAdditionMapping` of the type `dvcC` or `dvvC` | A `dvcC` or `dvvC` box |
 
 A Dolby Vision record decides the picture before the transfer does.
 The high four bits of its fifth byte say which other picture the file has: 0 is `DolbyVisionOnly`, and any other `DolbyVisionWithHdr10`, whatever that picture is.
 Without a record, transfer 16 is `Hdr10`, 18 is `Hlg`, and 1, 4 to 8, 11 and 13 to 15 are `Sdr`.
-Any other transfer, or none, says nothing (`an_mkv_says_its_codec_picture_and_size`, `an_mp4_does_too`).
+Any other transfer says nothing (`an_mkv_says_its_codec_picture_and_size`, `an_mp4_does_too`).
+
+Most MKVs state no transfer: 2,600 of the 3,159 files of the owner's library did not, and eight of those were HDR10 with nothing in their names.
+An HEVC stream states it for itself in its sequence parameter set, which both containers hold in the description of the track, so `probe/hevc.rs` reads it there, from the bytes that were fetched already (`a_stream_states_its_transfer_characteristics`).
+It stands near the end of the set, after parts that are there or not, so the whole set is gone through (`the_transfer_is_found_behind_every_optional_part`).
+A container that states a picture is believed before the stream (`a_file_has_the_picture_of_its_stream_where_the_container_states_none`).
+Where neither states a transfer the picture is `Sdr`, as a player shows it, and `Video::unstated` is set, since an old file can hold Dolby Vision that its container leaves out and its name gives (`languages.md`).
+The picture stays unknown for another codec, and for a file whose description holds no parameter set or one that cannot be read.
 HDR10+ is not in the part the probe reads, so such a file reads as `Hdr10`.
 
 A track that holds a still image, such as a cover, is not the video.
@@ -119,6 +127,7 @@ With the flag the format of the track is `DdPlusAtmos`.
 Without it the format stays `DdPlus` and `Track::plain_dd_plus` is set, so no name makes the track Atmos (`languages.md`).
 Neither is set, and a name counts as before, when the fetched bytes end before the first block, as behind fonts of several megabytes, when the track is compressed or encrypted, or when its frames cannot be read (`a_file_cut_before_its_sound_says_nothing_of_atmos`).
 None of these costs a track or its language.
+At most 64 tracks of a file are looked for (`dd_plus::MOST_TRACKS`), since each block is held against all of them.
 
 ### A commentary
 

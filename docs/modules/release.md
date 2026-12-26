@@ -96,7 +96,7 @@ The record keeps it, since a file of that release whose own name says WEB is `Do
 A record without it counts as one whose name mentions HDR, and the build before ignores it.
 `image_resolution`, `kinds_due` and `named_sound` are set only on the qualities `languages::Judged::as_judged` hands out, and are never stored (`a_stored_quality_may_lack_its_kinds_and_never_holds_what_is_read_for_a_pass`).
 On those qualities `sound` and `channels` are the ones of the track that counts (`languages.md`).
-`QualitySummary::kinds` gives the six kinds, with `image_resolution` where no name gives a resolution.
+`QualitySummary::kinds` gives the six kinds, with `image_resolution` before the resolution a name gives.
 Points are never stored.
 A quality is still written with a `score`, because the build before the points cannot read a record without one, and replaces copies by it (`a_quality_the_build_before_can_read_is_written` in `store.rs`).
 The number is the one that build works out from what the record holds: 1,000,000 for a ready release, the tier of its source, 100 for each line of its resolution and 5,000 for HEVC (ruling 32 of the points plan, `a_quality_is_written_with_the_score_the_build_before_gives_it`).

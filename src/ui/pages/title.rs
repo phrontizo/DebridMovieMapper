@@ -1230,6 +1230,7 @@ fn holds_lines(
             .map(|(c, rec)| {
                 let progress = progress(&c.hash);
                 let standing = copy_standing(rec.status, in_details(&c.hash), shown(&c.hash));
+                let rec = order.as_judged(&c.hash, rec);
                 HeldLine {
                     parts: copy_parts(title, &c.episodes, rec, standing, progress, &name_of),
                     hash: c.hash.clone(),
@@ -8646,7 +8647,7 @@ mod tests {
         /// and says so, whether it can be fetched or its file turned out to be of a kind marked
         /// "Never". One whose file says nothing of its codec or picture is scored by its name, and
         /// one whose file leaves out one of them says which its name alone gives, since that can be
-        /// the kind that rules it out. The line above the points says what they are counted from.
+        /// the kind that rules it out. One named 720p whose image is 1080p is 1080p. The line above the points says what they are counted from.
         #[tokio::test]
         async fn a_release_read_before_says_its_kinds_are_the_files() {
             use crate::points::{Codec, Picture};
@@ -8670,6 +8671,7 @@ mod tests {
                 picture,
                 width: 1920,
                 height: 1080,
+                ..Default::default()
             };
             read_before(
                 &r.store,
@@ -8729,13 +8731,13 @@ mod tests {
                 ),
                 (
                     names[5],
-                    "720p · BluRay · HEVC · HDR10 · 12 GB",
+                    "1080p · BluRay · HEVC · HDR10 · 12 GB",
                     [
-                        "720p +720",
+                        "1080p +1,080",
                         "BluRay +60",
                         "HEVC +15",
                         "HDR10 +0",
-                        "Points 795",
+                        "Points 1,155",
                     ],
                     vec![
                         "From the file itself, but its codec from its name only.",

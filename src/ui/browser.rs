@@ -2090,6 +2090,7 @@ async fn hold_marked_bad(app: &AppState, alex: &UserRecord, james: &UserRecord, 
                 picture: Some(picture),
                 width: 1920,
                 height: 1080,
+                ..Default::default()
             },
         };
         store

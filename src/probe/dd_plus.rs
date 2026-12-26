@@ -2,7 +2,7 @@
 //! in a flag of the additional information that ends their header (ETSI TS 103 420, 8.3.1). An MP4
 //! repeats the flag in its `dec3` box, so this is for MKVs alone.
 
-use super::{ebml_end, read_ebml_id, read_ebml_size};
+use super::{ebml_end, read_ebml_id, read_ebml_size, Bits};
 
 /// A DD+ track to look for.
 pub(super) struct Wanted<'a> {
@@ -11,6 +11,10 @@ pub(super) struct Wanted<'a> {
     /// The bytes the file leaves out at the start of each of its frames (header stripping).
     pub(super) left_out: &'a [u8],
 }
+
+/// How many tracks are looked for at the most. Each block is held against all of them, and a file
+/// made to stall the read could name thousands.
+pub(super) const MOST_TRACKS: usize = 64;
 
 /// For each of `tracks`, whether it is Atmos, by the first of its blocks that `buf` holds whole,
 /// or `None` where there is none or it cannot be read. `buf` is the start of an MKV and `from` the
@@ -142,15 +146,20 @@ fn dd_frame_size(code: u8) -> Option<usize> {
 /// ones before them (ETSI TS 102 366, table E.1.2), so all of it is gone through. `None` when it is
 /// cut.
 fn has_the_flag(data: &[u8]) -> Option<bool> {
-    let mut bits = Bits { data, at: 16 };
-    let kind = bits.take(2)?;
+    let mut bits = Bits::of(data);
+    bits.skip(16)?;
+    // The fourth kind is reserved, and so is a fourth halved sample rate.
+    let kind = bits.take(2).filter(|kind| *kind != 3)?;
     let (is_independent, is_converted) = (kind == 0, kind == 2);
     bits.take(3 + 11)?;
     let sample_rate = bits.take(2)?;
     // How many blocks of samples the frame has, 3 for six of them. A halved sample rate takes the
     // place of the count, which is six then.
-    let blocks = bits.take(2)?;
-    let blocks = if sample_rate == 3 { 3 } else { blocks };
+    let blocks = match (sample_rate, bits.take(2)?) {
+        (3, 3) => return None,
+        (3, _) => 3,
+        (_, blocks) => blocks,
+    };
     let mode = bits.take(3)?;
     let low = bits.is_set()?;
     bits.take(5)?;
@@ -223,40 +232,6 @@ fn has_the_flag(data: &[u8]) -> Option<bool> {
     }
     bits.take(6 + 7)?;
     bits.is_set()
-}
-
-/// Reads `data` bit by bit, the highest of each byte first.
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl Bits<'_> {
-    /// The next `count` bits, 32 at the most, as a number.
-    fn take(&mut self, count: usize) -> Option<u32> {
-        let mut value = 0;
-        for at in self.at..self.at + count {
-            let byte = self.data.get(at / 8)?;
-            value = value << 1 | u32::from(byte >> (7 - at % 8) & 1);
-        }
-        self.at += count;
-        Some(value)
-    }
-
-    fn is_set(&mut self) -> Option<bool> {
-        Some(self.take(1)? == 1)
-    }
-
-    fn skip(&mut self, count: usize) -> Option<()> {
-        self.at += count;
-        (self.at <= self.data.len() * 8).then_some(())
-    }
-
-    /// Step over a field of `count` bits that is there only when the bit before it is set.
-    fn optional(&mut self, count: usize) -> Option<()> {
-        let count = if self.is_set()? { count } else { 0 };
-        self.skip(count)
-    }
 }
 
 #[cfg(test)]

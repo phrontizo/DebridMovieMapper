@@ -261,6 +261,8 @@ struct Preview {
     by_name_only: usize,
     /// How many of those wait for their sound alone.
     for_the_sound: usize,
+    /// How many of those wait for no more than whether their DD+ is Atmos.
+    for_atmos: usize,
     /// How many of the files not read yet can turn out to be of a kind the new points put on "Never",
     /// though their names do not say so. A file whose names do is ruled out already.
     can_be_ruled_out: usize,
@@ -558,7 +560,8 @@ impl Affected {
 /// the new points move or delete anything (ruling 63). Names do not say every kind, so the admin is
 /// also asked when a file a slot can name can turn out to be of a kind the new points put on
 /// "Never", once it is read for that kind; and, while a file is not read for its sound, when the new
-/// points first tell the kinds of the sound or of the channels apart.
+/// points first tell the kinds of the sound or of the channels apart, or DD+ and DD+ Atmos while a
+/// file is not read for which of the two it has.
 fn affected(
     records: &[(String, TorrentRecord)],
     library: &Library,
@@ -581,6 +584,7 @@ fn affected(
     let once_read_then = under(&library.once_read, new);
     let never_sound = old.points.rules_out_another_sound(&new.points);
     let never_picture = old.points.rules_out_another_codec_or_picture(&new.points);
+    let never_dd_plus = old.points.rules_out_another_dd_plus(&new.points);
     let settled =
         (records.iter()).filter(|(_, rec)| rec.counts() && rec.status == OwnedStatus::Verified);
     for (hash, rec) in settled {
@@ -610,9 +614,15 @@ fn affected(
                 .judged
                 .waits_for_its_sound_alone(hash, &file.path);
             counts.for_the_sound += usize::from(for_the_sound);
+            let for_atmos = tables_then.judged.waits_for_atmos_alone(hash, &file.path);
+            counts.for_atmos += usize::from(for_atmos);
             // A file says its codec and its picture with the rest, so one that waits for its sound
-            // alone has said those.
-            let never = never_sound.or(never_picture.filter(|_| !for_the_sound));
+            // alone has said those. One that waits for whether its DD+ is Atmos has said all else.
+            let never = if for_atmos {
+                never_dd_plus
+            } else {
+                never_sound.or(never_picture.filter(|_| !for_the_sound))
+            };
             let quality = of_the_file(file);
             let by_name = (quality.as_ref(), &new.points);
             if let Some(never) = never.filter(|_| !revalued(by_name, by_name).on_never) {
@@ -623,9 +633,10 @@ fn affected(
     counts.ruled_out = ruled_out.len();
     counts.more_win = library.engine_on && copies > 0 && old.points.lets_more_win(&new.points);
     counts.can_be_ruled_out = not_told.len();
-    // A file that waits to be read for anything has not been read for its sound.
-    let sound_is_open =
-        counts.by_name_only > 0 && old.points.starts_to_weigh_the_sound(&new.points);
+    // A file that waits for more than whether its DD+ is Atmos has not been read for its sound.
+    let sound_is_open = (counts.by_name_only > counts.for_atmos
+        && old.points.starts_to_weigh_the_sound(&new.points))
+        || (counts.for_atmos > 0 && !old.points.atmos_matters());
 
     let plan = |tables: &DecidedTables, tables_then: &DecidedTables| {
         let old = library.plan(records, tables, old);
@@ -1003,11 +1014,17 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
     // Rule 19: such a file is neither replaced, moved nor deleted for its points before it is read,
     // so it is in the first counts and not in the last two.
     if p.by_name_only > 0 {
-        let (n, for_the_sound) = (p.by_name_only, p.for_the_sound);
+        let (n, for_the_sound, for_atmos) = (p.by_name_only, p.for_the_sound, p.for_atmos);
         let (whose, them) = (of(n, "its", "their"), of(n, "it", "them"));
         let have = of(n, "file has", "files have");
         let names = of(n, "name", "names");
-        let mut line = if for_the_sound == n {
+        let mut line = if for_atmos == n {
+            let say = of(n, "says", "say");
+            format!(
+                "{n} {have} not been read for Atmos yet, so {whose} DD+ counts as Atmos only if \
+                 {whose} {names} {say} so."
+            )
+        } else if for_the_sound + for_atmos == n {
             format!(
                 "{n} {have} not been read for {whose} sound yet, so {whose} sound is counted by \
                  {whose} {names}."
@@ -1016,8 +1033,11 @@ fn counts_said(p: &Preview, engine_on: bool) -> Vec<String> {
             let are = of(n, "it is", "they are");
             format!("{n} {have} not been read yet, so {are} counted by {whose} {names}.")
         };
-        if for_the_sound > 0 && for_the_sound < n {
+        if for_the_sound > 0 && for_the_sound + for_atmos < n {
             line += &format!(" For {for_the_sound} of them only the sound is still to be read.");
+        }
+        if for_atmos > 0 && for_atmos < n {
+            line += &format!(" For {for_atmos} of them only Atmos is still to be read.");
         }
         line += &format!(
             " Until DMM reads {them}, nothing in the library is replaced or deleted for {whose} \
@@ -2413,6 +2433,66 @@ mod tests {
             .put_raw_row("file_languages", &key, BY_99F926C.as_bytes());
     }
 
+    /// A film's copy with DD+ that was read before DMM read whether that is Atmos.
+    async fn put_film_before_atmos(f: &Fixture, id: u64, held: Held<'_>) {
+        put_film(f, id, held).await;
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"eng","format":"DdPlus","channels":6},{"kind":"Subtitle","language":"eng"}],"video":{"codec":"H264","picture":"Sdr","width":0,"height":0},"sound_read":true,"commentary_read":true}"#;
+        let key = format!("{}|/{}/{}", held.hash, held.hash, held.name);
+        f.store.put_raw_row("file_languages", &key, row.as_bytes());
+    }
+
+    /// A file of which only whether its DD+ is Atmos is unread has said all else, so it can turn out
+    /// to be of no other kind put on "Never". The change that first tells the two apart is asked
+    /// about, also where the sound mattered before.
+    #[tokio::test]
+    async fn a_file_not_read_for_atmos_can_turn_out_to_be_that_and_nothing_else() {
+        const ONE: &str = "1 file has not been read for Atmos yet, so its DD+ counts as Atmos only \
+             if its name says so. Until DMM reads it, nothing in the library is replaced or deleted \
+             for its points.";
+        const FOUND: &str = " DMM can then find that it is of a kind you rule out";
+        for engine_on in [true, false] {
+            let mut points = Points::default();
+            points.dts.points = 1;
+            let mut stored = record().with_points(points.clone());
+            stored.upgrades.upgrade_interval_secs = u64::from(engine_on) * 86_400;
+            let f = fixture_with(&stored).await;
+            put_film_before_atmos(&f, 1, COPY).await;
+            let does = match engine_on {
+                true => ", and replaces it when it finds a release you allow.",
+                false => ".",
+            };
+            for never in [
+                "never_av1",
+                "never_dolby_vision_only",
+                "never_mono",
+                "never_aac",
+            ] {
+                assert_eq!(asked(&f, &[(never, "on")]).await, None, "{never}");
+            }
+            let never_atmos = asked(&f, &[("never_dd_plus_atmos", "on")]).await;
+            assert_eq!(never_atmos, Some(vec![format!("{ONE}{FOUND}{does}")]));
+            let mut said = asked(&f, &[("points_dd_plus_atmos", "7")]).await.unwrap();
+            assert_eq!(said.pop().as_deref(), Some(ONE), "{engine_on}");
+
+            // While the two differ already, another kind on "Never" is none this file can be.
+            points.dd_plus_atmos.points = 5;
+            stored = stored.with_points(points);
+            let f = fixture_with(&stored).await;
+            put_film_before_atmos(&f, 1, COPY).await;
+            for never in [
+                "never_av1",
+                "never_dolby_vision_only",
+                "never_mono",
+                "never_aac",
+            ] {
+                assert_eq!(asked(&f, &[(never, "on")]).await, None, "{never}");
+            }
+            let both = [("never_dd_plus_atmos", "on"), ("never_truehd_atmos", "on")];
+            let said = asked(&f, &both).await;
+            assert_eq!(said, Some(vec![format!("{ONE}{FOUND}{does}")]));
+        }
+    }
+
     /// A file counted as a ruled-out copy by its name is not said again among those DMM can find to
     /// be one once it reads them. Beside such a file, the others are "more" copies.
     #[tokio::test]
@@ -2819,6 +2899,7 @@ mod tests {
             duplicates: 1,
             by_name_only: 1,
             for_the_sound: 0,
+            for_atmos: 0,
             can_be_ruled_out: 0,
             give_way: 0,
             titles_given: 0,
@@ -2853,6 +2934,7 @@ mod tests {
             duplicates: 4,
             by_name_only: 210,
             for_the_sound: 0,
+            for_atmos: 0,
             can_be_ruled_out: 0,
             give_way: 0,
             titles_given: 0,
@@ -2903,18 +2985,49 @@ mod tests {
             assert!(lines[0].ends_with(ending), "{lines:?}");
         }
         // The files read before DMM read the sound are told apart from those read for nothing.
-        for (by_name_only, for_the_sound, says) in [
+        for (by_name_only, for_the_sound, for_atmos, says) in [
             (
                 8,
                 8,
+                0,
                 "8 files have not been read for their sound yet, so their sound is counted by their \
                  names. Until DMM reads them, nothing in the library is replaced or deleted for \
                  their points. DMM can then find copies of a kind you rule out among them, and \
                  replaces those when it finds a release you allow.",
             ),
             (
+                8,
+                0,
+                8,
+                "8 files have not been read for Atmos yet, so their DD+ counts as Atmos only if their \
+                 names say so. Until DMM reads them, nothing in the library is replaced or deleted \
+                 for their points. DMM can then find copies of a kind you rule out among them, and \
+                 replaces those when it finds a release you allow.",
+            ),
+            (
+                9,
+                5,
+                4,
+                "9 files have not been read for their sound yet, so their sound is counted by their \
+                 names. For 4 of them only Atmos is still to be read. Until DMM reads them, nothing \
+                 in the library is replaced or deleted for their points. DMM can then find copies of \
+                 a kind you rule out among them, and replaces those when it finds a release you \
+                 allow.",
+            ),
+            (
+                9,
+                4,
+                3,
+                "9 files have not been read yet, so they are counted by their names. For 4 of them \
+                 only the sound is still to be read. For 3 of them only Atmos is still to be read. \
+                 Until DMM reads them, nothing in the library is replaced or deleted for their \
+                 points. DMM can then find copies of a kind you rule out among them, and replaces \
+                 those when it finds a release you allow.",
+            ),
+            (
                 9,
                 8,
+                0,
                 "9 files have not been read yet, so they are counted by their names. For 8 of them \
                  only the sound is still to be read. Until DMM reads them, nothing in the library \
                  is replaced or deleted for their points. DMM can then find copies of a kind you \
@@ -2924,6 +3037,7 @@ mod tests {
             let p = Preview {
                 by_name_only,
                 for_the_sound,
+                for_atmos,
                 can_be_ruled_out: 8,
                 can_be_replaced: 8,
                 ..Preview::default()

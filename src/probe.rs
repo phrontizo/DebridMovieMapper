@@ -3,7 +3,11 @@ use crate::points::{Codec, Picture, Resolution, Sound};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+mod bits;
 mod dd_plus;
+mod hevc;
+
+use bits::Bits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -37,7 +41,7 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_dts: bool,
     /// The sound of a DD+ track itself says that it is not Atmos, so a name that says Atmos does not
-    /// speak of it. `false` where that was not read (`languages::Reading::atmos_read`).
+    /// speak of it. `false` where that was not read (`languages::Reading::streams_read`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_dd_plus: bool,
     /// A sound track that an MKV says is a commentary, by its flag or its name. It is no sound of
@@ -69,12 +73,34 @@ impl Track {
 pub struct Video {
     pub codec: Option<Codec>,
     pub picture: Option<Picture>,
+    /// `picture` is SDR because neither the container nor the stream says anything of it, as a player
+    /// takes it. A name that says Dolby Vision still counts, which an old file may hold unsaid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstated: bool,
     /// The size of the image in pixels, 0 by 0 when it is not known.
     pub width: u32,
     pub height: u32,
 }
 
 impl Video {
+    /// This, with the picture the HEVC stream described by `config` states, where the container
+    /// states none. It stays as it is when the stream is of another codec or cannot be read.
+    fn or_by_its_stream(self, config: Option<&[u8]>) -> Video {
+        let config = config.filter(|_| self.codec == Some(Codec::Hevc) && self.picture.is_none());
+        match config.and_then(hevc::transfer) {
+            Some(hevc::Transfer::Of(transfer)) => Video {
+                picture: picture_of(Some(transfer), None),
+                ..self
+            },
+            Some(hevc::Transfer::NotStated) => Video {
+                picture: Some(Picture::Sdr),
+                unstated: true,
+                ..self
+            },
+            None => self,
+        }
+    }
+
     /// The resolution the size of the image stands for: the higher of what its width and its height
     /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p).
     pub fn resolution(&self) -> Option<Resolution> {
@@ -723,7 +749,7 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
             if track.kind == TrackKind::Video {
                 videos.push(mkv_video(&buf[pos..end]));
             }
-            if track.format == Some(Sound::DdPlus) {
+            if track.format == Some(Sound::DdPlus) && wanted.len() < dd_plus::MOST_TRACKS {
                 if let Some(track) = dd_plus_to_look_for(&buf[pos..end]) {
                     dd_plus.push(tracks.len());
                     wanted.push(track);
@@ -758,7 +784,7 @@ const MKV_STILL_IMAGES: [&str; 6] = ["V_MJPEG", "V_PNG", "V_GIF", "V_BMP", "V_WE
 /// a still image. An error when any part of that is broken.
 fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
     let mut video = Video::default();
-    let (mut transfer, mut dolby_vision) = (None, None);
+    let (mut transfer, mut dolby_vision, mut config) = (None, None, None);
     for element in ebml_children(entry) {
         match element? {
             (0x86, id) => {
@@ -774,6 +800,7 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
                     _ => Some(Codec::Another),
                 };
             }
+            (0x63A2, value) => config = Some(value),
             (0xE0, image) => {
                 for element in ebml_children(image) {
                     match element? {
@@ -811,7 +838,7 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
         }
     }
     video.picture = picture_of(transfer, dolby_vision);
-    Ok(Some(video))
+    Ok(Some(video.or_by_its_stream(config)))
 }
 
 /// What a container says of the sound of one track; each `None` where it says nothing.
@@ -1316,7 +1343,7 @@ fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
     let children = entry
         .get(MP4_SAMPLE_ENTRY_HEAD..)
         .ok_or(ProbeError::Corrupt)?;
-    let (mut transfer, mut dolby_vision) = (None, None);
+    let (mut transfer, mut dolby_vision, mut config) = (None, None, None);
     for child in mp4_children(children) {
         match child? {
             (kind, colour) if &kind == b"colr" && colour.starts_with(b"nclx") => {
@@ -1325,15 +1352,18 @@ fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
             (kind, record) if &kind == b"dvcC" || &kind == b"dvvC" => {
                 dolby_vision = Some(dolby_vision_compatibility(record)?);
             }
+            (kind, value) if &kind == b"hvcC" => config = Some(value),
             _ => {}
         }
     }
-    Ok(Some(Video {
+    let video = Video {
         codec: Some(codec),
         picture: picture_of(transfer, dolby_vision),
         width: be_u16(entry, 24)?.into(),
         height: be_u16(entry, 26)?.into(),
-    }))
+        ..Video::default()
+    };
+    Ok(Some(video.or_by_its_stream(config)))
 }
 
 /// The bytes of a sound sample entry before its child boxes: its version is at 8 and its channel
@@ -3445,6 +3475,7 @@ mod tests {
                 picture,
                 width: 3840,
                 height: 1600,
+                ..Default::default()
             };
             assert_eq!(probed.video, video, "{case}");
             assert!(tracks_were_read(&probed), "{case}");
@@ -3483,6 +3514,7 @@ mod tests {
                 picture,
                 width: 3840,
                 height: 1600,
+                ..Default::default()
             };
             assert_eq!(probed.video, video, "{case}");
             assert!(tracks_were_read(&probed), "{case}");
@@ -3546,6 +3578,7 @@ mod tests {
             picture: None,
             width: 1920,
             height: 802,
+            ..Default::default()
         };
         let track = mkv_video_track("V_MPEG4/ISO/AVC", &mkv_image(1920, 802, None), &[]);
         let probed = parse_mkv_tracks(&mkv_with_videos(&[track])).expect("parse");

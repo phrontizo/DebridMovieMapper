@@ -237,8 +237,7 @@ pub(crate) fn due_files(
 ///
 /// The ones due for their sound alone come after all these, also after one that waited out the day
 /// after its last try, then the ones whose DD+ may be Atmos, and then the ones that may hide a
-/// commentary. Only a file that was
-/// busy again and again goes among the last ones, by its tries, for an hour or more after the last
+/// commentary or their picture. Only a file that was busy again and again goes among the last ones, by its tries, for an hour or more after the last
 /// time ([`Tries::is_too_busy`]): it would end every run before it reached them.
 fn unread<'a>(
     records: &'a [(String, TorrentRecord)],
@@ -263,7 +262,7 @@ fn unread<'a>(
         let place = tries.place(&hash, path);
         let is_too_busy = tries.is_too_busy(&hash, path, now);
         let group = if is_too_busy {
-            Group::Commentary
+            Group::NotWaitedFor
         } else if place >= TRIES_BEFORE_A_WAIT {
             read_for.max(Group::Picture)
         } else {
@@ -286,7 +285,7 @@ fn unread<'a>(
 /// What a file is read for, in the order of [`unread`]. One that was tried in vain stands in a later
 /// group than its own. The sound comes after the first two for any points: comparisons wait for
 /// those whatever the points are, and for the sound only while its points can make a difference
-/// (rules 19 and 40 of the points design), as for whether DD+ is Atmos. None waits for a commentary.
+/// (rules 19 and 40 of the points design), as for whether DD+ is Atmos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Group {
     /// The job reads it for them ([`files_to_read`]) and it has no reading.
@@ -298,9 +297,9 @@ pub(crate) enum Group {
     /// It was read for its sound before DMM read whether DD+ is Atmos, and has a track of it
     /// ([`Reading::may_hide_atmos`]).
     Atmos,
-    /// It was read for all these, before DMM read which sound track is a commentary, and may hold
-    /// one ([`files_to_see`]).
-    Commentary,
+    /// It was read for all these, before DMM read which sound track is a commentary and the picture of
+    /// an HEVC stream, and may hide one of the two ([`files_to_see`]). No comparison waits for it.
+    NotWaitedFor,
 }
 
 /// A file the job still has to read, by what the records alone say.
@@ -343,7 +342,7 @@ fn still_to_read<'a>(
                 Some(known) if known.video.is_none() => Group::Picture,
                 Some(known) if !known.sound_read => Group::Sound,
                 Some(known) if known.may_hide_atmos(&file.path) => Group::Atmos,
-                Some(_) => Group::Commentary,
+                Some(_) => Group::NotWaitedFor,
             };
             files.push(StillToRead {
                 hash: hash.clone(),
@@ -491,7 +490,7 @@ where
         waits
     };
     // How many of the files were read for all that DMM read of a file before it read whether DD+ is
-    // Atmos and which sound track is a commentary.
+    // Atmos, which sound track is a commentary and what an HEVC stream says of its picture.
     let mut to_read_again = (due.iter())
         .filter(|file| file.read_for >= Group::Atmos)
         .count();
@@ -566,7 +565,7 @@ where
                 silent_in_a_row = 0;
                 read += 1;
                 match file.read_for {
-                    Group::Atmos | Group::Commentary => to_read_again -= 1,
+                    Group::Atmos | Group::NotWaitedFor => to_read_again -= 1,
                     _ => still_due -= 1,
                 }
                 no_picture += usize::from(probed.video.picture.is_none());
@@ -599,12 +598,12 @@ where
     // the points plan), so the log counts them all, those that wait for their next try too. For a
     // file that is due for its sound alone they wait only while the points of the sound can make a
     // difference (rule 40 of the points design), for whether DD+ is Atmos while those two differ, and
-    // for a commentary they never do.
+    // for a commentary or the picture of an HEVC stream they never do.
     let is_waited_for = |file: &StillToRead| match file.read_for {
         Group::Languages | Group::Picture => true,
         Group::Sound => prefs.points.sound_matters(),
         Group::Atmos => prefs.points.atmos_matters(),
-        Group::Commentary => false,
+        Group::NotWaitedFor => false,
     };
     let silent = || {
         still_to_read(&records, &readings, &leaving, &unreadable)
@@ -621,7 +620,7 @@ where
         };
         let again = match to_read_again {
             0 => String::new(),
-            files => format!(" and {files} to read again for Atmos or a commentary"),
+            files => format!(" and {files} to read again for Atmos, HDR or a commentary"),
         };
         info!(
             "languages: read {} file(s): {} with the wrong sound, {} without the wanted subtitles, {} that state no picture; {still_due} still due{again}{silent}",
@@ -1069,8 +1068,8 @@ mod tests {
         assert_eq!(given.due(), [&others[..], &again].concat());
         let due = given.due_files();
         let of_each: Vec<Group> = due.iter().map(|f| f.read_for).collect();
-        use Group::{Commentary, Languages, Picture, Sound};
-        let groups = [Languages, Picture, Sound, Commentary, Commentary];
+        use Group::{Languages, NotWaitedFor, Picture, Sound};
+        let groups = [Languages, Picture, Sound, NotWaitedFor, NotWaitedFor];
         assert_eq!(of_each, groups);
 
         // Tried in vain on six days, the others come first all the same.
@@ -1142,7 +1141,7 @@ mod tests {
         let (read, logs) = run().await;
         assert_eq!(read, 30);
         assert!(
-            logs.contains("; 2 still due and 2 to read again for Atmos or a commentary\n"),
+            logs.contains("; 2 still due and 2 to read again for Atmos, HDR or a commentary\n"),
             "{logs}"
         );
         let (read, logs) = run().await;
@@ -1184,7 +1183,7 @@ mod tests {
                 tracks: of(DdPlus, languages),
                 sound_read,
                 commentary_read: false,
-                atmos_read: false,
+                streams_read: false,
                 ..reading(&[], &[])
             };
             let row = serde_json::to_vec(&before).unwrap();
@@ -1199,8 +1198,8 @@ mod tests {
             .collect();
         given.readings = app.store.try_all_readings().await.unwrap();
         let of_each: Vec<Group> = given.due_files().iter().map(|f| f.read_for).collect();
-        use Group::{Atmos, Commentary, Languages, Sound};
-        assert_eq!(of_each, [Languages, Languages, Sound, Atmos, Commentary]);
+        use Group::{Atmos, Languages, NotWaitedFor, Sound};
+        assert_eq!(of_each, [Languages, Languages, Sound, Atmos, NotWaitedFor]);
 
         let tries = Tries::default();
         let run = || capture_async(tracing::Level::INFO, run_once(&app, &tries));
@@ -1209,7 +1208,7 @@ mod tests {
         assert!(logs.ends_with("; 0 still due\n"), "{logs}");
         assert_eq!(reader.read()[2..], [path_of(3), path_of(2), path_of(1)]);
         let after = app.store.all_readings().await["h002"][&path_of(2)].clone();
-        assert_eq!((after.at, after.atmos_read), (1, true));
+        assert_eq!((after.at, after.streams_read), (1, true));
         assert_eq!(after.tracks, of(DdPlusAtmos, &["eng"; 2]));
         assert_eq!(run().await, (0, String::new()));
     }
@@ -1974,6 +1973,7 @@ mod tests {
             picture: Some(Picture::Hdr10),
             width: 3840,
             height: 1600,
+            ..Default::default()
         };
         let mut reader = Reader::default();
         reader.videos.insert(path_of(1), video);

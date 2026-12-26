@@ -206,6 +206,16 @@ fn the_flag_is_found_behind_every_optional_field() {
     }
 }
 
+/// What the format keeps for later is no answer.
+#[test]
+fn a_reserved_header_says_nothing() {
+    let rest = |fields: Fields| fields.put(0, 26).put(0, 20).bytes();
+    assert!(read_frame(&rest(start(0, 0, 3, 2, 0))).is_some());
+    assert!(read_frame(&rest(start(0, 3, 2, 2, 0))).is_some());
+    assert_eq!(read_frame(&rest(start(3, 0, 3, 2, 0))), None);
+    assert_eq!(read_frame(&rest(start(0, 3, 3, 2, 0))), None);
+}
+
 /// How the sizes of the frames of a block are given.
 #[derive(Clone, Copy, Debug)]
 enum Lacing {

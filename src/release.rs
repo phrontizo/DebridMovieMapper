@@ -1489,8 +1489,8 @@ pub struct QualitySummary {
     /// How many channels the names say the sound has, or those of that track.
     #[serde(default)]
     pub channels: Option<Channels>,
-    /// The resolution the size of the image gives where no name gives one (rule 15), on a quality
-    /// `languages.rs` judged. Apart from `resolution`, which holds what a name gives.
+    /// The resolution the size of the image gives, on a quality `languages.rs` judged. It counts
+    /// before the one a name gives, which can be wrong. Apart from `resolution`, which holds what a name gives.
     #[serde(skip)]
     pub image_resolution: Option<Resolution>,
     /// The file still has to be read for its picture (rule 19), or for its sound while that can make
@@ -1564,7 +1564,8 @@ impl QualitySummary {
     /// A short label for the UI, such as `4K Remux`, `1080p BluRay` or `SD HDTV`. A resolution
     /// without a source tier is just the resolution; nothing known is `Unknown quality`.
     pub fn label(&self) -> String {
-        let resolution = match self.resolution {
+        let of_the_image = self.image_resolution.map(Resolution::height);
+        let resolution = match of_the_image.unwrap_or(self.resolution) {
             0 => None,
             2160.. => Some("4K"),
             1080..=2159 => Some("1080p"),
@@ -1589,7 +1590,7 @@ impl QualitySummary {
     /// The kinds its points are counted from (`points.rs`).
     pub fn kinds(&self) -> Kinds {
         Kinds {
-            resolution: Resolution::of(self.resolution).or(self.image_resolution),
+            resolution: (self.image_resolution).or(Resolution::of(self.resolution)),
             source: crate::points::Source::of_tier(self.source_tier),
             codec: self.codec,
             picture: self.picture,
@@ -1626,15 +1627,11 @@ impl QualitySummary {
         let Some(read) = &r.read else {
             return Self::of(r);
         };
-        // The resolution of its image stands for the one no name gives.
-        let of_the_image = read.image_resolution.map_or(0, Resolution::height);
         QualitySummary {
             cached: r.cached,
             unverified: false,
-            resolution: match read.resolution {
-                0 => of_the_image,
-                named => named,
-            },
+            // The resolution of its image stands for the one a name gives.
+            resolution: (read.image_resolution).map_or(read.resolution, Resolution::height),
             kinds_due: false,
             image_resolution: None,
             ..read.clone()

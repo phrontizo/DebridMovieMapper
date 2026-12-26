@@ -8158,7 +8158,7 @@ impl Store {
                 a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_language(b))
             };
             let seen_first = |r: &&Reading| {
-                let was_read_for_all = r.sound_read && r.commentary_read && r.atmos_read;
+                let was_read_for_all = r.sound_read && r.commentary_read && r.streams_read;
                 let lacks_some = r.video.is_none() || !was_read_for_all;
                 lacks_some && same(&r.tracks, &probed.tracks)
             };
@@ -8171,7 +8171,7 @@ impl Store {
                 video: Some(probed.video),
                 sound_read: true,
                 commentary_read: true,
-                atmos_read: true,
+                streams_read: true,
                 last_read_at: first.map(|_| at),
             })
         })
@@ -8199,14 +8199,14 @@ impl Store {
                 video: None,
                 sound_read: false,
                 commentary_read: false,
-                atmos_read: false,
+                streams_read: false,
                 last_read_at: None,
             });
             Some(Reading {
                 video: known.video.or(Some(Video::default())),
                 sound_read: true,
                 commentary_read: true,
-                atmos_read: true,
+                streams_read: true,
                 last_read_at,
                 ..known
             })
@@ -19149,6 +19149,7 @@ mod tests {
             picture: Some(Picture::Hdr10),
             width: 3840,
             height: 1600,
+            ..Default::default()
         };
         let probed = Probed {
             tracks: tracks.clone(),
@@ -19168,7 +19169,7 @@ mod tests {
             video: Some(video),
             sound_read: true,
             commentary_read: true,
-            atmos_read: true,
+            streams_read: true,
             last_read_at: None,
         };
         assert_eq!(
@@ -19324,7 +19325,7 @@ mod tests {
                 video: Some(Video::default()),
                 sound_read: true,
                 commentary_read: true,
-                atmos_read: true,
+                streams_read: true,
                 last_read_at: None,
             }
         );
@@ -19350,7 +19351,7 @@ mod tests {
             video: None,
             sound_read: false,
             commentary_read: false,
-            atmos_read: false,
+            streams_read: false,
             last_read_at: None,
         }
     }
@@ -19371,6 +19372,7 @@ mod tests {
             picture: Some(Picture::Hdr10),
             width: 3840,
             height: 2160,
+            ..Default::default()
         };
         let read = |tracks| Probed { tracks, video };
         let st = Store::in_memory();
@@ -19383,7 +19385,7 @@ mod tests {
             video: Some(video),
             sound_read: true,
             commentary_read: true,
-            atmos_read: true,
+            streams_read: true,
             last_read_at: Some(50),
             ..reading_from_before()
         };
@@ -19430,6 +19432,7 @@ mod tests {
             picture: Some(Picture::Sdr),
             width: 1920,
             height: 1080,
+            ..Default::default()
         };
         let before = Reading {
             video: Some(video),
@@ -19459,7 +19462,7 @@ mod tests {
                     tracks: tracks.clone(),
                     sound_read: true,
                     commentary_read: true,
-                    atmos_read: true,
+                    streams_read: true,
                     last_read_at: (at != now).then_some(now),
                     ..before.clone()
                 };
@@ -19499,7 +19502,7 @@ mod tests {
                 at,
                 tracks: tracks.unwrap_or_else(|| before.tracks.clone()),
                 commentary_read: true,
-                atmos_read: true,
+                streams_read: true,
                 last_read_at,
                 ..before.clone()
             };
@@ -19539,7 +19542,7 @@ mod tests {
                 video: Some(Video::default()),
                 sound_read: true,
                 commentary_read: true,
-                atmos_read: true,
+                streams_read: true,
                 last_read_at: Some(50),
                 ..reading_from_before()
             };
@@ -19563,7 +19566,7 @@ mod tests {
             video: Some(Video::default()),
             sound_read: true,
             commentary_read: true,
-            atmos_read: true,
+            streams_read: true,
             last_read_at: Some(50),
             ..reading_from_before()
         };

@@ -662,6 +662,12 @@ impl Points {
         self.rules_out_another(new, codecs.chain(Picture::ALL.map(AKind::Picture)))
     }
 
+    /// DD+ or DD+ Atmos, when it was allowed and `new` puts it on "Never".
+    pub(crate) fn rules_out_another_dd_plus(&self, new: &Points) -> Option<AKind> {
+        let either = [Sound::DdPlusAtmos, Sound::DdPlus].map(AKind::Sound);
+        self.rules_out_another(new, either)
+    }
+
     /// The first of `kinds` that was allowed and that `new` puts on "Never".
     fn rules_out_another(
         &self,

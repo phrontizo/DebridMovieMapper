@@ -752,6 +752,12 @@ impl CopyOrder {
         2 * given.count() > slots.len()
     }
 
+    /// `rec`, the record of the torrent `hash`, with what was read of its files in their qualities
+    /// ([`Judged::as_judged`]).
+    pub(crate) fn as_judged<'a>(&'a self, hash: &str, rec: &'a TorrentRecord) -> &'a TorrentRecord {
+        self.records.get(&hash.to_ascii_lowercase()).unwrap_or(rec)
+    }
+
     /// The place of the copy of `kind` `tmdb` in the torrent `hash`, whose record is `rec`, among
     /// the title's copies. The film's copy, or the largest file placed on the show's episodes,
     /// speaks for the whole copy, as its quality does ([`TorrentRecord::quality_of`]), but where the
@@ -764,7 +770,7 @@ impl CopyOrder {
         tmdb: u64,
     ) -> CopyPlace {
         let hash = hash.to_ascii_lowercase();
-        let rec = self.records.get(&hash).unwrap_or(rec);
+        let rec = self.as_judged(&hash, rec);
         let film = kind == crate::scraper::MediaKind::Movie;
         let file = speaking_file(rec, kind, tmdb);
         let quality = match file {
