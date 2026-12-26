@@ -47,7 +47,8 @@ DVD, PDTV, SDTV, DSR, TVRip and VHSRip, a DVD remux included, also count as the 
 So a scene `show.s05e01.dvdrip.xvid-grp.avi` or `show.s01e01.hdtv.xvid-lol.avi` in a pack recorded 1080p BluRay serves at 576p and never takes a better single's slot or makes it redundant in dedup.
 `release::parse` still reads `DVDRip` as no source and no resolution, so acquisition ranking and recorded qualities are unchanged.
 A file's recorded quality can be its whole release's: the files of the title DMM fetched a torrent for take the quality of the fetch, and the account mirror fills an axis a file's name leaves untagged from the torrent's name.
-The cap keeps such a file at what it shows, so a mixed-quality pack (1080p BluRay MKVs plus a 480p DVDRip `.avi`) never takes a slot with a worse file, whether the file's name or its season folder tags it, and a slot already on such a file moves to a better copy.
+The cap holds back no resolution that the size of the file's image gives (`QualitySummary::image_resolution`), which counts before both.
+It keeps any other file at what it shows, so a mixed-quality pack (1080p BluRay MKVs plus a 480p DVDRip `.avi`) never takes a slot with a worse file, whether the file's name or its season folder tags it, and a slot already on such a file moves to a better copy.
 A copy tagged only with other audio languages never takes a slot: `release::wrong_audio_language` on its torrent name, file name and the directories above the file, under the acquisition prefs with `AUDIO_LANGUAGE` resolved from the title's recorded languages (the served copy's, else those of any record that holds the title).
 The upgrade engine applies the same test before staging.
 Under the default `AUDIO_LANGUAGE=original` it is inert for a title with no recorded language, while an explicit `AUDIO_LANGUAGE` applies it to every title, as in acquisition.

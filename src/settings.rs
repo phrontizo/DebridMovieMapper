@@ -37,6 +37,10 @@ pub const SETTINGS_KEY: &str = "settings";
 /// happened: `seeded`, `raised` or `kept`.
 const STALL_TIMEOUT_RAISED_KEY: &str = "stall_timeout_raised";
 
+/// The `ui_settings` row that says this database has had a start of a build that counts the size of
+/// the image before the resolution of a name ([`hold_for_the_image_once`]).
+const IMAGE_COUNTS_KEY: &str = "image_counts_before_the_name";
+
 /// The `ui_settings` key of a second copy of the record's points, written with every save of the
 /// record. A build that does not know the points drops them when it writes the record, and
 /// [`load_or_seed`] then takes them from here.
@@ -835,7 +839,8 @@ fn unraised(cause: &str) -> AppError {
 /// writes the [`STALL_TIMEOUT_RAISED_KEY`] row before the record, so a value the environment seeded
 /// is never raised, and a start that stops between the two writes seeds again. The start of a
 /// stored record also warns of a time of change that lies in the future
-/// ([`warn_of_times_in_the_future`]).
+/// ([`warn_of_times_in_the_future`]), and the first of this build starts a day of hold
+/// ([`hold_for_the_image_once`]), which a new database does not need.
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -843,13 +848,16 @@ pub async fn load_or_seed(
     if let Some(stored) = load(store).await? {
         let filled = fill_points(store, stored).await?;
         warn_of_times_in_the_future(store).await;
-        return raise_stall_timeout_once(store, filled).await;
+        let raised = raise_stall_timeout_once(store, filled).await?;
+        return hold_for_the_image_once(store, raised).await;
     }
     let seeded = Settings::seed(lookup)?;
-    store
-        .set_ui_setting(STALL_TIMEOUT_RAISED_KEY, "seeded".to_string())
-        .await
-        .map_err(|e| unwritable(&cause(&e)))?;
+    for row in [STALL_TIMEOUT_RAISED_KEY, IMAGE_COUNTS_KEY] {
+        store
+            .set_ui_setting(row, "seeded".to_string())
+            .await
+            .map_err(|e| unwritable(&cause(&e)))?;
+    }
     save(store, &seeded)
         .await
         .map_err(|e| unwritable(&cause(&e)))?;
@@ -868,8 +876,7 @@ pub async fn load_or_seed(
 /// The points of a record that holds them beside a highest resolution they do not stand for follow
 /// that too, and are saved as the same change. So are those a build without the sound and the
 /// channels stored, once they have back what this build had kept of the two (rule 43). Where that
-/// changes nothing, as at the first start of this build, nothing is saved and no day of hold starts
-/// (rule 41).
+/// changes nothing, nothing is saved and no day of hold starts for it (rule 41).
 ///
 /// Kept points that do not decode are passed over with a warning. A row that cannot be read stops
 /// the start as a record that cannot be read does, since an admin may have set what it holds, and
@@ -1055,6 +1062,25 @@ async fn raise_stall_timeout_once(
             STALL_TIMEOUT_SECS.default
         );
     }
+    Ok(stored)
+}
+
+/// `stored`, with the first start of a build that counts the size of the image before the resolution
+/// of a name noted as a change of the points, once. The sizes were read before, so every copy whose
+/// name is wrong counts as another at once, and a day passes before one is replaced or deleted for
+/// that (rule 27 of the points design). The [`IMAGE_COUNTS_KEY`] row is written last, so a start that
+/// stops between the two begins the day again.
+async fn hold_for_the_image_once(store: &Store, stored: Settings) -> Result<Settings, AppError> {
+    let done = store.try_ui_setting_row(IMAGE_COUNTS_KEY).await;
+    if done.map_err(|e| unreadable(&cause(&e)))?.is_some() {
+        return Ok(stored);
+    }
+    let (stored, held) = save_filled(store, stored).await?;
+    store
+        .set_ui_setting(IMAGE_COUNTS_KEY, "held".to_string())
+        .await
+        .map_err(|e| unfilled(&cause(&e)))?;
+    info!("The size of a file's picture now counts before the resolution its name gives{held}");
     Ok(stored)
 }
 
@@ -5328,6 +5354,7 @@ mod tests {
         ] {
             let store = left_by_the_build_before(true, false).await;
             store.mark_setup_finished(1).await.unwrap();
+            the_image_counts(&store).await;
             let mut points = Points::default();
             points.turn_limit(MaxResolution::P2160);
             points.step = 45;
@@ -5541,6 +5568,40 @@ mod tests {
         assert_eq!(forward.points, Some(set));
     }
 
+    /// The database has had the day of hold for the size of the image ([`hold_for_the_image_once`]).
+    async fn the_image_counts(store: &Store) {
+        let row = store.set_ui_setting(IMAGE_COUNTS_KEY, "held".to_string());
+        row.await.unwrap();
+    }
+
+    /// The first start of a build that counts the image before the name begins a day of hold, once
+    /// and with the settings as they are. A new database has nothing to hold still.
+    #[tokio::test]
+    async fn the_first_start_that_counts_the_image_begins_a_day_of_hold_once() {
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        let s = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap();
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), s);
+        assert_eq!(store.points_changed_at().await.unwrap(), None, "a new one");
+
+        let store = Store::in_memory();
+        store.mark_setup_finished(1).await.unwrap();
+        save(&store, &s).await.unwrap();
+        let before = crate::now_unix_secs();
+        let no_env = env(&[]);
+        let first = load_or_seed(&store, &no_env);
+        let (first, logs) = crate::test_log::capture_async(tracing::Level::INFO, first).await;
+        assert_eq!(first.unwrap(), s);
+        assert!(store.points_changed_at().await.unwrap() >= Some(before));
+        let said = "The size of a file's picture now counts before the resolution its name gives. \
+                    No copy in the library is replaced, or deleted as a duplicate, for a day";
+        assert!(logs.contains(said), "{logs}");
+        let long_ago = store.set_ui_setting("points_changed_at", "7".to_string());
+        long_ago.await.unwrap();
+        assert_eq!(load_or_seed(&store, &env(&[])).await.unwrap(), s);
+        assert_eq!(store.points_changed_at().await.unwrap(), Some(7), "once");
+    }
+
     /// Rule 41 of the points design: the first start of this build on a record of 99f926c changes no
     /// points and starts no day of hold, and nor does coming back while every kind of the sound is
     /// at 0.
@@ -5563,6 +5624,7 @@ mod tests {
                 store.put_raw_ui_setting_row(key, &row);
             }
             assert_eq!(store.raw_ui_setting_row(SOUND_POINTS_KEPT_KEY), None);
+            the_image_counts(&store).await;
             match kept {
                 Some("not points") => {
                     store.put_raw_ui_setting_row(SOUND_POINTS_KEPT_KEY, b"not points");

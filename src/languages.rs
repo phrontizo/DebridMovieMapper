@@ -8,7 +8,7 @@ use crate::acquire::{audio_unchecked, lang_req};
 use crate::app_state::AppState;
 use crate::config::{AudioReq, QualityPrefs, SubReq};
 use crate::error::AppError;
-use crate::points::{AKind, Channels, Picture, Points, Sound};
+use crate::points::{AKind, Channels, Codec, Picture, Points, Sound};
 use crate::probe::{
     is_known_language_code, lang_eq, to_iso639_2, verify, wanted_sound, LangReq, Track, Verify,
     Video,
@@ -50,6 +50,11 @@ pub struct Reading {
     /// when the file was read before DMM read that ([`Self::may_hide_a_commentary`]).
     #[serde(default)]
     pub commentary_read: bool,
+    /// The streams were read for what the container leaves out too: whether DD+ is Atmos, and the
+    /// picture of HEVC. `false` when the file was read before DMM read them ([`Self::may_hide_atmos`],
+    /// [`Self::may_hide_its_picture`]). A stream read for it may still not say.
+    #[serde(default)]
+    pub streams_read: bool,
     /// When the file was read last, where a later read left `at` as it was. `None` when `at` says
     /// it, and on a row of a build that did not store it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,19 +67,24 @@ impl Reading {
         self.last_read_at.unwrap_or(self.at)
     }
 
-    /// Whether the file was read for everything `points` can judge it by: for its picture, and for
-    /// its sound while that can make a difference (rules 19 and 40 of the points design). Until then
-    /// nothing is replaced, moved or deleted for what the file counts as.
-    pub(crate) fn is_read_for(&self, points: &Points) -> bool {
-        self.video.is_some() && (self.sound_read || !points.sound_matters())
+    /// Whether the file at `path` was read for everything `points` can judge it by: for its picture,
+    /// and for its sound while that can make a difference (rules 19 and 40 of the points design),
+    /// with whether its DD+ is Atmos while those two differ. Until then nothing is replaced, moved
+    /// or deleted for what the file counts as.
+    pub(crate) fn is_read_for(&self, path: &str, points: &Points) -> bool {
+        self.video.is_some()
+            && (self.sound_read || !points.sound_matters())
+            && !(self.may_hide_atmos(path) && points.atmos_matters())
     }
 
     /// Whether this is enough to judge the file at `path` of a release the upgrade pass has staged:
-    /// it was read for all that `points` can judge it by ([`Self::is_read_for`]), and hides no
-    /// commentary, by which a dub could pass. The release is not in the library yet, so no copy
+    /// it was read for all that `points` can judge it by ([`Self::is_read_for`]), and hides neither
+    /// its picture nor a commentary, by which a dub could pass. The release is not in the library yet, so no copy
     /// waits for the read of its file that is made where this is not enough.
     pub(crate) fn judges_a_staged_file(&self, path: &str, points: &Points) -> bool {
-        self.is_read_for(points) && !self.may_hide_a_commentary(path)
+        self.is_read_for(path, points)
+            && !self.may_hide_a_commentary(path)
+            && !self.may_hide_its_picture()
     }
 
     /// Whether the file at `path` was read before DMM read which of its sound tracks is a
@@ -85,6 +95,24 @@ impl Reading {
         !self.commentary_read
             && Container::from_name(path) == Container::Mkv
             && sound(&self.tracks).nth(1).is_some()
+    }
+
+    /// Whether the file at `path` was read for its sound before DMM read whether DD+ is Atmos, and
+    /// has a DD+ track of which only its name could say it. In an MKV the sound itself says it. The
+    /// job then reads the file once more ([`files_to_see`]).
+    pub(crate) fn may_hide_atmos(&self, path: &str) -> bool {
+        !self.streams_read
+            && Container::from_name(path) == Container::Mkv
+            && sound(&self.tracks).any(|t| t.format == Some(Sound::DdPlus))
+    }
+
+    /// Whether the file was read for its picture before DMM read that from an HEVC stream, and its
+    /// container said nothing of it. The job then reads it once more ([`files_to_see`]). Few such
+    /// files are anything but SDR, so no copy in the library waits for that read: until then the
+    /// file has the picture its names give.
+    fn may_hide_its_picture(&self) -> bool {
+        let unsaid = |v: &Video| v.codec == Some(Codec::Hevc) && v.picture.is_none();
+        !self.streams_read && self.video.as_ref().is_some_and(unsaid)
     }
 }
 
@@ -179,16 +207,21 @@ pub fn files_to_read<'a>(
 /// container the probe can parse, in a `Verified` record that counts, that `stored`, the readings of
 /// the torrent, hold no reading of or one with no video or not read for its sound. The one copy of
 /// a torrent DMM fetched is among them. A file that is due for its languages ([`files_to_read`]) is
-/// too, and so is one that [may hide a commentary](Reading::may_hide_a_commentary), for which no
-/// comparison waits. One read answers all four.
+/// too, and so is one whose DD+ [may be Atmos](Reading::may_hide_atmos). No comparison waits for one
+/// that [may hide a commentary](Reading::may_hide_a_commentary) or [its
+/// picture](Reading::may_hide_its_picture). One read answers them all.
 pub fn files_to_see<'a>(
     record: &'a TorrentRecord,
     stored: Option<&HashMap<String, Option<Reading>>>,
 ) -> Vec<&'a FileRecord> {
     let reading_of = |f: &FileRecord| stored?.get(&f.path)?.as_ref();
     let is_read = |f: &FileRecord| {
-        reading_of(f)
-            .is_some_and(|r| r.video.is_some() && r.sound_read && !r.may_hide_a_commentary(&f.path))
+        reading_of(f).is_some_and(|r| {
+            let hides_some = r.may_hide_atmos(&f.path)
+                || r.may_hide_a_commentary(&f.path)
+                || r.may_hide_its_picture();
+            r.video.is_some() && r.sound_read && !hides_some
+        })
     };
     let mut copies = settled_copies(record);
     copies.retain(|f| Container::from_name(&f.path).is_verifiable() && !is_read(f));
@@ -246,7 +279,8 @@ pub struct CountedTrack<'a> {
 ///
 /// A track counts as what it says itself, and the names add what it leaves out (rule 37): its
 /// format or its channels where the file does not say them, and that TrueHD or DD+ is Atmos and DTS
-/// is DTS:X or DTS-HD MA. Where a track of the file has the format the names count as, they say
+/// is DTS:X or DTS-HD MA, unless the track itself says that it is not ([`Track::plain_dd_plus`],
+/// [`Track::plain_dts`]). Where a track of the file has the format the names count as, they say
 /// nothing of a track of another format but which kind of DTS it is ([`NamedSound::dts`]).
 pub fn counted_track<'a>(
     tracks: &'a [Track],
@@ -269,6 +303,7 @@ pub fn counted_track<'a>(
             sound: match track.format {
                 Some(format) => {
                     let dts = named.dts.filter(|_| !track.plain_dts);
+                    let of_the_name = of_the_name.filter(|_| !track.plain_dd_plus);
                     Some(as_named(format, of_the_name, dts))
                 }
                 None => of_the_name,
@@ -498,6 +533,9 @@ struct JudgedFile {
     /// It still has to be read for its sound in the same way, which holds nothing back while the
     /// sound can make no difference ([`JudgedFile::kinds_due`]).
     sound_due: bool,
+    /// It was read for its sound, but not for whether its DD+ is Atmos ([`Reading::may_hide_atmos`]).
+    /// Nothing waits while that can make no difference.
+    atmos_due: bool,
     /// A person placed it on its episodes by a correction ([`Judged::with_corrections`]).
     placed_by_a_person: bool,
     /// The kind it is taken to be of, whatever was read of it ([`Judged::take_as`]).
@@ -535,6 +573,10 @@ fn put_kinds<'t>(
     quality.picture = match video.picture {
         // The probe does not reach the part of a file that tells the two apart.
         Some(Picture::Hdr10) if named.hdr10_plus => Some(Picture::Hdr10Plus),
+        // The file states no picture, and a name can know of one that it does not state.
+        Some(Picture::Sdr) if video.unstated && named.picture.is_some_and(can_be_unsaid) => {
+            named.picture
+        }
         read => read.or(named.picture),
     };
     let counted = heard.and_then(|(tracks, languages)| {
@@ -548,10 +590,17 @@ fn put_kinds<'t>(
     };
     quality.dts = named.sound.dts;
     quality.named_sound = counted.as_ref().map(|_| of_the_release.sound);
-    if quality.resolution == 0 {
-        quality.image_resolution = video.resolution();
-    }
+    quality.image_resolution = video.resolution();
     counted
+}
+
+/// Whether a file can have `picture` and not say so where DMM reads ([`Video::unstated`]): Dolby
+/// Vision that its container leaves out, and HLG that stands beside the pictures themselves.
+fn can_be_unsaid(picture: Picture) -> bool {
+    matches!(
+        picture,
+        Picture::DolbyVisionOnly | Picture::DolbyVisionWithHdr10 | Picture::Hlg
+    )
 }
 
 /// Whether the file at `path`, of which `video` was read, still has to be read for its picture: a
@@ -565,7 +614,8 @@ fn is_due_for_its_picture(path: &str, video: Option<Video>) -> bool {
 /// can judge it by ([`Reading::is_read_for`]). A container DMM cannot read never is, nor is a file
 /// found unreadable.
 fn is_due(path: &str, reading: Option<&Reading>, points: &Points) -> bool {
-    Container::from_name(path).is_verifiable() && !reading.is_some_and(|r| r.is_read_for(points))
+    let is_read = reading.is_some_and(|r| r.is_read_for(path, points));
+    Container::from_name(path).is_verifiable() && !is_read
 }
 
 /// What the file at `path` of a release of quality `release` counts as in the library, given its
@@ -633,9 +683,9 @@ impl FoundFile {
 /// its tracks a file counts. Of the file the search result names that is all six, and a result
 /// whose file was not read keeps the kinds of its names: what another file of the release is says
 /// nothing of this one. A result that names no file takes the codec and the picture of the files
-/// that were read when those are all alike, and in the same way the format and the channels of
-/// their sound, while its resolution and its source stay its own (rule 15, ruling 31 of the points
-/// plan). A file read before DMM read the sound says nothing of it. Answers where the kinds come
+/// that were read when those are all alike, and in the same way the resolution of their images and
+/// the format and the channels of their sound, while its source stays its own (rule 15, ruling 31 of
+/// the points plan). A file read before DMM read the sound says nothing of it. Answers where the kinds come
 /// from now.
 pub(crate) fn as_read(
     info: &mut ReleaseInfo,
@@ -649,7 +699,7 @@ pub(crate) fn as_read(
     let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
     let named = info.file_name.as_deref().map(base);
     let is_asked = |path: &str| named.as_ref().is_none_or(|named| base(path) == *named);
-    let (mut pictures, mut sounds) = (Vec::new(), Vec::new());
+    let (mut pictures, mut sounds, mut images) = (Vec::new(), Vec::new(), Vec::new());
     for (path, reading) in files {
         let reading = reading.as_ref().filter(|reading| reading.video.is_some());
         let Some(reading) = reading.filter(|_| is_asked(path)) else {
@@ -659,9 +709,10 @@ pub(crate) fn as_read(
         if named.is_none() {
             quality.resolution = release.resolution;
             quality.source_tier = release.source_tier;
-            quality.image_resolution = None;
-            from.image = false;
         }
+        // Files alike but for their size are alike in the rest.
+        images.push((quality.image_resolution.take(), from));
+        from.image = false;
         if reading.sound_read {
             sounds.push(((quality.sound, quality.channels), from));
         }
@@ -671,7 +722,8 @@ pub(crate) fn as_read(
     let none_was_heard = sounds.is_empty();
     let picture = all_alike(pictures, |(kinds, _)| *kinds);
     let sound = all_alike(sounds, |sound| *sound);
-    if picture.is_none() && sound.is_none() {
+    let image = all_alike(images, |image| *image).and_then(|(image, _)| image);
+    if picture.is_none() && sound.is_none() && image.is_none() {
         return KindsFrom::default();
     }
     let (mut quality, by_the_picture) = match picture {
@@ -688,8 +740,10 @@ pub(crate) fn as_read(
             KindsFrom::by_the_names(&release)
         }
     };
+    quality.image_resolution = image;
     info.read = Some(quality);
     KindsFrom {
+        image: image.is_some(),
         sound: by_the_sound.sound,
         channels: by_the_sound.channels,
         sound_unread: none_was_heard && by_the_picture.sound_unread,
@@ -723,14 +777,15 @@ pub(crate) enum SaidBy {
     Nobody,
     TheFile,
     /// The file, but for what only a name can add: the plus of HDR10+, since the probe reads only
-    /// HDR10, and that TrueHD or DD+ is Atmos and DTS is DTS:X or DTS-HD MA.
+    /// HDR10, and that TrueHD is Atmos and DTS is DTS:X or DTS-HD MA. That DD+ is Atmos a name
+    /// adds only where the file does not say whether it is.
     TheFileInPart,
     TheName,
 }
 
 /// Where the kinds that a file or a release counts as come from: what a page says of them (rules 33
-/// and 42 of the points design). The resolution and the source always come from the names, but for a
-/// resolution the size of the image gives. The default is all from the names.
+/// and 42 of the points design). The source always comes from the names, and so does the resolution
+/// of a file whose image has no known size. The default is all from the names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct KindsFrom {
     /// The size of the image gives the resolution.
@@ -756,12 +811,14 @@ impl KindsFrom {
                 _ => SaidBy::TheFileInPart,
             }
         }
+        let is_the_names = video.unstated && quality.picture.is_some_and(can_be_unsaid);
+        let picture = video.picture.filter(|_| !is_the_names);
         let track = counted.map(|counted| counted.track);
         let channels = track.and_then(|track| track.channels);
         KindsFrom {
-            image: quality.resolution == 0 && quality.image_resolution.is_some(),
+            image: quality.image_resolution.is_some(),
             codec: said(quality.codec, video.codec),
-            picture: said(quality.picture, video.picture),
+            picture: said(quality.picture, picture),
             sound: said(quality.sound, track.and_then(|track| track.format)),
             channels: said(quality.channels, channels.and_then(Channels::of)),
             sound_unread: false,
@@ -811,21 +868,29 @@ impl JudgedFile {
             Some(AKind::Picture(picture)) => quality.picture = Some(picture),
             Some(AKind::Sound(sound)) => quality.sound = Some(sound),
             Some(AKind::Channels(channels)) => quality.channels = Some(channels),
-            Some(AKind::Resolution(_) | AKind::Source(_)) | None => {}
+            Some(AKind::Resolution(resolution)) => quality.image_resolution = Some(resolution),
+            Some(AKind::Source(_)) | None => {}
         }
         quality.kinds_due = self.kinds_due(points);
         counted
     }
 
-    /// Whether it still has to be read for its picture, or for its sound while that can make a
-    /// difference under `points`.
+    /// Whether it still has to be read for its picture, or for its sound or whether that is Atmos
+    /// while it can make a difference under `points`.
     fn kinds_due(&self, points: &Points) -> bool {
-        self.picture_due || (self.sound_due && points.sound_matters())
+        self.picture_due
+            || (self.sound_due && points.sound_matters())
+            || (self.atmos_due && points.atmos_matters())
     }
 
     /// Whether it was read for all but its sound ([`KindsFrom::sound_unread`]).
     fn waits_for_its_sound_alone(&self) -> bool {
         self.sound_due && !self.picture_due
+    }
+
+    /// Whether it was read for all but whether its DD+ is Atmos.
+    fn waits_for_atmos_alone(&self) -> bool {
+        self.atmos_due && !self.sound_due && !self.picture_due
     }
 
     /// Whether its tracks state a wanted language ([`Judged::states_the_language`]).
@@ -934,6 +999,7 @@ impl Stored<'_> {
             heard: reading.map(heard),
             picture_due: is_due_for_its_picture(path, video),
             sound_due: readable && !reading.is_some_and(|r| r.sound_read),
+            atmos_due: reading.is_some_and(|r| r.may_hide_atmos(path)),
             placed_by_a_person: false,
             taken_as: None,
         }
@@ -1329,6 +1395,7 @@ impl Judged {
             heard: None,
             picture_due: false,
             sound_due: false,
+            atmos_due: false,
             placed_by_a_person: false,
             taken_as: None,
         };
@@ -1355,7 +1422,7 @@ impl Judged {
     pub(crate) fn once_read(mut self) -> Judged {
         let torrents = self.torrents.values_mut();
         for file in torrents.flat_map(|torrent| torrent.files.values_mut()) {
-            (file.picture_due, file.sound_due) = (false, false);
+            (file.picture_due, file.sound_due, file.atmos_due) = (false, false, false);
             if file.standing == Standing::Due {
                 file.standing = Standing::Passed { stated: true };
             }
@@ -1481,6 +1548,14 @@ impl Judged {
         torrent
             .and_then(|torrent| torrent.files.get(path))
             .is_some_and(JudgedFile::waits_for_its_sound_alone)
+    }
+
+    /// Whether the file `path` of the torrent `hash` was read for all but whether its DD+ is Atmos.
+    pub(crate) fn waits_for_atmos_alone(&self, hash: &str, path: &str) -> bool {
+        let torrent = self.torrents.get(&hash.to_ascii_lowercase());
+        torrent
+            .and_then(|torrent| torrent.files.get(path))
+            .is_some_and(JudgedFile::waits_for_atmos_alone)
     }
 
     /// Whether the torrent `hash` was among the records these standings were judged from.
@@ -1950,6 +2025,7 @@ pub(crate) mod fixtures {
             video: Some(Video::default()),
             sound_read: true,
             commentary_read: true,
+            streams_read: true,
             last_read_at: None,
         }
     }
@@ -2028,7 +2104,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{in_english, keep, kept, mkv, prefs, reading, readings};
     use super::*;
-    use crate::points::{Codec, Resolution};
+    use crate::points::Resolution;
     use crate::probe::TrackKind;
     use crate::store::Store;
     use crate::torrents::fixtures::{added_directly, episode_file, fetched, film, film_file, show};
@@ -2126,7 +2202,7 @@ mod tests {
             let to_see = files_to_see(&records[0].1, rows.get("a"));
             assert_eq!(to_see.len(), usize::from(again), "{case}");
             for prefs in &settings {
-                assert!(read.is_read_for(&prefs.points), "{case}");
+                assert!(read.is_read_for(path, &prefs.points), "{case}");
                 let judged = Judged::of(&records, &rows, &Keeps::new(), prefs);
                 let record = judged.as_judged("a", &records[0].1);
                 let weighed = record.read_files()[0].quality.as_ref().unwrap();
@@ -2809,31 +2885,42 @@ mod tests {
         }
     }
 
-    /// The kinds, and so the comparisons, count the size of the image where no name gives a
-    /// resolution, and the stored resolution stays as it is.
+    /// The kinds, and so the comparisons, count the size of the image before the resolution a name
+    /// gives, which can be wrong, and the stored resolution stays as it is.
     #[test]
-    fn the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution() {
+    fn the_size_of_the_picture_counts_before_the_resolution_of_a_name() {
+        use std::cmp::Ordering;
         let video = Some(Video {
             width: 1920,
             height: 802,
             ..Video::default()
         });
-        for (stored, counts_as) in [
-            (0, Some(Resolution::P1080)),
-            (720, Some(Resolution::P720)),
-            (2160, Some(Resolution::P2160)),
+        for (stored, against_its_name) in [
+            (0, Ordering::Greater),
+            (720, Ordering::Greater),
+            (1080, Ordering::Equal),
+            (2160, Ordering::Less),
         ] {
             let stored = QualitySummary {
                 resolution: stored,
                 ..named(WEB, None, None)
             };
             let read = as_read("Film.mkv", stored.clone(), video);
-            assert_eq!(read.kinds().resolution, counts_as, "{stored:?}");
+            assert_eq!(
+                read.kinds().resolution,
+                Some(Resolution::P1080),
+                "{stored:?}"
+            );
             assert_eq!(read.resolution, stored.resolution);
-            let prefs = crate::config::AcquisitionConfig::default().prefs;
+            assert_eq!(read.label(), "1080p WEB");
+            let mut prefs = crate::config::AcquisitionConfig::default().prefs;
+            prefs.points.p2160.never = false;
             let rank = |quality| crate::points::rank(Some(quality), &prefs);
-            assert_eq!(rank(&read) > rank(&stored), stored.resolution == 0);
-            assert!(rank(&read) >= rank(&stored));
+            assert_eq!(
+                rank(&read).cmp(&rank(&stored)),
+                against_its_name,
+                "{stored:?}"
+            );
         }
         let unknown = QualitySummary {
             resolution: 0,
@@ -2841,6 +2928,179 @@ mod tests {
         };
         let read = as_read("Film.mkv", unknown, Some(Video::default()));
         assert_eq!(read.kinds().resolution, None);
+    }
+
+    /// What the stream states comes before a name. Where it states nothing the file is SDR whatever
+    /// a name says of HDR10, but for Dolby Vision and HLG, which the names then say alone.
+    #[test]
+    fn a_stream_that_states_no_picture_is_sdr_but_for_what_it_can_leave_out() {
+        use Picture::{DolbyVisionOnly, DolbyVisionWithHdr10, Hdr10, Hlg, Sdr};
+        let video = |picture, unstated| Video {
+            picture,
+            unstated,
+            ..Video::default()
+        };
+        for (name, read, counts_as, said) in [
+            ("Film.HDR.mkv", video(Some(Sdr), true), Sdr, SaidBy::TheFile),
+            ("Film.mkv", video(Some(Sdr), true), Sdr, SaidBy::TheFile),
+            (
+                "Film.DV.HDR.mkv",
+                video(Some(Sdr), true),
+                DolbyVisionWithHdr10,
+                SaidBy::TheName,
+            ),
+            (
+                "Film.WEB-DL.DV.mkv",
+                video(Some(Sdr), true),
+                DolbyVisionOnly,
+                SaidBy::TheName,
+            ),
+            ("Film.HLG.mkv", video(Some(Sdr), true), Hlg, SaidBy::TheName),
+            (
+                "Film.HLG.mkv",
+                video(Some(Sdr), false),
+                Sdr,
+                SaidBy::TheFile,
+            ),
+            (
+                "Film.DV.HDR.mkv",
+                video(Some(Sdr), false),
+                Sdr,
+                SaidBy::TheFile,
+            ),
+            ("Film.HDR.mkv", video(None, false), Hdr10, SaidBy::TheName),
+        ] {
+            let read = Reading {
+                video: Some(read),
+                ..reading(&["eng"], &["eng"])
+            };
+            let prefs = prefs();
+            let wanted = Wanted::resolved(&prefs);
+            let release = named(WEB, None, None);
+            let (quality, from) = super::file_as_read(&release, name, Some(&read), &wanted);
+            assert_eq!(
+                (quality.picture, from.picture),
+                (Some(counts_as), said),
+                "{name}"
+            );
+        }
+    }
+
+    /// An HEVC file of which DMM read no picture before it read that from the stream is read again.
+    /// No comparison waits for that, but a staged release is not judged by such a reading.
+    #[test]
+    fn a_file_that_may_hide_its_picture_is_read_again_and_holds_nothing_back() {
+        let before = |codec, picture| Reading {
+            streams_read: false,
+            video: Some(Video {
+                codec: Some(codec),
+                picture,
+                ..Video::default()
+            }),
+            ..reading(&["eng"], &["eng"])
+        };
+        let read_since = Reading {
+            streams_read: true,
+            ..before(Codec::Hevc, None)
+        };
+        let prefs = with_points(|p| (p.hdr10.points, p.dd_plus_atmos.points) = (50, 5));
+        for (path, read, again) in [
+            (PATH, before(Codec::Hevc, None), true),
+            ("Film.mp4", before(Codec::Hevc, None), true),
+            (PATH, before(Codec::Hevc, Some(Picture::Sdr)), false),
+            (PATH, before(Codec::H264, None), false),
+            (PATH, read_since, false),
+        ] {
+            let case = format!("{path}: {read:?}");
+            let records = [("a".to_string(), film_added(skyfall(), path))];
+            let rows = readings(vec![("a", path, read.clone())]);
+            let to_see = files_to_see(&records[0].1, rows.get("a"));
+            assert_eq!(to_see.len(), usize::from(again), "{case}");
+            assert!(read.is_read_for(path, &prefs.points), "{case}");
+            let staged = read.judges_a_staged_file(path, &prefs.points);
+            assert_eq!(staged, !again, "{case}");
+            let judged = Judged::of(&records, &rows, &Keeps::new(), &prefs);
+            let record = judged.as_judged("a", &records[0].1);
+            assert!(!record.read_files()[0].quality.as_ref().unwrap().kinds_due);
+        }
+    }
+
+    /// A release found again whose result names no file has the resolution of its files' images when
+    /// those are alike, and else that of its name. Files that differ in it alone are alike in the
+    /// rest.
+    #[test]
+    fn a_release_found_again_has_the_resolution_of_its_files() {
+        let of = |width, height| Reading {
+            video: Some(Video {
+                codec: Some(Codec::H264),
+                width,
+                height,
+                ..Video::default()
+            }),
+            ..reading(&["eng"], &["eng"])
+        };
+        let (large, small, unknown) = (of(3840, 2160), of(1920, 1080), of(0, 0));
+        let (p2160, p1080) = (Some(Resolution::P2160), Some(Resolution::P1080));
+        for (file_name, rows, resolution, from_the_image) in [
+            (
+                None,
+                vec![
+                    ("abc", "a.mkv", large.clone()),
+                    ("abc", "b.mkv", large.clone()),
+                ],
+                p2160,
+                true,
+            ),
+            (
+                None,
+                vec![("abc", "a.mkv", large.clone()), ("abc", "b.mkv", small)],
+                p1080,
+                false,
+            ),
+            (None, vec![("abc", "a.mkv", unknown.clone())], p1080, false),
+            (
+                Some("a.mkv"),
+                vec![("abc", "a.mkv", large), ("abc", "b.mkv", unknown)],
+                p2160,
+                true,
+            ),
+        ] {
+            let mut found = crate::release::parse(&crate::release::RawCandidate {
+                name: "Torrentio\n1080p".into(),
+                description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+                info_hash: "ABC".into(),
+                file_idx: None,
+                file_name: file_name.map(str::to_string),
+            });
+            let prefs = prefs();
+            let from = super::as_read(&mut found, &readings(rows), &Wanted::resolved(&prefs));
+            assert_eq!(
+                (found.kinds().resolution, from.image),
+                (resolution, from_the_image)
+            );
+            assert_eq!(found.kinds().codec, Some(Codec::H264));
+            let candidate = QualitySummary::of_candidate(&found);
+            assert_eq!(candidate.kinds().resolution, resolution);
+            // The name of its file caps the resolution of the release's, and not that of the image.
+            let named = crate::selection::served_quality(Some(&candidate), "Film.1080p.mkv");
+            assert_eq!(named.unwrap().kinds().resolution, resolution);
+        }
+        // Images alike count also where the files are alike in nothing else.
+        let mut other = of(3840, 2160);
+        other.video.as_mut().unwrap().codec = Some(Codec::Hevc);
+        other.tracks[0].format = Some(Sound::Dd);
+        let rows = vec![("abc", "a.mkv", of(3840, 2160)), ("abc", "b.mkv", other)];
+        let mut found = crate::release::parse(&crate::release::RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "Film.2020.1080p.BluRay.x265\nRD+".into(),
+            info_hash: "ABC".into(),
+            file_idx: None,
+            file_name: None,
+        });
+        let prefs = prefs();
+        super::as_read(&mut found, &readings(rows), &Wanted::resolved(&prefs));
+        let kinds = found.kinds();
+        assert_eq!((kinds.resolution, kinds.codec), (p2160, Some(Codec::Hevc)));
     }
 
     /// Rule 16: part 4 goes on by what was read before.
@@ -3333,6 +3593,92 @@ mod tests {
         }
     }
 
+    /// The sound of a DD+ track says itself whether it is Atmos, where it was read for that. Then no
+    /// name makes it Atmos, and one it leaves out is there. The channels a name gives still count.
+    #[test]
+    fn the_sound_and_not_a_name_says_whether_dd_plus_is_atmos() {
+        use Sound::{DdPlus, DdPlusAtmos};
+        let [atmos, bare] = ["DDP5.1.Atmos", "DDP5.1"].map(|s| format!("Film.2020.WEB-DL.{s}.mkv"));
+        for (says, counts_as) in [
+            (None, [DdPlusAtmos, DdPlus]),
+            (Some(false), [DdPlus, DdPlus]),
+            (Some(true), [DdPlusAtmos, DdPlusAtmos]),
+        ] {
+            let mut read = heard(&[("eng", Some(DdPlus), 0)]);
+            let track = read.tracks.last_mut().unwrap();
+            track.plain_dd_plus = says == Some(false);
+            if says == Some(true) {
+                track.format = Some(DdPlusAtmos);
+            }
+            for (path, counts_as) in [&atmos, &bare].into_iter().zip(counts_as) {
+                let quality = file_quality(&quality(false).unwrap(), path, Some(&read));
+                let sound = (quality.sound, quality.channels);
+                let expected = (Some(counts_as), Some(Channels::FiveOne));
+                assert_eq!(sound, expected, "{path} {says:?}");
+            }
+        }
+    }
+
+    /// A file read for its sound before DMM read whether DD+ is Atmos is read again, when it is an
+    /// MKV with a DD+ track. Comparisons wait for that only while the two count differently.
+    #[test]
+    fn a_file_whose_dd_plus_may_be_atmos_is_read_again_and_waits_only_while_that_matters() {
+        use Sound::{Aac, DdPlus, DdPlusAtmos};
+        let before = |sound: &[(&str, Option<Sound>, u32)]| Reading {
+            streams_read: false,
+            ..heard(sound)
+        };
+        let both_never = |p: &mut Points| (p.dd_plus.never, p.dd_plus_atmos.never) = (true, true);
+        let settings = [
+            (prefs(), false),
+            (with_points(|p| p.dts.points = 1), false),
+            (with_points(both_never), false),
+            (with_points(|p| p.dd_plus_atmos.points = 1), true),
+            (with_points(|p| p.dd_plus.never = true), true),
+        ];
+        for (path, read, again) in [
+            (PATH, before(&[("eng", Some(DdPlus), 6)]), true),
+            (
+                PATH,
+                before(&[("eng", Some(Aac), 2), ("eng", Some(DdPlus), 6)]),
+                true,
+            ),
+            (PATH, before(&[("eng", Some(Aac), 2)]), false),
+            (PATH, before(&[("eng", Some(DdPlusAtmos), 6)]), false),
+            (PATH, before(&[]), false),
+            // The container of an MP4 says it, as it did before.
+            ("Film.mp4", before(&[("eng", Some(DdPlus), 6)]), false),
+            (PATH, heard(&[("eng", Some(DdPlus), 6)]), false),
+        ] {
+            let case = format!("{path}: {:?}", read.tracks);
+            let records = [("a".to_string(), film_added(skyfall(), path))];
+            let rows = readings(vec![("a", path, read.clone())]);
+            let to_see = files_to_see(&records[0].1, rows.get("a"));
+            assert_eq!(to_see.len(), usize::from(again), "{case}");
+            for (prefs, matters) in &settings {
+                assert_eq!(prefs.points.atmos_matters(), *matters);
+                let waits = again && *matters;
+                assert_eq!(read.is_read_for(path, &prefs.points), !waits, "{case}");
+                let staged = read.judges_a_staged_file(path, &prefs.points);
+                assert_eq!(staged, !waits, "{case}");
+                let judged = Judged::of(&records, &rows, &Keeps::new(), prefs);
+                let is_due = |judged: &Judged| {
+                    let record = judged.as_judged("a", &records[0].1);
+                    record.read_files()[0].quality.as_ref().unwrap().kinds_due
+                };
+                assert_eq!(is_due(&judged), waits, "{case}");
+                assert!(!is_due(&judged.clone().once_read()), "{case}");
+                // Its languages and the rest of its sound are known all the while.
+                assert_ne!(judged.standing_unkept("a", path), Standing::Due, "{case}");
+                assert!(!judged.waits_for_its_sound_alone("a", path), "{case}");
+                let wanted = Wanted::of_title(prefs, &skyfall());
+                let release = quality(false).unwrap();
+                let file = super::file_quality(&release, path, Some(&read), &wanted);
+                assert_eq!(file.kinds_due, waits, "{case}");
+            }
+        }
+    }
+
     /// Rule 37 of the points design: a name says of which kind of its format a track is, and
     /// nothing else of a track that says its format.
     #[test]
@@ -3594,7 +3940,8 @@ mod tests {
                         .kinds_due
                 );
                 if let Some(reading) = reading {
-                    assert_eq!(reading.is_read_for(&prefs.points), !expected, "{case}");
+                    let is_read = reading.is_read_for(path, &prefs.points);
+                    assert_eq!(is_read, !expected, "{case}");
                     let wanted = Wanted::resolved(prefs);
                     let release = QualitySummary::default();
                     let staged = super::file_quality(&release, path, Some(reading), &wanted);
@@ -3912,11 +4259,12 @@ mod tests {
                 video: None,
                 sound_read: false,
                 commentary_read: false,
+                streams_read: false,
                 last_read_at: None,
             }
         );
 
-        // What the build before this one wrote says nothing of a commentary, and reads as it did.
+        // What an earlier build wrote says nothing of a commentary or of Atmos, and reads as it did.
         let before = r#"{"at":1,"bytes":1,"tracks":[{"kind":"Audio","language":"rus","assumed":false,"format":"Dts","channels":6},{"kind":"Audio","language":"eng","assumed":false}],"searched_at":null,"video":{"codec":null,"picture":null,"width":0,"height":0},"sound_read":true}"#;
         let read: Reading = serde_json::from_str(before).unwrap();
         let mut tracks = mkv(&["rus", "eng"], &[]);
@@ -3924,10 +4272,11 @@ mod tests {
         let expected = Reading {
             tracks,
             commentary_read: false,
+            streams_read: false,
             ..reading(&[], &[])
         };
         assert_eq!(read, expected);
-        assert!(read.is_read_for(&with_points(|p| p.dts.points = 1).points));
+        assert!(read.is_read_for(PATH, &with_points(|p| p.dts.points = 1).points));
     }
 
     // ── keeping a file anyway ────────────────────────────────────────────────

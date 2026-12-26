@@ -26,19 +26,28 @@ The suffix/tail fetch and the targeted trailing-`moov` read still require `206` 
 
 `probe_tracks`, `parse_mkv_tracks` and `parse_mp4_tracks` answer a `Probed`: the tracks and a `Video`, read from the same bytes with no request more (rule 14 of the points design).
 A `Video` has the codec, the picture and the size of the image, and leaves out what the container does not say.
-Only the container's own fields are read, and not the headers of the video stream, so a file that leaves them out is judged by its name.
+Only the container's own fields are read, but for the picture of HEVC, so a file that leaves them out is judged by its name.
 
 | | MKV | MP4 |
 |---|---|---|
 | Codec | `CodecID`: `V_MPEGH/ISO/HEVC`, `V_AV1`, `V_MPEG4/ISO/AVC`, and any other is `Another` | The first sample entry of `stsd`: `hvc1`, `hev1`, `dvh1` and `dvhe` are HEVC, `av01` and `dav1` AV1, `avc1` and `avc3` H.264, and any other is `Another` |
 | Size | `PixelWidth` and `PixelHeight` in `Video` | The width and height of the sample entry |
 | Transfer | `TransferCharacteristics` in `Video`'s `Colour` | A `colr` box of the type `nclx` |
+| Transfer of the stream | The parameter set in `CodecPrivate`, for HEVC whose container states no picture | The one in `hvcC`, likewise |
 | Dolby Vision | A `BlockAdditionMapping` of the type `dvcC` or `dvvC` | A `dvcC` or `dvvC` box |
 
 A Dolby Vision record decides the picture before the transfer does.
 The high four bits of its fifth byte say which other picture the file has: 0 is `DolbyVisionOnly`, and any other `DolbyVisionWithHdr10`, whatever that picture is.
 Without a record, transfer 16 is `Hdr10`, 18 is `Hlg`, and 1, 4 to 8, 11 and 13 to 15 are `Sdr`.
-Any other transfer, or none, says nothing (`an_mkv_says_its_codec_picture_and_size`, `an_mp4_does_too`).
+Any other transfer says nothing (`an_mkv_says_its_codec_picture_and_size`, `an_mp4_does_too`).
+
+Most MKVs state no transfer: 2,600 of the 3,159 files of the owner's library did not, and eight of those were HDR10 with nothing in their names.
+An HEVC stream states it for itself in its sequence parameter set, which both containers hold in the description of the track, so `probe/hevc.rs` reads it there, from the bytes that were fetched already (`a_stream_states_its_transfer_characteristics`).
+It stands near the end of the set, after parts that are there or not, so the whole set is gone through (`the_transfer_is_found_behind_every_optional_part`).
+A container that states a picture is believed before the stream (`a_file_has_the_picture_of_its_stream_where_the_container_states_none`).
+Where neither states a transfer the picture is `Sdr`, as a player shows it, and `Video::unstated` is set, since an old file can hold Dolby Vision that its container leaves out and its name gives (`languages.md`).
+So it is where the stream states 14 or 15, the transfers of BT.2020 without HDR, which one in HLG gives for old players while it says HLG beside its pictures, where DMM does not read.
+The picture stays unknown for another codec, and for a file whose description holds no parameter set or one that cannot be read.
 HDR10+ is not in the part the probe reads, so such a file reads as `Hdr10`.
 
 A track that holds a still image, such as a cover, is not the video.
@@ -49,7 +58,10 @@ Whatever is wrong inside the description of a video track leaves an empty `Video
 A second video track that can be read does not stand in for a broken one, which may be the larger.
 Every element and box is read within its parent, and each step moves on by at least its head, so no value makes the parse read outside the fetched bytes or loop (`no_changed_byte_and_no_cut_stops_the_parse`).
 
-`Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 2,000 high is 2160p, 2,300 or 1,400 is 1440p, 1,700 or 1,000 is 1080p, 1,100 or 700 is 720p, 900 or 560 is 576p, and less is 480p.
+`Video::resolution` gives the higher of the resolutions the width and the height stand for: 3,000 wide or 1,944 high is 2160p, 2,300 or 1,296 is 1440p, 1,700 or 972 is 1080p, 1,100 or 648 is 720p, 900 or 520 is 576p, and less is 480p.
+The heights are a tenth below the full ones, since a film can have bars taken off all four sides, as one of 1424 by 992.
+An image at least three times as wide as it is high, or higher than it is wide, is a film in 3D with a picture for each eye, and has the resolution of one of them: 3840 by 1080 is 1080p.
+A size below 64 both ways is a broken one and says nothing.
 A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_size_gives_the_resolution`).
 `Video` is stored with a reading, so the rule about renamed fields and variants holds for it too, and for `points::Codec` and `points::Picture`.
 
@@ -57,14 +69,15 @@ A film stored without its black bars at 1920 by 802 is therefore 1080p (`the_siz
 
 Each sound `Track` has the `format` and the `channels` its container gives, read from the same bytes (rule 37 of the points design, `an_mkv_says_the_format_and_the_channels_of_its_sound`, `an_mp4_says_the_format_and_the_channels_of_its_sound`).
 Either is `None` where the container does not say it, and for every other track.
-As with the video, the headers of the stream itself are not read, so an MKV never says Atmos or DTS:X, and seldom DTS-HD MA.
+The headers of the sound itself are not read, so an MKV never says that TrueHD is Atmos or that DTS is DTS:X, and seldom that it is DTS-HD MA.
+The DD+ of an MKV is the exception ("Atmos in the DD+ of an MKV" below).
 
 In an MKV the format is the `CodecID`:
 
 | `CodecID` | Format |
 |---|---|
 | `A_TRUEHD` | `TrueHd` |
-| `A_EAC3` | `DdPlus` |
+| `A_EAC3` | `DdPlus`, or `DdPlusAtmos` when its sound says so |
 | `A_AC3` and its variants | `Dd` |
 | `A_DTS/LOSSLESS` | `DtsHdMa` |
 | `A_DTS` and its other variants | `Dts` |
@@ -101,6 +114,24 @@ An entry of QuickTime's second layout is read without its boxes, and one of the 
 
 Whatever is wrong inside the description of a sound track costs only its format and its channels, and never a language or another track (`a_cut_or_broken_sound_track_leaves_the_languages_and_the_others_read`).
 Both are stored with the track, so the rule about renamed fields and variants holds for `points::Sound` too (`a_stored_track_may_lack_its_sound`).
+
+### Atmos in the DD+ of an MKV
+
+DD+ carries Atmos as extra data in its frames, and a flag at the end of a frame's header says that it is there (ETSI TS 103 420).
+An MP4 repeats the flag in `dec3`, and an MKV repeats it nowhere, so `probe/dd_plus.rs` reads it from the frames.
+
+`dd_plus::is_atmos` goes through the clusters of the bytes that were fetched for the tracks, with no request more, and looks at the first whole block of each `A_EAC3` track (`an_mkv_says_whether_its_dd_plus_is_atmos`).
+In 27 files of the owner's library that block started within the first 0.7 MB, and the answer was that of ffprobe for every track.
+It looks at every frame of the block, because a disc's DD+ can start with a frame of plain DD for old receivers and have the flag in the frame after it.
+The fields before the flag are there or not by the ones before them, so the whole header is gone through (`the_flag_is_found_behind_every_optional_field`).
+A block can hold several frames, whose sizes stand before them in one of three ways (lacing).
+A file that leaves out the bytes all frames start with has them put back (`a_start_that_is_left_out_is_put_back`).
+
+With the flag the format of the track is `DdPlusAtmos`.
+Without it the format stays `DdPlus` and `Track::plain_dd_plus` is set, so no name makes the track Atmos (`languages.md`).
+Neither is set, and a name counts as before, when the fetched bytes end before the first block, as behind fonts of several megabytes, when the track is compressed or encrypted, or when its frames cannot be read (`a_file_cut_before_its_sound_says_nothing_of_atmos`).
+None of these costs a track or its language.
+At most 64 tracks of a file are looked for (`dd_plus::MOST_TRACKS`), since each block is held against all of them.
 
 ### A commentary
 

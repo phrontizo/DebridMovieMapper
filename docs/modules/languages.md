@@ -19,6 +19,10 @@ Such a second read that finds the same tracks leaves `at` as it was, since the l
 `commentary_read` says whether the tracks were read for which of them is a commentary (`probe.md`).
 It is false in a reading written before DMM read that, and `Reading::may_hide_a_commentary` says whether the file is therefore read once more: an MKV with two sound tracks or more is.
 A read for this that marks a track finds other tracks than before, so `at` becomes the time of that read, and an admin has the day from then to keep a dub that had passed by its commentary (`a_reading_for_a_commentary_starts_the_day_again_only_when_it_finds_one`).
+`streams_read` says whether the streams were read for what the container leaves out: whether DD+ is Atmos, and the picture of HEVC (`probe.md`).
+It is false in a reading written before DMM read them, and `Reading::may_hide_atmos` says whether the file is therefore read once more: an MKV with a DD+ track is, whatever its name says.
+Until then a comparison waits for the file only while DD+ and DD+ Atmos have different points or one of them alone is on "Never" (`a_file_whose_dd_plus_may_be_atmos_is_read_again_and_waits_only_while_that_matters`).
+So is an HEVC file whose reading holds no picture (`Reading::may_hide_its_picture`), and no comparison waits for that, since few of them are anything but SDR (`a_file_that_may_hide_its_picture_is_read_again_and_holds_nothing_back`).
 The day an admin has to keep a dub goes by `at` (`Judged::settled_at`).
 Whether the reading job is still going through a torrent, and which of two readings of one file is the newer, go by the last read.
 A reading holds the tracks and not a verdict, so a changed setting, or a correction that moves the file to another title, needs no new read (rule 14).
@@ -39,7 +43,7 @@ They are the same files and the single copies DMM fetched, each with no reading 
 A file due for its sound alone holds a comparison back only while the sound can make a difference (`kinds_due`, below).
 A file is never `Due` for its picture or its sound alone, so a fetched single counts as its fetch left it until the job reads it.
 Then its languages are stored too, and it is judged by them like any other file.
-It also gives the files that may hide a commentary.
+It also gives the files whose DD+ may be Atmos and those that may hide a commentary or their picture.
 Those hold back nothing, whatever the points are: until the read such a file counts by the reading it has, with every sound track as a sound of the film (`a_file_that_may_hide_a_commentary_is_read_again_and_holds_nothing_back`).
 A release the upgrade pass has only staged is not in the library, and such a reading does not pass it (`Reading::judges_a_staged_file`, `upgrade.md`).
 
@@ -118,11 +122,12 @@ What a format and a channel count are worth comes from `Points::of_a_track` (`po
 A commentary is never looked at, so an AAC one keeps no DTS file from being ruled out (`a_commentary_has_no_points`).
 
 A track counts as what the file says, with what the names add (rule 37, `a_name_adds_to_a_track_only_what_the_file_leaves_out`).
-A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so, and a track whose format or channels the file does not say has those of the names.
+A track of TrueHD, DD+ or DTS is Atmos, DTS:X or DTS-HD MA when the names say so and the track does not deny it, and a track whose format or channels the file does not say has those of the names.
 A name never turns one basic format into another.
 Where a track of the file has the basic format the names give, they speak of that track, and add nothing to one of another format: with `TrueHD Atmos` in the name, a DD+ track beside the TrueHD one is DD+.
 DTS is the exception, since names often give it beside TrueHD: `NamedSound::dts` keeps which kind of DTS they give, and every DTS track of the file is of that kind (`a_dts_track_is_of_the_kind_the_name_gives_beside_another_format`).
 A track whose container says that it is DTS Express or DTS-HD HRA (`Track::plain_dts`) stays DTS.
+A DD+ track whose sound says that it is no Atmos (`Track::plain_dd_plus`) stays DD+ in the same way (`the_sound_and_not_a_name_says_whether_dd_plus_is_atmos`).
 The answer holds the track as it was read too, which says what came from a name.
 A quality that has the sound of a track keeps what the names said beside it (`QualitySummary::named_sound`), so that judging it a second time picks the same track (`a_quality_judged_twice_counts_as_one_judged_once`).
 
@@ -183,15 +188,17 @@ For that `Judged::with_slots` holds which of them each slot names, and `is_a_dub
 It also puts the kinds of `points.md` on each file's quality, a kept file's too (rules 14 and 15 of the points design):
 
 - `codec` and `picture` are what was read from the file, and where the file says nothing what its own name, its folders' and the release's say, in that order (`the_file_wins_over_its_name`).
+  Where neither its container nor its stream states a picture the file is SDR whatever its names say of HDR10, but for one whose names say Dolby Vision or HLG (`Video::unstated`, `a_stream_that_states_no_picture_is_sdr_but_for_what_it_can_leave_out`).
   A file that reads as HDR10 is HDR10+ when one of those names says so (`hdr10_is_hdr10_plus_when_the_name_says_so`).
 - `sound` and `channels` are those of the track that counts (see "Which sound track counts").
   For a file that has no sound track or was not read they are what those names say, the nearest first (`a_quality_holds_the_sound_of_the_nearest_name`).
   `dts` always is what the names say.
-- `image_resolution` is the resolution the size of the image stands for, only where the quality has none from a name.
-  `QualitySummary::kinds` counts it, and so every comparison does, while `resolution` stays 0, which is what a name gave (`the_size_of_the_picture_counts_only_where_no_name_gives_a_resolution`).
+- `image_resolution` is the resolution the size of the image stands for.
+  `QualitySummary::kinds` counts it before the one of the names, which can be wrong, and so every comparison does, while `resolution` stays what a name gave (`the_size_of_the_picture_counts_before_the_resolution_of_a_name`).
 - `kinds_due` is true for a file DMM still has to read for its picture (rule 19): one of `files_to_see` whose reading has no `video`, one of a `Pending` record, one placed since the standings were read, and a copy whose files are unread.
   While the points make a difference between two kinds of sound (`Points::sound_matters`), it is true as well for a file that was not read for its sound (rule 40, `a_file_waits_for_its_sound_only_while_that_can_make_a_difference`).
-  `Reading::is_read_for` asks both of a reading.
+  While DD+ and DD+ Atmos differ (`Points::atmos_matters`), it is true for a file whose DD+ may be Atmos.
+  `Reading::is_read_for` asks all of these of a reading.
   A file in a container DMM cannot read, and one it read and found nothing in, are not due.
   A file with no recorded quality keeps none while it is due, which counts as not read too (`points::Rank::due`), and gets one of unknown kinds once it is not, so it waits for nothing.
 
@@ -203,19 +210,20 @@ The points in this are those of the settings `Judged::of` was given.
 A `FoundFile` keeps such a file with its reading, so that a release which was dropped for it is judged by the points of the day it is found again.
 `as_read` gives a release a search found the kinds of its file, when DMM has read the release before (planning decision 9 and ruling 31 of the points plan, `a_release_found_again_counts_by_the_file_that_was_read`).
 A search result that names a file takes the kinds of that file, or keeps those of its names when the file was not read: what DMM read of film A of a set says nothing of film B (`a_file_the_search_does_not_name_rules_nothing_out`).
-One that names no file takes the codec and the picture of the files that were read when those are all alike, and its resolution and source stay its own (rule 15 of the points design).
+One that names no file takes the codec and the picture of the files that were read when those are all alike, and its source stays its own (rule 15 of the points design).
+It takes the resolution of their images when those are alike, and else keeps that of its name (`a_release_found_again_has_the_resolution_of_its_files`).
 It takes the format and the channels of their sound in the same way, from the files read for that, whether or not their pictures are alike (`a_release_found_again_counts_by_the_sound_of_its_file`).
 Its answer, a `KindsFrom`, says where those kinds come from, and `kinds_from` says the same of a file in the library; the pages show both (`ui.md`).
 It has a `SaidBy` for the codec, the picture, the format of the sound and the channels:
 
 - `TheFile`: DMM read it from the file.
-- `TheFileInPart`: the file says it, and a name adds what the probe cannot tell: the plus of HDR10+ (rule 14 of the points design), or that TrueHD or DD+ is Atmos and DTS is DTS:X or DTS-HD MA (rule 37).
+- `TheFileInPart`: the file says it, and a name adds what the probe cannot tell: the plus of HDR10+ (rule 14 of the points design), or that TrueHD is Atmos and DTS is DTS:X or DTS-HD MA (rule 37). That DD+ is Atmos a name adds only where the file does not say whether it is: in an MKV not read for it or whose sound gave no answer, and in an MP4 without the flag.
 - `TheName`: the file was not read for it, or left it out. An MKV can state its codec and nothing of its picture, and "Dolby Vision only" is then what its name says.
 - `Nobody`: neither the file nor a name says it.
 
 `sound_unread` says that the file was read, but by a build that did not read its sound (rule 39), so that a page says of its sound that it is not read yet and not that nothing states it.
 Of several files of a release it holds only while none of them was read for its sound.
-`has_the_file` is true when anything of the file counts, the size of the image where no name gives a resolution among it.
+`has_the_file` is true when anything of the file counts, the size of the image among it.
 Of several files that are all alike, what one of them leaves out counts as from its name.
 `track_counted` gives the sound track a file of the library counts by, for its page, and `waits_for_its_sound_alone` whether the sound is all that is still to be read of it.
 

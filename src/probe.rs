@@ -3,6 +3,12 @@ use crate::points::{Codec, Picture, Resolution, Sound};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+mod bits;
+mod dd_plus;
+mod hevc;
+
+use bits::Bits;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
@@ -22,8 +28,9 @@ pub struct Track {
     #[serde(default)]
     pub assumed: bool,
     /// The format of a sound track, as far as the container says it, which is seldom that it is
-    /// Atmos, DTS:X or DTS-HD MA (rule 37 of the points design). `None` where it says nothing, for
-    /// any other track, and in a reading made before DMM read it (`languages::Reading::sound_read`).
+    /// DTS:X, DTS-HD MA or TrueHD with Atmos (rule 37 of the points design). Of the DD+ in an MKV
+    /// the sound itself says whether it is Atmos. `None` where nothing is said, for any other track,
+    /// and in a reading made before DMM read it (`languages::Reading::sound_read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Sound>,
     /// How many channels a sound track has, the one for low sounds counted, and `None` as `format`.
@@ -33,6 +40,10 @@ pub struct Track {
     /// Express, so a name that says one of the two does not speak of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_dts: bool,
+    /// The sound of a DD+ track itself says that it is not Atmos, so a name that says Atmos does not
+    /// speak of it. `false` where that was not read (`languages::Reading::streams_read`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_dd_plus: bool,
     /// A sound track that an MKV says is a commentary, by its flag or its name. It is no sound of
     /// the film ([`Self::is_sound`]). Never set on every sound track of a file, nor on a subtitle
     /// track. A reading from before DMM read it leaves it out (`languages::Reading::commentary_read`).
@@ -62,19 +73,51 @@ impl Track {
 pub struct Video {
     pub codec: Option<Codec>,
     pub picture: Option<Picture>,
+    /// `picture` is SDR because neither the container nor the stream says that it is another, as a
+    /// player takes it. A name that says Dolby Vision or HLG still counts, which a file may hold
+    /// without saying it where DMM reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstated: bool,
     /// The size of the image in pixels, 0 by 0 when it is not known.
     pub width: u32,
     pub height: u32,
 }
 
 impl Video {
-    /// The resolution the size of the image stands for: the higher of what its width and its height
-    /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p).
-    pub fn resolution(&self) -> Option<Resolution> {
-        if (self.width, self.height) == (0, 0) {
-            return None;
+    /// This, with the picture the HEVC stream described by `config` states, where the container
+    /// states none. It stays as it is when the stream is of another codec or cannot be read.
+    fn or_by_its_stream(self, config: Option<&[u8]>) -> Video {
+        let config = config.filter(|_| self.codec == Some(Codec::Hevc) && self.picture.is_none());
+        match config.and_then(hevc::transfer) {
+            // The two of BT.2020 without HDR are also what a stream in HLG gives to old players.
+            Some(hevc::Transfer::Of(14 | 15) | hevc::Transfer::NotStated) => Video {
+                picture: Some(Picture::Sdr),
+                unstated: true,
+                ..self
+            },
+            Some(hevc::Transfer::Of(transfer)) => Video {
+                picture: picture_of(Some(transfer), None),
+                ..self
+            },
+            None => self,
         }
-        let by_width = match self.width {
+    }
+
+    /// The resolution the size of the image stands for: the higher of what its width and its height
+    /// stand for, since a wide film is stored without its black bars (1920 by 802 is 1080p). A little
+    /// less than the full height is enough, as some have bars on all four sides taken off.
+    ///
+    /// An image wider or higher than any film is one in 3D, with a picture for each eye side by side
+    /// or one over the other, and has the resolution of one of them. One too small to watch is a
+    /// broken size, which says nothing.
+    pub fn resolution(&self) -> Option<Resolution> {
+        let (width, height) = match (self.width, self.height) {
+            (width, height) if width.max(height) < 64 => return None,
+            (width, height) if height > 0 && width / height >= 3 => (width / 2, height),
+            (width, height) if width > 0 && height > width => (width, height / 2),
+            size => size,
+        };
+        let by_width = match width {
             3_000.. => Resolution::P2160,
             2_300.. => Resolution::P1440,
             1_700.. => Resolution::P1080,
@@ -82,12 +125,12 @@ impl Video {
             900.. => Resolution::P576,
             _ => Resolution::P480,
         };
-        let by_height = match self.height {
-            2_000.. => Resolution::P2160,
-            1_400.. => Resolution::P1440,
-            1_000.. => Resolution::P1080,
-            700.. => Resolution::P720,
-            560.. => Resolution::P576,
+        let by_height = match height {
+            1_944.. => Resolution::P2160,
+            1_296.. => Resolution::P1440,
+            972.. => Resolution::P1080,
+            648.. => Resolution::P720,
+            520.. => Resolution::P576,
             _ => Resolution::P480,
         };
         // The higher resolution sorts first.
@@ -669,7 +712,8 @@ fn ebml_end(base: usize, size: u64) -> Option<usize> {
 
 /// Parse an MKV's tracks and its video. `Corrupt` on a structurally-broken header, `TracksNotFound`
 /// if no `Tracks` element is present in the buffer. Whatever is wrong inside the description of the
-/// video costs only the video, and inside that of a sound only its format and its channels.
+/// video costs only the video, and inside that of a sound only its format and its channels. Whether
+/// a DD+ track is Atmos is read from the first of its sound, when `buf` goes that far.
 pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     if detect_container(buf) != Some(ContainerKind::Mkv) {
         return Err(ProbeError::Corrupt);
@@ -696,6 +740,8 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
     }
     let mut tracks = Vec::new();
     let mut videos = Vec::new();
+    // The place in `tracks` of each DD+ track, and what finds its sound.
+    let (mut dd_plus, mut wanted) = (Vec::new(), Vec::new());
     let mut pos = t_start;
     while pos < t_end {
         let id = read_ebml_id(buf, &mut pos)?;
@@ -713,9 +759,23 @@ pub fn parse_mkv_tracks(buf: &[u8]) -> Result<Probed, ProbeError> {
             if track.kind == TrackKind::Video {
                 videos.push(mkv_video(&buf[pos..end]));
             }
+            if track.format == Some(Sound::DdPlus) && wanted.len() < dd_plus::MOST_TRACKS {
+                if let Some(track) = dd_plus_to_look_for(&buf[pos..end]) {
+                    dd_plus.push(tracks.len());
+                    wanted.push(track);
+                }
+            }
             tracks.push(track);
         }
         pos = end;
+    }
+    let answers = dd_plus::is_atmos(buf, seg_start, &wanted);
+    for (at, is_atmos) in dd_plus.into_iter().zip(answers) {
+        match is_atmos {
+            Some(true) => tracks[at].format = Some(Sound::DdPlusAtmos),
+            Some(false) => tracks[at].plain_dd_plus = true,
+            None => {}
+        }
     }
     // A film is watched by one of its sound tracks, so they are not all commentaries.
     if !tracks.iter().any(Track::is_sound) {
@@ -734,7 +794,7 @@ const MKV_STILL_IMAGES: [&str; 6] = ["V_MJPEG", "V_PNG", "V_GIF", "V_BMP", "V_WE
 /// a still image. An error when any part of that is broken.
 fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
     let mut video = Video::default();
-    let (mut transfer, mut dolby_vision) = (None, None);
+    let (mut transfer, mut dolby_vision, mut config) = (None, None, None);
     for element in ebml_children(entry) {
         match element? {
             (0x86, id) => {
@@ -750,6 +810,7 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
                     _ => Some(Codec::Another),
                 };
             }
+            (0x63A2, value) => config = Some(value),
             (0xE0, image) => {
                 for element in ebml_children(image) {
                     match element? {
@@ -787,7 +848,7 @@ fn mkv_video(entry: &[u8]) -> Result<Option<Video>, ProbeError> {
         }
     }
     video.picture = picture_of(transfer, dolby_vision);
-    Ok(Some(video))
+    Ok(Some(video.or_by_its_stream(config)))
 }
 
 /// What a container says of the sound of one track; each `None` where it says nothing.
@@ -824,6 +885,48 @@ fn mkv_sound(entry: &[u8]) -> Result<TrackSound, ProbeError> {
         }
     }
     Ok(sound)
+}
+
+/// What finds the sound of the DD+ track with the TrackEntry payload `entry` in the blocks of the
+/// file. `None` when the entry is broken, has no number, or says that the frames are compressed or
+/// encrypted, but for the start they all share being left out.
+fn dd_plus_to_look_for(entry: &[u8]) -> Option<dd_plus::Wanted<'_>> {
+    let mut number = None;
+    let mut encodings: &[u8] = &[];
+    for element in ebml_children(entry) {
+        match element.ok()? {
+            (0xD7, value) => number = Some(ebml_uint(value).ok()?),
+            (0x6D80, value) => encodings = value,
+            _ => {}
+        }
+    }
+    let mut left_out: &[u8] = &[];
+    for (nth, encoding) in ebml_children(encodings).enumerate() {
+        let (0x6240, encoding) = encoding.ok()? else {
+            return None;
+        };
+        let (mut algorithm, mut start): (u64, &[u8]) = (0, &[]);
+        for element in ebml_children(encoding) {
+            if let (0x5034, compression) = element.ok()? {
+                for element in ebml_children(compression) {
+                    match element.ok()? {
+                        (0x4254, value) => algorithm = ebml_uint(value).ok()?,
+                        (0x4255, value) => start = value,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 3 is header stripping. An encrypted track has no compression, and so reads as 0.
+        if nth > 0 || algorithm != 3 {
+            return None;
+        }
+        left_out = start;
+    }
+    Some(dd_plus::Wanted {
+        number: number?,
+        left_out,
+    })
 }
 
 /// The format the `CodecID` `id` of a sound track stands for. Two of them say that another field
@@ -1074,6 +1177,7 @@ fn parse_mkv_track_entry(buf: &[u8], start: usize, end: usize) -> Result<Track, 
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        plain_dd_plus: false,
         commentary: kind == TrackKind::Audio && (flagged || named),
     })
 }
@@ -1249,7 +1353,7 @@ fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
     let children = entry
         .get(MP4_SAMPLE_ENTRY_HEAD..)
         .ok_or(ProbeError::Corrupt)?;
-    let (mut transfer, mut dolby_vision) = (None, None);
+    let (mut transfer, mut dolby_vision, mut config) = (None, None, None);
     for child in mp4_children(children) {
         match child? {
             (kind, colour) if &kind == b"colr" && colour.starts_with(b"nclx") => {
@@ -1258,15 +1362,18 @@ fn mp4_video(trak: &[u8]) -> Result<Option<Video>, ProbeError> {
             (kind, record) if &kind == b"dvcC" || &kind == b"dvvC" => {
                 dolby_vision = Some(dolby_vision_compatibility(record)?);
             }
+            (kind, value) if &kind == b"hvcC" => config = Some(value),
             _ => {}
         }
     }
-    Ok(Some(Video {
+    let video = Video {
         codec: Some(codec),
         picture: picture_of(transfer, dolby_vision),
         width: be_u16(entry, 24)?.into(),
         height: be_u16(entry, 26)?.into(),
-    }))
+        ..Video::default()
+    };
+    Ok(Some(video.or_by_its_stream(config)))
 }
 
 /// The bytes of a sound sample entry before its child boxes: its version is at 8 and its channel
@@ -1533,6 +1640,7 @@ fn parse_mp4_trak(buf: &[u8], start: usize, end: usize) -> Result<Track, ProbeEr
         format: sound.format,
         channels: sound.channels,
         plain_dts: sound.plain_dts,
+        plain_dd_plus: false,
         commentary: false,
     })
 }
@@ -1868,7 +1976,7 @@ mod tests {
         let first = b.iter().position(|&x| x != 0).unwrap_or(3);
         b[first..].to_vec()
     }
-    fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = id_bytes(id);
         out.extend(vint(payload.len() as u64));
         out.extend_from_slice(payload);
@@ -1883,7 +1991,7 @@ mod tests {
         out.extend_from_slice(payload);
         out
     }
-    fn ebml_elem_unknown_size(id: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn ebml_elem_unknown_size(id: u32, payload: &[u8]) -> Vec<u8> {
         // Like `ebml_elem` but stamps the EBML "unknown size" data-size vint — the all-ones pattern,
         // which as a length-1 vint is the single byte 0xFF (`read_ebml_size` decodes it to u64::MAX).
         // Models a live/streaming Segment that declares no length; the parser treats its payload as
@@ -3377,6 +3485,7 @@ mod tests {
                 picture,
                 width: 3840,
                 height: 1600,
+                ..Default::default()
             };
             assert_eq!(probed.video, video, "{case}");
             assert!(tracks_were_read(&probed), "{case}");
@@ -3415,6 +3524,7 @@ mod tests {
                 picture,
                 width: 3840,
                 height: 1600,
+                ..Default::default()
             };
             assert_eq!(probed.video, video, "{case}");
             assert!(tracks_were_read(&probed), "{case}");
@@ -3478,6 +3588,7 @@ mod tests {
             picture: None,
             width: 1920,
             height: 802,
+            ..Default::default()
         };
         let track = mkv_video_track("V_MPEG4/ISO/AVC", &mkv_image(1920, 802, None), &[]);
         let probed = parse_mkv_tracks(&mkv_with_videos(&[track])).expect("parse");
@@ -4128,20 +4239,38 @@ mod tests {
             (1920, 0, Some(P1080)),
             // The bounds themselves.
             (3000, 0, Some(P2160)),
-            (2999, 1999, Some(P1440)),
-            (0, 2000, Some(P2160)),
+            (2999, 1943, Some(P1440)),
+            (0, 1944, Some(P2160)),
             (2300, 0, Some(P1440)),
-            (2299, 1399, Some(P1080)),
-            (0, 1400, Some(P1440)),
+            (2299, 1295, Some(P1080)),
+            (0, 1296, Some(P1440)),
             (1700, 0, Some(P1080)),
-            (1699, 999, Some(P720)),
-            (0, 1000, Some(P1080)),
+            (1699, 971, Some(P720)),
+            (0, 972, Some(P1080)),
             (1100, 0, Some(P720)),
-            (1099, 699, Some(P576)),
-            (0, 700, Some(P720)),
+            (1099, 647, Some(P576)),
+            (0, 648, Some(P720)),
             (900, 0, Some(P576)),
-            (899, 559, Some(P480)),
-            (0, 560, Some(P576)),
+            (899, 519, Some(P480)),
+            (0, 520, Some(P576)),
+            // With the bars taken off all four sides.
+            (2832, 1984, Some(P2160)),
+            (1424, 992, Some(P1080)),
+            (936, 694, Some(P720)),
+            (720, 554, Some(P576)),
+            // A picture for each eye, whole or without its bars.
+            (3840, 1080, Some(P1080)),
+            (3840, 802, Some(P1080)),
+            (1920, 2160, Some(P1080)),
+            (2560, 720, Some(P720)),
+            (7680, 2160, Some(P2160)),
+            // The widest films are no such pair.
+            (1920, 696, Some(P1080)),
+            (3840, 1392, Some(P2160)),
+            // Too small to be anything.
+            (2, 2, None),
+            (0, 1, None),
+            (156, 120, Some(P480)),
         ] {
             let video = Video {
                 width,

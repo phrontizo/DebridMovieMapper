@@ -11,7 +11,7 @@ No resolution stands above another by itself, so an admin who gives 1080p more p
 - One copy replaces another when it has the step (20) more points. It needs only as many when the other's tracks were not checked or its resolution or source is not known.
 - A search result is judged by its name until DMM has read its file, and by the file from then on. A release whose file is worth less than its name said is dropped after its check and not blacklisted.
 - A copy whose file was not read for its picture yet costs no other copy, takes no slot, and is not replaced or removed for its points.
-  Nor does one that was not read for its sound, while two kinds of sound or channels have different points or one is on "Never".
+  Nor does one that was not read for its sound, while two kinds of sound or channels have different points or one is on "Never", or an MKV not read for whether its DD+ is Atmos, while those two differ.
 - For a day after the points change nothing moves and nothing is deleted.
 
 The languages of a file, a file an admin keeps, a pick and a release turned away all come before the points.

@@ -752,6 +752,12 @@ impl CopyOrder {
         2 * given.count() > slots.len()
     }
 
+    /// `rec`, the record of the torrent `hash`, with what was read of its files in their qualities
+    /// ([`Judged::as_judged`]).
+    pub(crate) fn as_judged<'a>(&'a self, hash: &str, rec: &'a TorrentRecord) -> &'a TorrentRecord {
+        self.records.get(&hash.to_ascii_lowercase()).unwrap_or(rec)
+    }
+
     /// The place of the copy of `kind` `tmdb` in the torrent `hash`, whose record is `rec`, among
     /// the title's copies. The film's copy, or the largest file placed on the show's episodes,
     /// speaks for the whole copy, as its quality does ([`TorrentRecord::quality_of`]), but where the
@@ -764,7 +770,7 @@ impl CopyOrder {
         tmdb: u64,
     ) -> CopyPlace {
         let hash = hash.to_ascii_lowercase();
-        let rec = self.records.get(&hash).unwrap_or(rec);
+        let rec = self.as_judged(&hash, rec);
         let film = kind == crate::scraper::MediaKind::Movie;
         let file = speaking_file(rec, kind, tmdb);
         let quality = match file {
@@ -2195,7 +2201,8 @@ impl<'a> FileIndex<'a> {
 /// untagged is taken from the nearest directory that tags it: a repackaged pack often tags only its
 /// season folders (`Pack.1080p.BluRay/Season 5 [480p DVDRip]/Show - S05E01.avi`). When no directory
 /// tags it either, the record's stands, so an engine release with untagged episode files keeps its
-/// scraped quality.
+/// scraped quality. The resolution the size of the file's image gives is not capped, and counts before
+/// both ([`QualitySummary::image_resolution`]).
 ///
 /// A standard-definition source tag ([`sd_hints`]: DVD, a DVD remux included, PDTV, SDTV, DSR,
 /// TVRip and VHSRip, plus HDTV and the XviD/DivX codecs, which scene naming leaves untagged only on

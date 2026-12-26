@@ -8140,8 +8140,8 @@ impl Store {
 
     /// Store the tracks and the video read at `at` from the file `path`, of `bytes`, of the release
     /// `hash`, in place of an earlier reading, whose `searched_at` it keeps. When that one has no
-    /// video, or was not read for its sound or for its commentaries, and has the same tracks, its
-    /// `at` stays too: the file's languages have been known since, and the day an admin has to keep a
+    /// video, or was not read for its sound, for its commentaries or for whether its DD+ is Atmos,
+    /// and has the same tracks, its `at` stays too: the file's languages have been known since, and the day an admin has to keep a
     /// dub, which is counted from it, must not start again. `last_read_at` then says when this read
     /// was. The format and the channels a track has only now make it no other track, but a track
     /// that only now is a commentary is another: the file may be a dub by it, so the day starts.
@@ -8158,7 +8158,8 @@ impl Store {
                 a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_language(b))
             };
             let seen_first = |r: &&Reading| {
-                let lacks_some = r.video.is_none() || !r.sound_read || !r.commentary_read;
+                let was_read_for_all = r.sound_read && r.commentary_read && r.streams_read;
+                let lacks_some = r.video.is_none() || !was_read_for_all;
                 lacks_some && same(&r.tracks, &probed.tracks)
             };
             let first = stored.as_ref().filter(seen_first).map(|r| r.at);
@@ -8170,6 +8171,7 @@ impl Store {
                 video: Some(probed.video),
                 sound_read: true,
                 commentary_read: true,
+                streams_read: true,
                 last_read_at: first.map(|_| at),
             })
         })
@@ -8197,12 +8199,14 @@ impl Store {
                 video: None,
                 sound_read: false,
                 commentary_read: false,
+                streams_read: false,
                 last_read_at: None,
             });
             Some(Reading {
                 video: known.video.or(Some(Video::default())),
                 sound_read: true,
                 commentary_read: true,
+                streams_read: true,
                 last_read_at,
                 ..known
             })
@@ -19145,6 +19149,7 @@ mod tests {
             picture: Some(Picture::Hdr10),
             width: 3840,
             height: 1600,
+            ..Default::default()
         };
         let probed = Probed {
             tracks: tracks.clone(),
@@ -19164,6 +19169,7 @@ mod tests {
             video: Some(video),
             sound_read: true,
             commentary_read: true,
+            streams_read: true,
             last_read_at: None,
         };
         assert_eq!(
@@ -19319,6 +19325,7 @@ mod tests {
                 video: Some(Video::default()),
                 sound_read: true,
                 commentary_read: true,
+                streams_read: true,
                 last_read_at: None,
             }
         );
@@ -19344,6 +19351,7 @@ mod tests {
             video: None,
             sound_read: false,
             commentary_read: false,
+            streams_read: false,
             last_read_at: None,
         }
     }
@@ -19364,6 +19372,7 @@ mod tests {
             picture: Some(Picture::Hdr10),
             width: 3840,
             height: 2160,
+            ..Default::default()
         };
         let read = |tracks| Probed { tracks, video };
         let st = Store::in_memory();
@@ -19376,6 +19385,7 @@ mod tests {
             video: Some(video),
             sound_read: true,
             commentary_read: true,
+            streams_read: true,
             last_read_at: Some(50),
             ..reading_from_before()
         };
@@ -19422,6 +19432,7 @@ mod tests {
             picture: Some(Picture::Sdr),
             width: 1920,
             height: 1080,
+            ..Default::default()
         };
         let before = Reading {
             video: Some(video),
@@ -19451,6 +19462,7 @@ mod tests {
                     tracks: tracks.clone(),
                     sound_read: true,
                     commentary_read: true,
+                    streams_read: true,
                     last_read_at: (at != now).then_some(now),
                     ..before.clone()
                 };
@@ -19490,8 +19502,49 @@ mod tests {
                 at,
                 tracks: tracks.unwrap_or_else(|| before.tracks.clone()),
                 commentary_read: true,
+                streams_read: true,
                 last_read_at,
                 ..before.clone()
+            };
+            assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], after);
+        }
+    }
+
+    /// The read for whether DD+ is Atmos changes the format of a track and nothing of what the film is
+    /// heard in, so `at` stays. A file that cannot be parsed then is not read for this again.
+    #[tokio::test]
+    async fn a_reading_for_atmos_keeps_when_the_file_was_first_read() {
+        let row = r#"{"at":5,"bytes":9,"tracks":[{"kind":"Audio","language":"rus","assumed":false,"format":"DdPlus","channels":6}],"searched_at":6,"video":{"codec":null,"picture":null,"width":0,"height":0},"sound_read":true,"commentary_read":true}"#;
+        let known = mkv(&["rus"], &[]).remove(0);
+        let of = |format, plain_dd_plus| {
+            vec![Track {
+                format: Some(format),
+                channels: Some(6),
+                plain_dd_plus,
+                ..known.clone()
+            }]
+        };
+        let (dd_plus, atmos) = (
+            crate::points::Sound::DdPlus,
+            crate::points::Sound::DdPlusAtmos,
+        );
+        for tracks in [Some(of(atmos, false)), Some(of(dd_plus, true)), None] {
+            let st = Store::in_memory();
+            st.put_raw_row("file_languages", "aaaa|Film.mkv", row.as_bytes());
+            let (hash, path) = ("aaaa".to_string(), "Film.mkv".to_string());
+            match tracks.clone() {
+                Some(tracks) => st.put_reading(hash, path, 9, tracks.into(), 50).await,
+                None => st.put_unparsed_reading(hash, path, 9, 50).await,
+            }
+            .unwrap();
+            let after = Reading {
+                tracks: tracks.unwrap_or_else(|| of(dd_plus, false)),
+                video: Some(Video::default()),
+                sound_read: true,
+                commentary_read: true,
+                streams_read: true,
+                last_read_at: Some(50),
+                ..reading_from_before()
             };
             assert_eq!(st.all_readings().await["aaaa"]["Film.mkv"], after);
         }
@@ -19513,6 +19566,7 @@ mod tests {
             video: Some(Video::default()),
             sound_read: true,
             commentary_read: true,
+            streams_read: true,
             last_read_at: Some(50),
             ..reading_from_before()
         };

@@ -585,7 +585,8 @@ The planners are therefore asked a second time with each such file taken as read
 That is a number at most, since a file can turn out to be something else.
 Files that wait for their sound alone are told apart in that sentence, since what they count as otherwise was read (`Preview::for_the_sound`, `one_copy_and_one_title_read_as_one`).
 Where the new points put a kind of the sound, the channels, the codec or the picture on "Never", it goes on that DMM can find such copies as it reads the files (`Preview::can_be_ruled_out`).
-For a codec or a picture those are the files not read at all, since one that waits for its sound alone has said both.
+For a resolution, a codec or a picture those are the files not read at all, since one that waits for its sound alone has said all three.
+A file that waits for no more than whether its DD+ is Atmos has said all else, so it is among them only when DD+ or DD+ Atmos is put on "Never", and the sentence tells it apart too (`Preview::for_atmos`, `a_file_not_read_for_atmos_can_turn_out_to_be_that_and_nothing_else`).
 Of an episode a torrent holds in several files each is asked about by what is unread of that file (`each_file_of_an_episode_is_asked_about_by_what_is_unread_of_it`).
 A file whose name gives a kind on "Never" is not counted there, since the first line has it already, and beside such files the sentence says "more copies" (`a_file_its_name_rules_out_is_said_once`).
 It then says what DMM does with them (`can_be_found`).
@@ -1307,11 +1308,12 @@ Under the "Shown as" line of each file placed as a film or on an episode, a `p.l
 A commentary is named as one, "Sound: English, English (commentary).", once for each language too (`the_line_names_a_commentary`).
 A track with no language, one the probe only assumes is English, and one tagged `und`, `mul`, `mis` or `zxx` is "not stated" (ruling G); a code with no English name in `releases::language_name`, which holds both three-letter forms of a code that has two, is shown in capitals, "Sound: HAW."; a file with no sound or no subtitle track says "No sound." or "No subtitles.", and one whose tracks could not be parsed says "DMM could not read its languages.".
 A `p.kinds` says what the file scores (`FileLanguages::kinds_line`, rule 33 of the points design): "1080p, BluRay, HEVC, Dolby Vision with an HDR10 picture: 1,155 points.", in the words of "How it scored" (`a_file_shows_its_kinds_and_points`).
-The file is weighed as the planners weigh it: `languages::Judged::as_judged` puts on it what DMM read, and `selection::served_quality` caps it by its own name, so a file named 720p in a 1080p pack is 720p.
+The file is weighed as the planners weigh it: `languages::Judged::as_judged` puts on it what DMM read, and `selection::served_quality` caps its source by its own name; its resolution is that of its image, so a file named 720p whose image is 1080p is 1080p.
 "By its name only." follows when nothing of its kinds comes from the file (`Judged::kinds_from`): DMM has not read it, cannot read its container, or found none of them in it (`a_file_not_read_yet_says_its_name_is_all`).
 A file that states one of the two while its name alone gives the other says "Its picture by its name only." or "Its codec by its name only.", and one whose image gave the resolution and nothing else "Its codec and picture by its name only.".
 The sound and the channels join that list, "Its sound and channels by its name only." (rule 42, `a_file_says_its_sound_and_its_channels`).
 A file an older build read, without its sound, reads "sound not read yet, channels not read yet", and where its name gives them "DMM has not read the format of its sound yet." follows that sentence (`a_file_not_read_for_its_sound_says_so`).
+One read without whether its DD+ is Atmos says "DMM has not read yet whether its DD+ is Atmos." (`a_file_not_read_for_atmos_says_so`).
 A file whose tracks were read and hold no sound says "No sound." in the line above, so this one leaves the sound and the channels out; where its name gives them they have points, and the line shows them as the name's (`a_file_with_no_sound_track_says_only_that`).
 A file with two sound tracks or more says which one counts, by its language: "DMM counts its English sound track.", "DMM counts one of its English sound tracks." or "DMM counts its sound track that states no language." (`copy::FileLanguages::track_line`, rule 38).
 A commentary is not among them (`no_commentary_is_among_the_tracks_that_can_count`).

@@ -1155,8 +1155,8 @@ pub(crate) enum HardFilter {
 }
 
 /// The first hard filter that drops `r` under `prefs`, or `None`. A name that gives no resolution,
-/// or says nothing of a kind, is not dropped for it: many good releases leave it out. A resolution
-/// known only from the size of the image of a file read before drops it too.
+/// or says nothing of a kind, is not dropped for it: many good releases leave it out. The
+/// resolution the size of the image gives, of a file read before, counts before that of the name.
 pub(crate) fn hard_filter(r: &ReleaseInfo, prefs: &QualityPrefs) -> Option<HardFilter> {
     if r.source == Source::Cam {
         Some(HardFilter::Cam)
@@ -1489,8 +1489,8 @@ pub struct QualitySummary {
     /// How many channels the names say the sound has, or those of that track.
     #[serde(default)]
     pub channels: Option<Channels>,
-    /// The resolution the size of the image gives where no name gives one (rule 15), on a quality
-    /// `languages.rs` judged. Apart from `resolution`, which holds what a name gives.
+    /// The resolution the size of the image gives, on a quality `languages.rs` judged. It counts
+    /// before the one a name gives, which can be wrong. Apart from `resolution`, which holds what a name gives.
     #[serde(skip)]
     pub image_resolution: Option<Resolution>,
     /// The file still has to be read for its picture (rule 19), or for its sound while that can make
@@ -1564,7 +1564,8 @@ impl QualitySummary {
     /// A short label for the UI, such as `4K Remux`, `1080p BluRay` or `SD HDTV`. A resolution
     /// without a source tier is just the resolution; nothing known is `Unknown quality`.
     pub fn label(&self) -> String {
-        let resolution = match self.resolution {
+        let of_the_image = self.image_resolution.map(Resolution::height);
+        let resolution = match of_the_image.unwrap_or(self.resolution) {
             0 => None,
             2160.. => Some("4K"),
             1080..=2159 => Some("1080p"),
@@ -1589,7 +1590,7 @@ impl QualitySummary {
     /// The kinds its points are counted from (`points.rs`).
     pub fn kinds(&self) -> Kinds {
         Kinds {
-            resolution: Resolution::of(self.resolution).or(self.image_resolution),
+            resolution: (self.image_resolution).or(Resolution::of(self.resolution)),
             source: crate::points::Source::of_tier(self.source_tier),
             codec: self.codec,
             picture: self.picture,
@@ -1626,17 +1627,16 @@ impl QualitySummary {
         let Some(read) = &r.read else {
             return Self::of(r);
         };
-        // The resolution of its image stands for the one no name gives.
-        let of_the_image = read.image_resolution.map_or(0, Resolution::height);
         QualitySummary {
             cached: r.cached,
             unverified: false,
-            resolution: match read.resolution {
-                0 => of_the_image,
-                named => named,
+            // The resolution of its image stands for one that no name gives, and else counts before
+            // it, whatever a cap by the names does to that.
+            resolution: match (read.resolution, read.image_resolution) {
+                (0, Some(of_the_image)) => of_the_image.height(),
+                (named, _) => named,
             },
             kinds_due: false,
-            image_resolution: None,
             ..read.clone()
         }
     }
@@ -5036,8 +5036,7 @@ mod tests {
     }
 
     /// Rules 15 and 26 of the points design: "Never" on a resolution drops a release that names a
-    /// height of that kind, and one whose name gives none and whose file, read before, shows it by
-    /// the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
+    /// height of that kind, and one whose file, read before, shows it by the size of its image. A height just above an allowed resolution is of its kind (ruling 164).
     #[test]
     fn a_resolution_on_never_drops_a_release_by_its_name_or_by_its_image() {
         let filter = |r: &ReleaseInfo| hard_filter(r, &prefs());

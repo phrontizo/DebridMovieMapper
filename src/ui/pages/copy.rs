@@ -796,6 +796,10 @@ impl FileLanguages {
         if from.names_an_unread_sound() && !silent {
             line += &format!(" {}", super::releases::SOUND_UNREAD);
         }
+        let is_dd_plus = matches!(quality.sound, Some(Sound::DdPlus | Sound::DdPlusAtmos));
+        if is_dd_plus && self.judged.waits_for_atmos_alone(hash, &file.path) {
+            line += " DMM has not read yet whether its DD+ is Atmos.";
+        }
         if let Some(track) = self.track_line(hash, file).filter(|_| !from.sound_unread) {
             line += &format!(" {track}");
         }
@@ -4591,6 +4595,42 @@ mod tests {
             }
         }
 
+        /// A file read before DMM read whether DD+ is Atmos says that this is still to come, whatever
+        /// its name says, and one with another sound says nothing of it.
+        #[tokio::test]
+        async fn a_file_not_read_for_atmos_says_so() {
+            let row = |format: &str| {
+                format!(
+                    r#"{{"at":5,"bytes":9,"tracks":[{{"kind":"Audio","language":"eng","format":"{format}","channels":6}}],"video":{{"codec":"H264","picture":"Sdr","width":0,"height":0}},"sound_read":true}}"#
+                )
+            };
+            const YET: &str = "DMM has not read yet whether its DD+ is Atmos.";
+            let cases = [
+                (
+                    "Pack/One.S01E01.mkv",
+                    row("DdPlus"),
+                    format!("1080p, BluRay, H.264, SDR, DD+, 5.1: 1,140 points. {YET}"),
+                ),
+                (
+                    "Pack/Two.S01E02.DDP5.1.Atmos.mkv",
+                    row("DdPlus"),
+                    format!("1080p, BluRay, H.264, SDR, DD+ Atmos, 5.1: 1,140 points. From the file itself, but the Atmos of its sound from its name only. {YET}"),
+                ),
+                (
+                    "Pack/Three.S01E03.mkv",
+                    row("Aac"),
+                    "1080p, BluRay, H.264, SDR, AAC, 5.1: 1,140 points.".to_string(),
+                ),
+            ];
+            let files = cases.each_ref().map(|(path, ..)| (*path, bluray(), None));
+            let rows = cases.each_ref().map(|(path, row, _)| (*path, row.as_str()));
+            let body = scored_pack_with_rows(&files, |_| {}, &rows).await;
+            for (path, _, said) in &cases {
+                assert_eq!(kinds_of(&body, path).as_ref(), Some(said), "{path}");
+            }
+            assert_wording(&body);
+        }
+
         /// A file known to have no sound track says "No sound." and nothing more of a sound: not that
         /// one is still to be read, while the file waits for its second read, nor that it states
         /// none. A sound its name gives has points, so the line still shows it as the name's.
@@ -4771,7 +4811,7 @@ mod tests {
 
         /// Rules 15 and 33: under a file's languages the page says the kinds it counts as, its
         /// codec and picture from the file itself, and their sum, as DMM weighs the file: one named
-        /// 720p in a 1080p pack is 720p. A kind nothing states says so.
+        /// 720p whose image is 1080p is 1080p. A kind nothing states says so.
         #[tokio::test]
         async fn a_file_shows_its_kinds_and_points() {
             use crate::points::{Codec, Picture};
@@ -4782,6 +4822,7 @@ mod tests {
                     picture,
                     width: 1920,
                     height: 1080,
+                    ..Default::default()
                 })
             };
             let untagged = crate::release::QualitySummary {
@@ -4825,7 +4866,7 @@ mod tests {
                 ),
                 (
                     "Pack/Two.S01E02.720p.mkv",
-                    "720p, BluRay, AV1, HLG: \u{2212}120 points.",
+                    "1080p, BluRay, AV1, HLG: 240 points.",
                 ),
                 (
                     "Pack/Three.S01E03.mkv",
